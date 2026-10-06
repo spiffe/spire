@@ -173,25 +173,6 @@ func (ds *Plugin) PruneRegistrationEntries(ctx context.Context, expiresBefore ti
 	})
 }
 
-func (ds *Plugin) ListRegistrationEntryEvents(ctx context.Context, req *datastore.ListRegistrationEntryEventsRequest) (resp *datastore.ListRegistrationEntryEventsResponse, err error) {
-	if req.GreaterThanEventID != 0 && req.LessThanEventID != 0 {
-		return nil, sqlcommon.NewSQLError("can't set both greater and less than event id")
-	}
-	if err = ds.withReadDB(ctx, req.DataConsistency, func(db *gorm.DB) (err error) {
-		resp, err = listRegistrationEntryEvents(db, req)
-		return err
-	}); err != nil {
-		return nil, err
-	}
-	return resp, nil
-}
-
-func (ds *Plugin) PruneRegistrationEntryEvents(ctx context.Context, olderThan time.Duration) error {
-	return ds.withWriteTx(ctx, func(tx *gorm.DB) error {
-		return sqlcommon.NewWrappedSQLError(tx.Where("created_at < ?", time.Now().Add(-olderThan)).Delete(&RegisteredEntryEvent{}).Error)
-	})
-}
-
 func (ds *Plugin) CreateRegistrationEntryEventForTesting(ctx context.Context, event *datastore.RegistrationEntryEvent) error {
 	return ds.withWriteTx(ctx, func(tx *gorm.DB) error {
 		return createRegistrationEntryEvent(tx, event)
@@ -202,20 +183,6 @@ func (ds *Plugin) DeleteRegistrationEntryEventForTesting(ctx context.Context, ev
 	return ds.withWriteTx(ctx, func(tx *gorm.DB) error {
 		return sqlcommon.NewWrappedSQLError(tx.Delete(&RegisteredEntryEvent{ID: eventID}).Error)
 	})
-}
-
-func (ds *Plugin) FetchRegistrationEntryEvent(ctx context.Context, eventID uint) (event *datastore.RegistrationEntryEvent, err error) {
-	if err = ds.withReadDB(ctx, datastore.RequireCurrent, func(db *gorm.DB) error {
-		var model RegisteredEntryEvent
-		if err := db.Where("id = ?", eventID).Take(&model).Error; err != nil {
-			return sqlcommon.NewWrappedSQLError(err)
-		}
-		event = &datastore.RegistrationEntryEvent{EventID: model.ID, EntryID: model.EntryID}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return event, nil
 }
 
 func createRegistrationEntry(tx *gorm.DB, entry *common.RegistrationEntry) (*common.RegistrationEntry, error) {
@@ -832,25 +799,6 @@ func createRegistrationEntryEvent(tx *gorm.DB, event *datastore.RegistrationEntr
 		return sqlcommon.NewWrappedSQLError(err)
 	}
 	return nil
-}
-
-func listRegistrationEntryEvents(db *gorm.DB, req *datastore.ListRegistrationEntryEventsRequest) (*datastore.ListRegistrationEntryEventsResponse, error) {
-	query := db.Model(&RegisteredEntryEvent{}).Select("id", "entry_id").Order("id")
-	if req.GreaterThanEventID != 0 {
-		query = query.Where("id > ?", req.GreaterThanEventID)
-	}
-	if req.LessThanEventID != 0 {
-		query = query.Where("id < ?", req.LessThanEventID)
-	}
-	var events []RegisteredEntryEvent
-	if err := query.Find(&events).Error; err != nil {
-		return nil, sqlcommon.NewWrappedSQLError(err)
-	}
-	resp := &datastore.ListRegistrationEntryEventsResponse{Events: make([]datastore.RegistrationEntryEvent, len(events))}
-	for i, e := range events {
-		resp.Events[i] = datastore.RegistrationEntryEvent{EventID: e.ID, EntryID: e.EntryID}
-	}
-	return resp, nil
 }
 
 func validateRegistrationEntry(entry *common.RegistrationEntry) error {
