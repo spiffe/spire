@@ -20,6 +20,7 @@ agent-cli 85
 force-rotation-self-signed 80
 k8s 80
 agent-xds-failover 75
+key-manager-awskms 70
 key-manager-kmip 70
 upstream-authority-cert-manager 70
 rotation 55
