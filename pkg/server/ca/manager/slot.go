@@ -726,6 +726,8 @@ func keyActivationThreshold(issuedAt, notAfter time.Time) time.Time {
 }
 
 type x509CASlot struct {
+	preparationWindow time.Duration
+
 	id                  string
 	issuedAt            time.Time
 	x509CA              *ca.X509CA
@@ -760,7 +762,13 @@ func (s *x509CASlot) Reset() {
 }
 
 func (s *x509CASlot) ShouldPrepareNext(now time.Time) bool {
-	return s.x509CA != nil && now.After(preparationThreshold(s.issuedAt, s.expiration()))
+	if s.x509CA == nil {
+		return false
+	}
+	if s.preparationWindow > 0 {
+		return now.After(s.expiration().Add(-s.preparationWindow))
+	}
+	return now.After(preparationThreshold(s.issuedAt, s.expiration()))
 }
 
 func (s *x509CASlot) ShouldActivateNext(now time.Time) bool {
