@@ -65,19 +65,38 @@ check-data() {
     done
 }
 
+# v1-opens counts the "Opening SQL database" lines, which only the v1 "sql"
+# plugin logs, once each time it starts.
+v1-opens() {
+    docker compose logs spire-server | grep -c "Opening SQL database" || true
+}
+
+# check-plugin checks that the plugin that started is the configured one.
+check-plugin() {
+    local plugin=$1 before=$2 want
+    want=$((before + 1))
+    if [ "${plugin}" = "sql_v2" ]; then
+        want=${before}
+    fi
+    [ "$(v1-opens)" -eq "${want}" ] || fail-now "the server did not start the ${plugin} plugin"
+}
+
 # run-switch starts the server with each plugin in turn on one database. Each
 # phase checks the data written so far and adds an entry.
 run-switch() {
     local database_type=$1 connection_string=$2
     shift 2
-    local n=0 plugin
+    local n=0 plugin before
     for plugin in "$@"; do
         log-info "running the server with DataStore \"${plugin}\" on ${database_type}..."
         set-plugin "${plugin}" "${database_type}" "${connection_string}"
         if [ "${n}" -eq 0 ]; then
             start-server-and-agent
+            check-plugin "${plugin}" 0
         else
+            before=$(v1-opens)
             docker-spire-server-restart spire-server
+            check-plugin "${plugin}" "${before}"
             check-data "${n}"
         fi
         n=$((n + 1))

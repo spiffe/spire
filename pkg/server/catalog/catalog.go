@@ -234,25 +234,29 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 
 	pluginNotes = make(map[string][]string)
 	dataStoreConfigs, pluginConfigs := config.PluginConfigs.FilterByType(dataStoreType)
-	datastorePluginId := fmt.Sprintf("%s \"%s\"", dataStoreType, ds_sql.PluginName)
+	dsName := ds_sql.PluginName
+	if len(dataStoreConfigs) != 0 {
+		dsName = dataStoreConfigs[0].Name
+	}
+	datastorePluginId := fmt.Sprintf("%s \"%s\"", dataStoreType, dsName)
 	if len(dataStoreConfigs) == 0 {
 		pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], "'datastore' must be configured")
-	} else if ds, err := newSQLDataStore(dataStoreConfigs[0].Name, config.Log); err != nil {
-		datastorePluginId = fmt.Sprintf("%s \"%s\"", dataStoreType, dataStoreConfigs[0].Name)
+	} else if dataStoreConfigs[0].IsExternal() {
+		pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], errDataStorePluggability.Error())
+	} else if ds, err := newSQLDataStore(dsName, config.Log); err != nil {
 		pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], err.Error())
 	} else {
-		datastorePluginId = fmt.Sprintf("%s \"%s\"", dataStoreType, dataStoreConfigs[0].Name)
 		dsConfigString, dsConfigFormat, err := catalog.GetPluginConfigString(dataStoreConfigs[0])
 		if err != nil {
 			return nil, fmt.Errorf("failed to get DataStore configuration: %w", err)
 		}
 
 		resp, err := ds.Validate(ctx, coreConfig, dsConfigString, dsConfigFormat)
-		if err != nil {
-			pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], err.Error())
-		}
-		if resp != nil && len(resp.Notes) != 0 {
+		switch {
+		case resp != nil && len(resp.Notes) != 0:
 			pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], resp.Notes...)
+		case err != nil:
+			pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], err.Error())
 		}
 
 		repo.dsCloser = ds

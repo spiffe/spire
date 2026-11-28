@@ -22,8 +22,7 @@ func Test(t *testing.T) {
 		prepareConfig func(dir string, config *catalog.Config)
 		expectErr     string
 		expectLogs    []spiretest.LogEntry
-		// expectDDL is in the bundles table DDL of the plugin that loaded: v1
-		// writes varchar(255) and v2 writes text.
+		// expectDDL appears in the bundles table DDL: v1 writes varchar(255), v2 writes text.
 		expectDDL string
 	}{
 		{
@@ -121,27 +120,40 @@ func Test(t *testing.T) {
 }
 
 func TestValidateConfigDataStore(t *testing.T) {
+	pluggability := `pluggability for the DataStore is deprecated; only the built-in "sql" and "sql_v2" plugins are supported`
 	for _, tt := range []struct {
-		name       string
-		config     string
-		expectNote string
+		desc        string
+		name        string
+		config      string
+		external    bool
+		expectNotes []string
 	}{
-		{name: "sql", config: `database_type = "sqlite3"`, expectNote: "datastore-sql: connection_string must be set"},
-		{name: "sql_v2", config: `database_type = "sqlite3"`, expectNote: "datastore-sql: connection_string must be set"},
-		{name: "other", expectNote: `pluggability for the DataStore is deprecated; only the built-in "sql" and "sql_v2" plugins are supported`},
+		{desc: "sql valid", name: "sql", config: `database_type = "sqlite3"
+connection_string = "test.db"`},
+		{desc: "sql_v2 valid", name: "sql_v2", config: `database_type = "sqlite3"
+connection_string = "test.db"`},
+		{desc: "sql missing connection string", name: "sql", config: `database_type = "sqlite3"`, expectNotes: []string{"datastore-sql: connection_string must be set"}},
+		{desc: "sql_v2 missing connection string", name: "sql_v2", config: `database_type = "sqlite3"`, expectNotes: []string{"datastore-sql: connection_string must be set"}},
+		{desc: "sql_v2 invalid HCL", name: "sql_v2", config: `database_type = "sqlite3`, expectNotes: []string{"At 1:25: literal not terminated"}},
+		{desc: "sql_v2 external", name: "sql_v2", external: true, expectNotes: []string{pluggability}},
+		{desc: "unknown", name: "other", expectNotes: []string{pluggability}},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(tt.desc, func(t *testing.T) {
 			log, _ := test.NewNullLogger()
+			pluginConfig := commoncatalog.PluginConfig{
+				Type:       "DataStore",
+				Name:       tt.name,
+				DataSource: commoncatalog.FixedData{Data: tt.config, Format: commoncatalog.ConfigFormatHCL},
+			}
+			if tt.external {
+				pluginConfig.Path = "does-not-exist"
+			}
 			notes, err := catalog.ValidateConfig(context.Background(), catalog.Config{
-				Log: log,
-				PluginConfigs: catalog.PluginConfigs{{
-					Type:       "DataStore",
-					Name:       tt.name,
-					DataSource: commoncatalog.FixedData{Data: tt.config, Format: commoncatalog.ConfigFormatHCL},
-				}},
+				Log:           log,
+				PluginConfigs: catalog.PluginConfigs{pluginConfig},
 			})
 			require.NoError(t, err)
-			require.Contains(t, notes[fmt.Sprintf("DataStore %q", tt.name)], tt.expectNote)
+			require.Equal(t, tt.expectNotes, notes[fmt.Sprintf("DataStore %q", tt.name)])
 		})
 	}
 }
