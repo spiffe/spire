@@ -10,6 +10,7 @@ datastore-mysql 230
 broker-api-k8s 220
 k8s-sigstore 200
 datastore-postgres-replication 190
+datastore-sql-v2-switch 190
 nested-rotation 170
 key-manager-vault 150
 upstream-authority-vault 150

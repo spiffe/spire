@@ -20,6 +20,24 @@ documentation for the Go [`database/sql`](https://pkg.go.dev/database/sql#DB) pa
 
 > **Note:** The SQL plugin uses an internal default setting of 30 seconds for the maximum idle time per connection (ConnMaxIdleTime). This setting is not configurable through the plugin configuration.
 
+## Experimental: DataStore "sql_v2"
+
+`sql_v2` is a new implementation of this plugin built on a newer version of the GORM library. It takes the same
+configuration options and uses the same database schema, so it can be enabled by changing only the plugin name:
+
+```hcl
+    DataStore "sql_v2" {
+        plugin_data {
+            database_type = "sqlite3"
+            connection_string = "/opt/spire/data/server/datastore.sqlite3"
+        }
+    }
+```
+
+An existing database needs no data migration, and the server can be switched back to `sql` at any time. `sql_v2` is
+experimental: try it outside production first. Running `sql` and `sql_v2` servers on the same database at the same
+time has not been tested. `sql` remains the default.
+
 ## Database configurations
 
 ### `database_type = "sqlite3"`
