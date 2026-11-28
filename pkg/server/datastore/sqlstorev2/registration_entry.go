@@ -27,6 +27,19 @@ const (
 	maxAdditionalAttributesSize = 65535
 )
 
+// entryColumns are the registered_entries columns an entry is built from, in
+// the order scanEntryRows expects after the row kind columns.
+const entryColumns = "entry_id, spiffe_id, parent_id, ttl, admin, downstream, expiry, store_svid, hint, created_at, revision_number, jwt_svid_ttl, additional_attributes"
+
+// entryRowsQuery reads entries and child rows as (entry id, kind, child id, s1,
+// s2, entry columns): kind 0 the entry, 1 a selector (s1, s2), 2 a DNS name and
+// 3 a trust domain (s1). The entry branch types the others' NULLs on PostgreSQL.
+const entryRowsQuery = `SELECT id AS e_id, 0 AS kind, 0 AS child_id, '' AS s1, '' AS s2, ` + entryColumns + ` FROM registered_entries WHERE %s
+UNION ALL SELECT registered_entry_id, 1, id, type, value, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM selectors WHERE %s
+UNION ALL SELECT registered_entry_id, 2, id, value, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM dns_names WHERE %s
+UNION ALL SELECT f.registered_entry_id, 3, b.id, b.trust_domain, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM federated_registration_entries f JOIN bundles b ON b.id = f.bundle_id WHERE %s
+ORDER BY e_id, kind, child_id`
+
 // entryFetchChunk caps the entry IDs loaded by one statement. Tests lower it
 // to cover chunking, so tests in this package must not run in parallel.
 var entryFetchChunk = 1000
@@ -532,19 +545,6 @@ func listRegistrationEntries(db *gorm.DB, dbType string, req *datastore.ListRegi
 	}
 	return resp, nil
 }
-
-// entryColumns are the registered_entries columns an entry is built from, in
-// the order scanEntryRows expects after the row kind columns.
-const entryColumns = "entry_id, spiffe_id, parent_id, ttl, admin, downstream, expiry, store_svid, hint, created_at, revision_number, jwt_svid_ttl, additional_attributes"
-
-// entryRowsQuery reads entries and child rows as (entry id, kind, child id, s1,
-// s2, entry columns): kind 0 the entry, 1 a selector (s1, s2), 2 a DNS name and
-// 3 a trust domain (s1). The entry branch types the others' NULLs on PostgreSQL.
-const entryRowsQuery = `SELECT id AS e_id, 0 AS kind, 0 AS child_id, '' AS s1, '' AS s2, ` + entryColumns + ` FROM registered_entries WHERE %s
-UNION ALL SELECT registered_entry_id, 1, id, type, value, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM selectors WHERE %s
-UNION ALL SELECT registered_entry_id, 2, id, value, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM dns_names WHERE %s
-UNION ALL SELECT f.registered_entry_id, 3, b.id, b.trust_domain, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM federated_registration_entries f JOIN bundles b ON b.id = f.bundle_id WHERE %s
-ORDER BY e_id, kind, child_id`
 
 // loadEntries returns, in id order, the entries whose id matches cond (with
 // %[1]s for the id column) and the last entry's id. prepare suits fixed-text

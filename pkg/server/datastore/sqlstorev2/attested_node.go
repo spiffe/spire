@@ -27,6 +27,20 @@ const defaultPruneAttestedNodesBatchSize = 1000
 // order scanAttestedNode expects.
 var attestedNodeColumns = []string{"attested_node_entries.id", "attested_node_entries.spiffe_id", "data_type", "serial_number", "expires_at", "new_serial_number", "new_expires_at", "can_reattest", "agent_version"}
 
+// supersetMatch is how a query checks that a row has every selector of a set.
+type supersetMatch int
+
+const (
+	// matchByCount counts matching selector rows; for tables without a
+	// (type, value) index, where a check per selector would scan.
+	matchByCount supersetMatch = iota
+	// matchEachIn checks each selector with IN, starting from the rarest.
+	matchEachIn
+	// matchEachExists checks each selector with a correlated EXISTS, cheapest
+	// when other filters already leave few rows.
+	matchEachExists
+)
+
 func (ds *Plugin) CreateAttestedNode(ctx context.Context, node *common.AttestedNode) (attestedNode *common.AttestedNode, err error) {
 	if node == nil {
 		return nil, sqlcommon.NewSQLError("invalid request: missing attested node")
@@ -293,20 +307,6 @@ func filterNodes(query *gorm.DB, dbType string, f nodeFilter) *gorm.DB {
 func filterNodesBySelectors(query *gorm.DB, dbType string, by *datastore.BySelectors) *gorm.DB {
 	return filterBySelectors(query, dbType, by, "node_resolver_map_entries", "spiffe_id", "attested_node_entries.spiffe_id", matchByCount)
 }
-
-// supersetMatch is how a query checks that a row has every selector of a set.
-type supersetMatch int
-
-const (
-	// matchByCount counts matching selector rows; for tables without a
-	// (type, value) index, where a check per selector would scan.
-	matchByCount supersetMatch = iota
-	// matchEachIn checks each selector with IN, starting from the rarest.
-	matchEachIn
-	// matchEachExists checks each selector with a correlated EXISTS, cheapest
-	// when other filters already leave few rows.
-	matchEachExists
-)
 
 // filterBySelectors restricts query to rows whose selectors (in table, linked
 // by owner to outer) match by: MatchAny shares one, Superset has all, Subset
