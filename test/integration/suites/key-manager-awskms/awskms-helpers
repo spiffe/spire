@@ -76,6 +76,8 @@ der-certs-to-pem() {
 # Mints an X509-SVID and a JWT-SVID, which makes the server sign with the X509
 # CA key and the JWT signing key held in KMS. The X509-SVID is verified against
 # the trust bundle to make sure that the signature produced by KMS is valid.
+# The signature of the JWT-SVID is not verified: the server does not verify it
+# after signing, so the JWT-SVID only shows that KMS signs with the key.
 check-signing() {
     local server=$1
     local trust_domain=$2

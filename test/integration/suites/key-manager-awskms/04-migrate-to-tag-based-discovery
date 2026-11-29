@@ -25,6 +25,7 @@ assert-equal "JWT-Signer-A x509-CA-A x509-CA-B" "$(tagged-key-ids "${TRUST_DOMAI
 
 # Now that the keys are tagged, another restart finds them through the tags.
 docker-spire-server-restart "${SERVER}"
+check-log-line "${SERVER}" "No legacy keys required migration to tag-based discovery.*total_keys=3"
 assert-equal "${BUNDLE}" "$(fetch-bundle "${SERVER}")" "bundle of ${SERVER} after migration and restart"
 check-signing "${SERVER}" "${TRUST_DOMAIN}"
 
