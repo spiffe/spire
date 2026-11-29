@@ -16,8 +16,10 @@ cert-field() {
 
 # Prints how many CSRs the plugin has submitted to AWS Private CA.
 count-submitted-csrs() {
+    # errexit is off inside a command substitution, so a failure to get the
+    # logs is returned explicitly instead of being counted as zero CSRs.
     local logs
-    logs=$(docker compose logs "${SERVER}")
+    logs=$(docker compose logs "${SERVER}") || return 1
     echo "${logs}" | grep -c "Submitting CSR to ACM" || true
 }
 
