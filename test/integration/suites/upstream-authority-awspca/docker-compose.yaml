@@ -1,0 +1,50 @@
+# The AWS Emulator only serves HTTPS, with a certificate that it generates at
+# startup and that is only valid for 127.0.0.1 and localhost. It also generates
+# the credentials that requests must be signed with. For that reason:
+#
+# - every other service joins the network namespace of the emulator, so that
+#   the emulator is reachable on 127.0.0.1, and
+# - the emulator home directory, which holds the CA certificate and the
+#   credentials, is shared with the other services through a volume.
+x-aws-environment: &aws-environment
+  AWS_CA_BUNDLE: /home/emulator/.aws/emulator/9297/ca.pem
+  AWS_SHARED_CREDENTIALS_FILE: /home/emulator/.aws/emulator/9297/emulator_credentials
+  AWS_REGION: us-east-1
+  AWS_EC2_METADATA_DISABLED: "true"
+
+services:
+  aws-emulator:
+    image: aws-emulator:latest-local
+    command: ["--port", "9297", "--telemetry", "off"]
+    volumes:
+      - emulator-home:/home/emulator
+  # The emulator files are owned by uid 1000 and are not readable by others.
+  # The SPIRE server image runs with that uid by default. The server is not
+  # given AWS_ENDPOINT_URL, because the plugin is pointed at the emulator
+  # through its own "endpoint" setting.
+  spire-server:
+    image: spire-server:latest-local
+    network_mode: "service:aws-emulator"
+    environment: *aws-environment
+    volumes:
+      - ./conf/server:/opt/spire/conf/server
+      - emulator-home:/home/emulator:ro
+    command: ["-config", "/opt/spire/conf/server/server.conf"]
+  # Only used through "docker compose run", to set up the upstream CA. The run
+  # directory is mounted so that the CLI can read the files that the steps
+  # write.
+  aws-cli:
+    image: amazon/aws-cli:2.42.5
+    profiles: ["tools"]
+    network_mode: "service:aws-emulator"
+    working_dir: /work
+    environment:
+      <<: *aws-environment
+      AWS_ENDPOINT_URL: https://127.0.0.1:9297
+      AWS_PAGER: ""
+    volumes:
+      - emulator-home:/home/emulator:ro
+      - .:/work:ro
+
+volumes:
+  emulator-home:

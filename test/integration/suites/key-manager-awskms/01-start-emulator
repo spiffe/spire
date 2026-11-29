@@ -2,9 +2,4 @@
 
 source ./awskms-helpers
 
-docker-up aws-emulator
-
-# Retry to harden against transient pulls of the AWS CLI image.
-retry docker compose --profile tools pull aws-cli || fail-now "failed to pull the AWS CLI image"
-
-wait-for-emulator
+start-aws-emulator

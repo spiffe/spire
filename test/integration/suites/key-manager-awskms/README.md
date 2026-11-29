@@ -40,8 +40,10 @@ EC P-256, EC P-384 and RSA 2048 keys.
 ## The AWS Emulator
 
 AWS does not publish a container image of the emulator, so the suite builds
-one from the Dockerfile of the AWS Emulator user guide, which installs the
-latest LTS package.
+one from the Dockerfile of the AWS Emulator user guide, which installs a
+pinned version of the LTS package. The Dockerfile and the helpers that build
+and start the emulator are shared with the other suites that use it, in
+`test/integration/setup/aws-emulator`.
 
 The emulator only serves HTTPS, with a certificate that is generated at
 startup and is only valid for `127.0.0.1` and `localhost`. The SPIRE servers
