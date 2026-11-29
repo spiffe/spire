@@ -1,0 +1,32 @@
+#!/bin/bash
+
+source ./awskms-helpers
+
+SERVER=spire-server-legacy
+TRUST_DOMAIN=legacy.test
+SERVER_ID=legacy-server
+
+# Enabling tag-based discovery on a server that has keys created in the legacy
+# mode makes the plugin find those keys through their aliases one last time
+# and tag them.
+BUNDLE=$(fetch-bundle "${SERVER}")
+
+log-info "enabling tag-based key discovery on ${SERVER}..."
+sed -i.bak "s#enable_tag_based_key_discovery = false#enable_tag_based_key_discovery = true#" \
+    conf/server-legacy/server.conf
+docker-spire-server-restart "${SERVER}"
+check-log-line "${SERVER}" "Tag-based key discovery enabled"
+
+assert-equal "${BUNDLE}" "$(fetch-bundle "${SERVER}")" "bundle of ${SERVER} after migration"
+check-signing "${SERVER}" "${TRUST_DOMAIN}"
+
+log-info "checking that the existing keys were tagged..."
+assert-equal "JWT-Signer-A x509-CA-A x509-CA-B" "$(tagged-key-ids "${TRUST_DOMAIN}" "${SERVER_ID}" | xargs)" "tagged keys of ${SERVER}"
+
+# Now that the keys are tagged, another restart finds them through the tags.
+docker-spire-server-restart "${SERVER}"
+check-log-line "${SERVER}" "No legacy keys required migration to tag-based discovery.*total_keys=3"
+assert-equal "${BUNDLE}" "$(fetch-bundle "${SERVER}")" "bundle of ${SERVER} after migration and restart"
+check-signing "${SERVER}" "${TRUST_DOMAIN}"
+
+docker-stop "${SERVER}"

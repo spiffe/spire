@@ -1,0 +1,13 @@
+#!/bin/bash
+
+# The package is published per architecture, named after "uname -m" on Linux.
+EMULATOR_ARCH=$(uname -m)
+if [ "${EMULATOR_ARCH}" = "arm64" ]; then
+    EMULATOR_ARCH=aarch64
+fi
+
+log-info "building the AWS Emulator image..."
+retry docker build \
+    --build-arg "EMULATOR_ARCH=${EMULATOR_ARCH}" \
+    -f Dockerfile.aws-emulator \
+    -t aws-emulator:latest-local . || fail-now "failed to build the AWS Emulator image"
