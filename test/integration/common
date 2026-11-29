@@ -523,8 +523,11 @@ start-kind-cluster() {
     # attempt its own (un-retried) pull during cluster creation.
     retry docker pull "${K8SIMAGE}" || fail-now "unable to pull node image ${K8SIMAGE}"
 
+    # Retry to harden against a slow runner, where the control plane can time
+    # out while the cluster is being set up. kind deletes the nodes of a
+    # cluster that it fails to create, so every attempt starts from scratch.
     log-info "starting cluster..."
-    "${kind_path}" create cluster --name "${kind_name}" --config "${kind_config_path}" --image "${K8SIMAGE}" || fail-now "unable to create cluster"
+    retry "${kind_path}" create cluster --name "${kind_name}" --config "${kind_config_path}" --image "${K8SIMAGE}" || fail-now "unable to create cluster"
 }
 
 load-images() {
