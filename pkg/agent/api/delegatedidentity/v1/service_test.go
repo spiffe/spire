@@ -1024,14 +1024,18 @@ func runTest(t *testing.T, params testParams, fn func(ctx context.Context, clien
 	log.Level = logrus.DebugLevel
 
 	manager := &FakeManager{
-		Manager:     nil,
-		ca:          params.CA,
-		identities:  params.Identities,
-		updates:     params.Updates,
-		cacheUpdate: params.CacheUpdates,
-		jwtSVIDs:    params.JwtSVIDS,
-		err:         params.ManagerErr,
+		Manager:    nil,
+		ca:         params.CA,
+		identities: params.Identities,
+		updates:    params.Updates,
+		jwtSVIDs:   params.JwtSVIDS,
+		err:        params.ManagerErr,
 	}
+
+	// Build the bundle cache here, before the service starts, so the handler
+	// goroutine only reads from it.
+	manager.bundleCache = cache.NewBundleCache(trustDomain1, bundle1)
+	manager.bundleCache.Update(params.CacheUpdates)
 
 	service := New(Config{
 		Log:                 log,
@@ -1092,15 +1096,15 @@ func (fa FakeWorkloadPIDAttestor) AttestReference(_ context.Context, _ *anypb.An
 type FakeManager struct {
 	manager.Manager
 
-	ca          *testca.CA
-	identities  []cache.X509Identity
-	jwtSVIDs    map[spiffeid.ID]*client.JWTSVID
-	updates     []*cache.X509WorkloadUpdate
-	cacheUpdate map[spiffeid.TrustDomain]*cache.Bundle
+	ca         *testca.CA
+	identities []cache.X509Identity
+	jwtSVIDs   map[spiffeid.ID]*client.JWTSVID
+	updates    []*cache.X509WorkloadUpdate
 
 	// bundleCache backs the stream returned by SubscribeToBundleChanges. It
-	// is retained so tests can push additional bundle updates (e.g. removal
-	// of a federated trust domain) after a subscription has been established.
+	// is built by runTest before the service starts and retained so tests can
+	// push additional bundle updates (e.g. removal of a federated trust
+	// domain) after a subscription has been established.
 	bundleCache *cache.BundleCache
 
 	subscribers atomic.Int32
@@ -1212,9 +1216,6 @@ func utilIDProtoFromString(t *testing.T, id string) *types.SPIFFEID {
 }
 
 func (m *FakeManager) SubscribeToBundleChanges() *cache.BundleStream {
-	m.bundleCache = cache.NewBundleCache(trustDomain1, bundle1)
-	m.bundleCache.Update(m.cacheUpdate)
-
 	return m.bundleCache.SubscribeToBundleChanges()
 }
 
