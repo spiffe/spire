@@ -39,7 +39,7 @@ services:
     command: ["-config", "/opt/spire/conf/server/server.conf"]
   # Only used through "docker compose run", to inspect the emulator state.
   aws-cli:
-    image: public.ecr.aws/aws-cli/aws-cli:2.42.5
+    image: amazon/aws-cli:2.42.5
     profiles: ["tools"]
     network_mode: "service:aws-emulator"
     environment:
