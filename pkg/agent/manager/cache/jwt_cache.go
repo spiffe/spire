@@ -82,9 +82,7 @@ func (c *JWTSVIDCache) SetJWTSVID(spiffeID spiffeid.ID, audience []string, svid 
 	defer c.mu.Unlock()
 
 	// Updating an existing entry does not grow the cache, so it must not
-	// evict anything: refresh the value and its recency. Evicting before
-	// this check would drop an unrelated entry (or shrink the cache) every
-	// time an SVID is renewed while the cache is at capacity.
+	// evict anything: refresh the value and its recency.
 	if svidElement, ok := c.svids[key]; ok {
 		svidElement.Value = jwtSvidElement{
 			key:  key,

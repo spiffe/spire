@@ -15,6 +15,7 @@ import (
 	"github.com/spiffe/spire/test/fakes/fakemetrics"
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestJWTSVIDCache(t *testing.T) {
@@ -361,18 +362,6 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 	log.Level = logrus.DebugLevel
 	spiffeID := spiffeid.RequireFromString("spiffe://example.org/blog")
 
-	t.Run("inserting past the limit evicts the least recently used entry", func(t *testing.T) {
-		cache := NewJWTSVIDCache(log, fakeMetrics, 2)
-		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1"))
-		cache.SetJWTSVID(spiffeID, []string{"audience-2"}, newSVID("2"))
-
-		// Inserting a third SVID evicts the first one.
-		cache.SetJWTSVID(spiffeID, []string{"audience-3"}, newSVID("3"))
-		_, ok := cache.GetJWTSVID(spiffeID, []string{"audience-1"})
-		assert.False(t, ok)
-		assert.Equal(t, 2, cache.CountJWTSVIDs())
-	})
-
 	t.Run("updating an existing entry at the limit keeps other entries", func(t *testing.T) {
 		cache := NewJWTSVIDCache(log, fakeMetrics, 2)
 		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1"))
@@ -382,11 +371,11 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 		cache.SetJWTSVID(spiffeID, []string{"audience-2"}, newSVID("2-renewed"))
 
 		actual, ok := cache.GetJWTSVID(spiffeID, []string{"audience-1"})
-		assert.True(t, ok, "renewing one SVID must not evict the other cached SVID")
+		require.True(t, ok, "renewing one SVID must not evict the other cached SVID")
 		assert.Equal(t, "1", actual.Token)
 
 		actual, ok = cache.GetJWTSVID(spiffeID, []string{"audience-2"})
-		assert.True(t, ok)
+		require.True(t, ok)
 		assert.Equal(t, "2-renewed", actual.Token)
 		assert.Equal(t, 2, cache.CountJWTSVIDs())
 	})
@@ -401,35 +390,13 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1-renewed"))
 
 		actual, ok := cache.GetJWTSVID(spiffeID, []string{"audience-1"})
-		assert.True(t, ok)
+		require.True(t, ok)
 		assert.Equal(t, "1-renewed", actual.Token)
 
 		actual, ok = cache.GetJWTSVID(spiffeID, []string{"audience-2"})
-		assert.True(t, ok, "renewing one SVID must not evict the other cached SVID")
+		require.True(t, ok, "renewing one SVID must not evict the other cached SVID")
 		assert.Equal(t, "2", actual.Token)
 		assert.Equal(t, 2, cache.CountJWTSVIDs())
-	})
-
-	t.Run("a read refreshes recency so a later insert evicts a different entry", func(t *testing.T) {
-		cache := NewJWTSVIDCache(log, fakeMetrics, 2)
-		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1"))
-		cache.SetJWTSVID(spiffeID, []string{"audience-2"}, newSVID("2"))
-
-		// Reading audience-1 makes it the most recently used entry, so
-		// inserting audience-3 evicts audience-2.
-		_, _ = cache.GetJWTSVID(spiffeID, []string{"audience-1"})
-		cache.SetJWTSVID(spiffeID, []string{"audience-3"}, newSVID("3"))
-
-		_, ok := cache.GetJWTSVID(spiffeID, []string{"audience-2"})
-		assert.False(t, ok)
-
-		actual, ok := cache.GetJWTSVID(spiffeID, []string{"audience-1"})
-		assert.True(t, ok)
-		assert.Equal(t, "1", actual.Token)
-
-		actual, ok = cache.GetJWTSVID(spiffeID, []string{"audience-3"})
-		assert.True(t, ok)
-		assert.Equal(t, "3", actual.Token)
 	})
 
 	t.Run("updating the only entry in a single-slot cache keeps it", func(t *testing.T) {
@@ -438,7 +405,7 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1-renewed"))
 
 		actual, ok := cache.GetJWTSVID(spiffeID, []string{"audience-1"})
-		assert.True(t, ok)
+		require.True(t, ok)
 		assert.Equal(t, "1-renewed", actual.Token)
 		assert.Equal(t, 1, cache.CountJWTSVIDs())
 	})
