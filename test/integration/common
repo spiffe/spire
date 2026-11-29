@@ -142,6 +142,26 @@ assert-spire-bundle-unchanged() {
     fi
 }
 
+assert-equal() {
+    local want=$1
+    local got=$2
+    local context=$3
+    if [ "${want}" != "${got}" ]; then
+        fail-now "${context}: expected \"${want}\", got \"${got}\""
+    fi
+}
+
+# Prints as PEM the base64 encoded DER certificates that the given jq filter
+# selects from the given JSON file.
+der-certs-to-pem() {
+    local filter=$1
+    local file=$2
+    local cert
+    for cert in $(jq -r "${filter}" "${file}"); do
+        echo "${cert}" | base64 -d | openssl x509 -inform DER
+    done
+}
+
 docker-stop() {
     if [ $# -eq 0 ]; then
         log-debug "stopping services..."

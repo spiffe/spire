@@ -1,0 +1,50 @@
+#!/bin/bash
+
+# Helpers for the suites that run against the AWS Emulator. They expect the
+# docker-compose.yaml of the suite to define an "aws-emulator" service that
+# runs the aws-emulator:latest-local image, and an "aws-cli" service in the
+# "tools" profile.
+
+build-aws-emulator-image() {
+    # The package is published per architecture, named after "uname -m" on
+    # Linux.
+    local arch
+    arch=$(uname -m)
+    if [ "${arch}" = "arm64" ]; then
+        arch=aarch64
+    fi
+
+    log-info "building the AWS Emulator image..."
+    retry docker build \
+        --build-arg "EMULATOR_ARCH=${arch}" \
+        -t aws-emulator:latest-local \
+        "${ROOTDIR}/setup/aws-emulator" || fail-now "failed to build the AWS Emulator image"
+}
+
+# Runs the AWS CLI against the AWS Emulator.
+aws-cli() {
+    docker compose run --rm -T aws-cli "$@"
+}
+
+wait-for-emulator() {
+    local maxchecks=30
+    local interval=1
+    for ((i=1;i<=maxchecks;i++)); do
+        log-info "checking for the AWS Emulator to be ready ($i of $maxchecks max)..."
+        if aws-cli sts get-caller-identity; then
+            return 0
+        fi
+        sleep "${interval}"
+    done
+
+    fail-now "timed out waiting for the AWS Emulator to be ready"
+}
+
+start-aws-emulator() {
+    docker-up aws-emulator
+
+    # Retry to harden against transient pulls of the AWS CLI image.
+    retry docker compose --profile tools pull aws-cli || fail-now "failed to pull the AWS CLI image"
+
+    wait-for-emulator
+}
