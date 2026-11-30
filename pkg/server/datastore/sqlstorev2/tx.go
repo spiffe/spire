@@ -2,6 +2,7 @@ package sqlstorev2
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"github.com/spiffe/spire/pkg/server/datastore"
@@ -70,19 +71,54 @@ func (ds *Plugin) withReadTx(ctx context.Context, op func(tx *gorm.DB) error) er
 // transaction to save the BEGIN and ROLLBACK round-trips. Stale reads use the
 // read-only connection when one is configured.
 func (ds *Plugin) withReadDB(ctx context.Context, consistency datastore.DataConsistency, op func(db *gorm.DB) error) error {
-	ds.mu.Lock()
-	db := ds.db
-	if consistency == datastore.TolerateStale && ds.roDb != nil {
-		db = ds.roDb
-	}
-	ds.mu.Unlock()
-	if db == nil {
-		return sqlcommon.NewSQLError("datastore is not configured")
+	db, err := ds.readDB(consistency)
+	if err != nil {
+		return err
 	}
 	if err := op(db.WithContext(ctx)); err != nil {
 		return gormToGRPCStatus(db.dialect, err)
 	}
 	return nil
+}
+
+// withReadSnapshot is withReadDB for an op that issues several read
+// statements: they run in a read-only transaction and see one snapshot.
+func (ds *Plugin) withReadSnapshot(ctx context.Context, consistency datastore.DataConsistency, op func(db *gorm.DB) error) error {
+	db, err := ds.readDB(consistency)
+	if err != nil {
+		return err
+	}
+
+	// PostgreSQL's default READ COMMITTED takes a snapshot per statement.
+	// A SQLite transaction always reads one snapshot.
+	var opts *sql.TxOptions
+	if !sqlcommon.IsSQLiteDbType(db.databaseType) {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	tx := db.WithContext(ctx).Begin(opts)
+	if err := tx.Error; err != nil {
+		return gormToGRPCStatus(db.dialect, sqlcommon.NewWrappedSQLError(err))
+	}
+	defer tx.Rollback()
+	if err := op(tx); err != nil {
+		return gormToGRPCStatus(db.dialect, err)
+	}
+	return nil
+}
+
+// readDB returns the connection for a read: the read-only one for stale reads
+// when configured.
+func (ds *Plugin) readDB(consistency datastore.DataConsistency) (*sqlDB, error) {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	db := ds.db
+	if consistency == datastore.TolerateStale && ds.roDb != nil {
+		db = ds.roDb
+	}
+	if db == nil {
+		return nil, sqlcommon.NewSQLError("datastore is not configured")
+	}
+	return db, nil
 }
 
 func (ds *Plugin) withTx(ctx context.Context, op func(tx *gorm.DB) error, readOnly, lockRows bool) error {

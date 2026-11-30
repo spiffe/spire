@@ -308,17 +308,21 @@ func (s *Service) SubscribeToX509Bundles(_ *delegatedidentityv1.SubscribeToX509B
 
 	subscriber := s.manager.SubscribeToBundleChanges()
 
+	send := func(bundles map[spiffeid.TrustDomain]*cache.Bundle) error {
+		// Rebuild the map each tick — Next()/Value() return the full set of
+		// trust domains, so reusing the previous map would leave entries for
+		// trust domains that have since been removed.
+		caCerts := make(map[string][]byte, len(bundles))
+		for td, bundle := range bundles {
+			caCerts[td.IDString()] = marshalBundle(bundle.X509Authorities())
+		}
+		return stream.Send(&delegatedidentityv1.SubscribeToX509BundlesResponse{
+			CaCertificates: caCerts,
+		})
+	}
+
 	// send initial update....
-	caCerts := make(map[string][]byte)
-	for td, bundle := range subscriber.Value() {
-		caCerts[td.IDString()] = marshalBundle(bundle.X509Authorities())
-	}
-
-	resp := &delegatedidentityv1.SubscribeToX509BundlesResponse{
-		CaCertificates: caCerts,
-	}
-
-	if err := stream.Send(resp); err != nil {
+	if err := send(subscriber.Value()); err != nil {
 		return err
 	}
 
@@ -329,15 +333,7 @@ func (s *Service) SubscribeToX509Bundles(_ *delegatedidentityv1.SubscribeToX509B
 				return err
 			}
 
-			for td, bundle := range subscriber.Next() {
-				caCerts[td.IDString()] = marshalBundle(bundle.X509Authorities())
-			}
-
-			resp := &delegatedidentityv1.SubscribeToX509BundlesResponse{
-				CaCertificates: caCerts,
-			}
-
-			if err := stream.Send(resp); err != nil {
+			if err := send(subscriber.Next()); err != nil {
 				return err
 			}
 
@@ -432,42 +428,36 @@ func (s *Service) SubscribeToJWTBundles(_ *delegatedidentityv1.SubscribeToJWTBun
 
 	subscriber := s.manager.SubscribeToBundleChanges()
 
-	// send initial update....
-	jwtbundles := make(map[string][]byte)
-	for td, bundle := range subscriber.Value() {
-		jwksBytes, err := bundleutil.MarshalJWTSVIDBundle(bundle, bundleutil.StandardJWKS())
-		if err != nil {
-			return err
+	send := func(bundles map[spiffeid.TrustDomain]*cache.Bundle) error {
+		// Rebuild the map each tick — Next()/Value() return the full set of
+		// trust domains, so reusing the previous map would leave entries for
+		// trust domains that have since been removed.
+		jwtbundles := make(map[string][]byte, len(bundles))
+		for td, bundle := range bundles {
+			jwksBytes, err := bundleutil.MarshalJWTSVIDBundle(bundle, bundleutil.StandardJWKS())
+			if err != nil {
+				return err
+			}
+			jwtbundles[td.IDString()] = jwksBytes
 		}
-		jwtbundles[td.IDString()] = jwksBytes
+		return stream.Send(&delegatedidentityv1.SubscribeToJWTBundlesResponse{
+			Bundles: jwtbundles,
+		})
 	}
 
-	resp := &delegatedidentityv1.SubscribeToJWTBundlesResponse{
-		Bundles: jwtbundles,
-	}
-
-	if err := stream.Send(resp); err != nil {
+	// send initial update....
+	if err := send(subscriber.Value()); err != nil {
 		return err
 	}
+
 	for {
 		select {
 		case <-subscriber.Changes():
 			if _, err := s.isCallerAuthorized(ctx, log, cachedSelectors); err != nil {
 				return err
 			}
-			for td, bundle := range subscriber.Next() {
-				jwksBytes, err := bundleutil.MarshalJWTSVIDBundle(bundle, bundleutil.StandardJWKS())
-				if err != nil {
-					return err
-				}
-				jwtbundles[td.IDString()] = jwksBytes
-			}
 
-			resp := &delegatedidentityv1.SubscribeToJWTBundlesResponse{
-				Bundles: jwtbundles,
-			}
-
-			if err := stream.Send(resp); err != nil {
+			if err := send(subscriber.Next()); err != nil {
 				return err
 			}
 		case <-ctx.Done():

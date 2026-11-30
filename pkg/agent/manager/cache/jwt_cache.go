@@ -81,6 +81,19 @@ func (c *JWTSVIDCache) SetJWTSVID(spiffeID spiffeid.ID, audience []string, svid 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Updating an existing entry does not grow the cache, so it must not
+	// evict anything: refresh the value and its recency.
+	if svidElement, ok := c.svids[key]; ok {
+		svidElement.Value = jwtSvidElement{
+			key:  key,
+			svid: svid,
+		}
+		c.lruList.MoveToFront(svidElement)
+		return
+	}
+
+	// Only a new entry can exceed the limit, so make room for it by evicting
+	// the least recently used one.
 	if len(c.svids) >= c.svidCacheMaxSize {
 		element := c.lruList.Back()
 		jwtSvidWithHash := element.Value.(jwtSvidElement)
@@ -88,20 +101,10 @@ func (c *JWTSVIDCache) SetJWTSVID(spiffeID spiffeid.ID, audience []string, svid 
 		c.lruList.Remove(element)
 	}
 
-	svidElement, ok := c.svids[key]
-	if ok {
-		svidElement.Value = jwtSvidElement{
-			key:  key,
-			svid: svid,
-		}
-		c.lruList.MoveToFront(svidElement)
-	} else {
-		svidElement = c.lruList.PushFront(jwtSvidElement{
-			key:  key,
-			svid: svid,
-		})
-		c.svids[key] = svidElement
-	}
+	c.svids[key] = c.lruList.PushFront(jwtSvidElement{
+		key:  key,
+		svid: svid,
+	})
 }
 
 func (c *JWTSVIDCache) TaintJWTSVIDs(ctx context.Context, taintedJWTAuthorities map[string]struct{}) {

@@ -23,6 +23,7 @@ agent-xds-failover 75
 key-manager-awskms 70
 key-manager-kmip 70
 upstream-authority-cert-manager 70
+upstream-authority-awspca 60
 rotation 55
 slurm-x509 50
 debug-endpoints 45

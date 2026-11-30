@@ -1,0 +1,5 @@
+#!/bin/bash
+
+source ./awspca-helpers
+
+start-aws-emulator
