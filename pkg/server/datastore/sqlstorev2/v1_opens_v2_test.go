@@ -17,7 +17,6 @@ import (
 	"github.com/spiffe/spire/proto/spire/common"
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestV1OpensV2DatabaseSQLite(t *testing.T) {
@@ -105,35 +104,21 @@ func writeRowsWithV2(t *testing.T, hcl string) storedRows {
 	rows.caJournal, err = ds.SetCAJournal(ctx, &datastore.CAJournal{Data: []byte("journal"), ActiveX509AuthorityID: "x509"})
 	require.NoError(t, err)
 
-	// Entries go in with SQL until v2 implements entry writes.
-	for _, stmt := range []string{
-		`INSERT INTO registered_entries (created_at, updated_at, entry_id, spiffe_id, parent_id, ttl, admin, downstream, expiry, revision_number, store_svid, hint, jwt_svid_ttl)
-			VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'entry', 'spiffe://example.org/workload', 'spiffe://example.org/node', 10, true, true, 4000000000, 2, false, 'hint', 20)`,
-		`INSERT INTO selectors (created_at, updated_at, registered_entry_id, type, value)
-			SELECT CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, id, 'b', '2' FROM registered_entries WHERE entry_id = 'entry'`,
-		`INSERT INTO dns_names (created_at, updated_at, registered_entry_id, value)
-			SELECT CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, id, 'example.org' FROM registered_entries WHERE entry_id = 'entry'`,
-		`INSERT INTO federated_registration_entries (bundle_id, registered_entry_id)
-			SELECT b.id, e.id FROM bundles b, registered_entries e WHERE b.trust_domain = 'spiffe://other.org' AND e.entry_id = 'entry'`,
-		`INSERT INTO registered_entries_events (created_at, updated_at, entry_id) VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'entry')`,
-	} {
-		require.NoError(t, ds.RawExec(stmt))
-	}
-	rows.entry = &common.RegistrationEntry{
-		EntryId:        "entry",
-		SpiffeId:       "spiffe://example.org/workload",
-		ParentId:       "spiffe://example.org/node",
-		X509SvidTtl:    10,
-		JwtSvidTtl:     20,
-		Admin:          true,
-		Downstream:     true,
-		EntryExpiry:    4000000000,
-		RevisionNumber: 2,
-		Hint:           "hint",
-		Selectors:      []*common.Selector{{Type: "b", Value: "2"}},
-		DnsNames:       []string{"example.org"},
-		FederatesWith:  []string{"spiffe://other.org"},
-	}
+	rows.entry, err = ds.CreateRegistrationEntry(ctx, &common.RegistrationEntry{
+		EntryId:       "entry",
+		SpiffeId:      "spiffe://example.org/workload",
+		ParentId:      "spiffe://example.org/node",
+		X509SvidTtl:   10,
+		JwtSvidTtl:    20,
+		Admin:         true,
+		Downstream:    true,
+		EntryExpiry:   4000000000,
+		Hint:          "hint",
+		Selectors:     []*common.Selector{{Type: "b", Value: "2"}},
+		DnsNames:      []string{"example.org"},
+		FederatesWith: []string{"spiffe://other.org"},
+	})
+	require.NoError(t, err)
 	return rows
 }
 
@@ -180,12 +165,7 @@ func requireV1ReadsRows(t *testing.T, hcl string, want storedRows) {
 
 	entries, err := ds.FetchRegistrationEntries(ctx, []string{want.entry.EntryId})
 	require.NoError(t, err)
-	entry := entries[want.entry.EntryId]
-	require.NotNil(t, entry)
-	require.NotZero(t, entry.CreatedAt)
-	wantEntry := proto.CloneOf(want.entry)
-	wantEntry.CreatedAt = entry.CreatedAt
-	spiretest.RequireProtoEqual(t, wantEntry, entry)
+	spiretest.RequireProtoEqual(t, want.entry, entries[want.entry.EntryId])
 
 	entryEvents, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{})
 	require.NoError(t, err)
