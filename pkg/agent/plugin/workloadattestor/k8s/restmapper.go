@@ -30,7 +30,6 @@ type refreshableRESTMapper struct {
 
 	refreshCooldown time.Duration
 	lastMissRefresh time.Time
-	lastRefresh     time.Time
 	now             func() time.Time
 }
 
@@ -41,7 +40,6 @@ func newRefreshableRESTMapper(mapper meta.RESTMapper, newMapper func() (meta.RES
 		refreshCooldown: restMapperRefreshCooldown,
 		now:             time.Now,
 	}
-	m.lastRefresh = m.now()
 	return m
 }
 
@@ -84,27 +82,17 @@ func (m *refreshableRESTMapper) refreshAfterMiss() error {
 		return nil
 	}
 	m.lastMissRefresh = now
-	m.lastRefresh = now
 	m.mapper = mapper
 	m.gen++
 	return nil
 }
 
-// refreshIfStale replaces the mapper when its discovery information is older
-// than ttl. The replacement mapper is built before the lock is taken, so slow
-// or failing discovery does not block lookups. If discovery fails, the current
-// mapper is kept so objects that were previously attested remain resolvable.
-func (m *refreshableRESTMapper) refreshIfStale(ttl time.Duration) error {
-	if ttl <= 0 {
-		return nil
-	}
-
+// refresh replaces the mapper with one built from fresh discovery. The
+// replacement mapper is built before the lock is taken, so slow or failing
+// discovery does not block lookups. If discovery fails, the current mapper is
+// kept so objects that were previously attested remain resolvable.
+func (m *refreshableRESTMapper) refresh() error {
 	m.mu.RLock()
-	now := m.now()
-	if now.Sub(m.lastRefresh) < ttl {
-		m.mu.RUnlock()
-		return nil
-	}
 	generation := m.gen
 	m.mu.RUnlock()
 
@@ -113,16 +101,12 @@ func (m *refreshableRESTMapper) refreshIfStale(ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Another lookup may have refreshed the mapper while discovery was in
-	// flight. Keep the mapper that was installed first.
+	// A lookup-triggered refresh may have installed a mapper while discovery
+	// was in flight. Keep the mapper that was installed first.
 	if m.gen != generation {
 		return nil
 	}
 
-	// Record the attempt even when discovery fails so an unavailable API
-	// server is retried once per ttl instead of on every lookup. The previous
-	// mapper stays in place, keeping previously resolved objects working.
-	m.lastRefresh = m.now()
 	if err != nil {
 		return err
 	}

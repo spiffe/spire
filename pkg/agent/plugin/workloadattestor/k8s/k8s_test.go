@@ -2975,14 +2975,11 @@ func (s *Suite) TestAttestByObjectReferenceRefreshesCachedVersion() {
 	oldGVK := schema.GroupVersionKind{Group: group, Version: "v1beta1", Kind: "Widget"}
 	newGVK := schema.GroupVersionKind{Group: group, Version: "v1", Kind: "Widget"}
 
-	now := time.Unix(0, 0)
 	refreshes := 0
 	mapper := newRefreshableRESTMapper(testRESTMapperFor(oldGVK), func() (meta.RESTMapper, error) {
 		refreshes++
 		return testRESTMapperFor(newGVK), nil
 	})
-	mapper.now = func() time.Time { return now }
-	mapper.lastRefresh = now
 
 	oldObj := &metav1.PartialObjectMetadata{
 		Name:      "widget-a",
@@ -3028,12 +3025,49 @@ func (s *Suite) TestAttestByObjectReferenceRefreshesCachedVersion() {
 	s.Require().Contains(result.Response.SelectorValues, "version:v1beta1")
 	s.Require().Empty(cache.removed)
 
-	now = now.Add(2 * time.Minute)
+	// The background refresher runs independently of attestations.
+	s.Require().NoError(refreshRESTMapper(mapper))
 	result, err = p.attestByObjectReference(s.T().Context(), ref)
 	s.Require().NoError(err)
 	s.Require().Equal(1, refreshes)
 	s.Require().Contains(result.Response.SelectorValues, "version:v1")
 	s.Require().Equal([]schema.GroupVersionKind{oldGVK}, cache.removed)
+}
+
+func (s *Suite) TestKubeRESTMapperRefreshLoop() {
+	gvk := schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Widget"}
+
+	refreshed := make(chan struct{}, 1)
+	mapper := newRefreshableRESTMapper(testRESTMapperFor(gvk), func() (meta.RESTMapper, error) {
+		refreshed <- struct{}{}
+		return testRESTMapperFor(gvk), nil
+	})
+
+	p := s.newPlugin()
+	p.SetLogger(hclog.NewNullLogger())
+	s.T().Cleanup(func() {
+		s.Require().NoError(p.Close())
+	})
+	p.mu.Lock()
+	p.config = &k8sConfig{
+		APIServerCacheEnabled:         true,
+		APIServerCacheRefreshInterval: time.Minute,
+	}
+	p.mu.Unlock()
+
+	p.kubeMu.Lock()
+	p.startKubeRESTMapperRefresh(mapper)
+	p.kubeMu.Unlock()
+
+	s.clock.WaitForTimer(minAPIServerCacheRefreshInterval, "waiting for mapper refresh timer")
+	s.clock.Add(time.Minute)
+
+	select {
+	case <-refreshed:
+	case <-time.After(10 * time.Second):
+		s.T().Fatal("mapper refresh did not run")
+	}
+	s.Require().Equal(uint64(1), mapper.generation())
 }
 
 func (s *Suite) TestAttestByObjectReferenceRetriesAfterConcurrentMappingRefresh() {
@@ -3043,13 +3077,9 @@ func (s *Suite) TestAttestByObjectReferenceRetriesAfterConcurrentMappingRefresh(
 	oldGVK := schema.GroupVersionKind{Group: group, Version: "v1beta1", Kind: "Widget"}
 	newGVK := schema.GroupVersionKind{Group: group, Version: "v1", Kind: "Widget"}
 
-	now := time.Unix(0, 0)
 	mapper := newRefreshableRESTMapper(testRESTMapperFor(oldGVK), func() (meta.RESTMapper, error) {
 		return testRESTMapperFor(newGVK), nil
 	})
-	mapper.now = func() time.Time { return now }
-	mapper.lastRefresh = now
-	mapper.refreshCooldown = 0
 
 	oldObj := &metav1.PartialObjectMetadata{
 		Name:      "widget-a",
