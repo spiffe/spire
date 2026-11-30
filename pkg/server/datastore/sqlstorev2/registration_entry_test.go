@@ -161,6 +161,7 @@ func TestDeleteEntryEventUsesStoredID(t *testing.T) {
 	require.Equal(t, "abc", deleted.EntryId)
 	resp, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{})
 	require.NoError(t, err)
+	require.NotEmpty(t, resp.Events)
 	require.Equal(t, "abc", resp.Events[len(resp.Events)-1].EntryID)
 }
 
