@@ -40,6 +40,9 @@ UNION ALL SELECT registered_entry_id, 2, id, value, '', NULL, NULL, NULL, NULL, 
 UNION ALL SELECT f.registered_entry_id, 3, b.id, b.trust_domain, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM federated_registration_entries f JOIN bundles b ON b.id = f.bundle_id WHERE %s
 ORDER BY e_id, kind, child_id`
 
+// fetchOneStatementMax is the most entry IDs a fetch loads in one statement.
+const fetchOneStatementMax = 10
+
 // entryFetchChunk caps the entry IDs loaded by one statement. Tests lower it
 // to cover chunking, so tests in this package must not run in parallel.
 var entryFetchChunk = 1000
@@ -91,7 +94,11 @@ func (ds *Plugin) createOrReturnRegistrationEntry(ctx context.Context, entry *co
 }
 
 func (ds *Plugin) FetchRegistrationEntries(ctx context.Context, entryIDs []string) (entries map[string]*common.RegistrationEntry, err error) {
-	if err = ds.withReadDB(ctx, datastore.RequireCurrent, func(db *gorm.DB) (err error) {
+	read := ds.withReadDB
+	if len(entryIDs) > fetchOneStatementMax {
+		read = ds.withReadSnapshot
+	}
+	if err = read(ctx, datastore.RequireCurrent, func(db *gorm.DB) (err error) {
 		entries, err = fetchRegistrationEntries(db, entryIDs)
 		return err
 	}); err != nil {
@@ -117,7 +124,11 @@ func (ds *Plugin) ListRegistrationEntries(ctx context.Context, req *datastore.Li
 	if err := validateEntryFilter(req.Pagination, req.BySelectors, req.ByFederatesWith); err != nil {
 		return nil, err
 	}
-	if err = ds.withReadDB(ctx, req.DataConsistency, func(db *gorm.DB) (err error) {
+	read := ds.withReadDB
+	if isFilteredEntryList(req) {
+		read = ds.withReadSnapshot
+	}
+	if err = read(ctx, req.DataConsistency, func(db *gorm.DB) (err error) {
 		resp, err = listRegistrationEntries(db, ds.DatabaseType(), req)
 		return err
 	}); err != nil {
@@ -147,7 +158,7 @@ func (ds *Plugin) DeleteRegistrationEntry(ctx context.Context, entryID string) (
 		if err != nil {
 			return err
 		}
-		return createRegistrationEntryEvent(tx, &datastore.RegistrationEntryEvent{EntryID: entryID})
+		return createRegistrationEntryEvent(tx, &datastore.RegistrationEntryEvent{EntryID: registrationEntry.EntryId})
 	}); err != nil {
 		return nil, err
 	}
@@ -334,7 +345,7 @@ func lookupSimilarEntry(tx *gorm.DB, dbType string, entry *common.RegistrationEn
 func fetchRegistrationEntries(db *gorm.DB, entryIDs []string) (map[string]*common.RegistrationEntry, error) {
 	entries := make(map[string]*common.RegistrationEntry, len(entryIDs))
 	for chunk := range chunkSlice(entryIDs, entryFetchChunk) {
-		if len(chunk) <= 10 {
+		if len(chunk) <= fetchOneStatementMax {
 			// Small enough for one statement; larger ones get a parallel plan
 			// on PostgreSQL, whose worker startup costs more than a round trip.
 			list, _, err := loadEntries(db, true, "%[1]s IN (SELECT id FROM registered_entries WHERE entry_id IN ?)", padIDs(chunk))
@@ -476,11 +487,17 @@ func countRegistrationEntries(db *gorm.DB, dbType string, req *datastore.CountRe
 
 // listRegistrationEntries lists the entries matching req, which must pass
 // validateEntryFilter.
-func listRegistrationEntries(db *gorm.DB, dbType string, req *datastore.ListRegistrationEntriesRequest) (*datastore.ListRegistrationEntriesResponse, error) {
-	equalityOnly := req.BySelectors == nil && (req.ByFederatesWith == nil || len(req.ByFederatesWith.TrustDomains) == 0)
-	filtered := req.ByParentID != "" || req.BySpiffeID != "" || req.ByHint != "" ||
+// isFilteredEntryList reports whether a list reads ids first and then the
+// entries, in two statements.
+func isFilteredEntryList(req *datastore.ListRegistrationEntriesRequest) bool {
+	return req.ByParentID != "" || req.BySpiffeID != "" || req.ByHint != "" ||
 		(req.ByDownstream != nil && *req.ByDownstream) || req.BySelectors != nil ||
 		(req.ByFederatesWith != nil && len(req.ByFederatesWith.TrustDomains) > 0)
+}
+
+func listRegistrationEntries(db *gorm.DB, dbType string, req *datastore.ListRegistrationEntriesRequest) (*datastore.ListRegistrationEntriesResponse, error) {
+	equalityOnly := req.BySelectors == nil && (req.ByFederatesWith == nil || len(req.ByFederatesWith.TrustDomains) == 0)
+	filtered := isFilteredEntryList(req)
 
 	var afterID uint64
 	if p := req.Pagination; p != nil && p.Token != "" {

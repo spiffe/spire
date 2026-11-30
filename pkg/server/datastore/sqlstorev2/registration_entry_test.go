@@ -9,13 +9,12 @@ import (
 
 	"github.com/spiffe/spire/pkg/server/datastore"
 	"github.com/spiffe/spire/proto/spire/common"
+	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"gorm.io/gorm"
 )
 
-// TestEntryReadsAcrossChunks covers fetches of more than 10 ids and reads
-// split into several statements, which the shared suite's few entries never
-// reach.
 func TestEntryReadsAcrossChunks(t *testing.T) {
 	old := entryFetchChunk
 	entryFetchChunk = 3
@@ -112,4 +111,86 @@ func TestEntryReadsAcrossChunks(t *testing.T) {
 	var children int64
 	require.NoError(t, ds.db.Model(&Selector{}).Count(&children).Error)
 	require.EqualValues(t, 10, children, "pruned entries' selectors are deleted")
+}
+
+func TestFilteredEntryListReadsOneSnapshot(t *testing.T) {
+	ds := newNodeTestPlugin(t)
+	ctx := context.Background()
+	entry := createSnapshotTestEntry(t, ds, 0)
+	moveOnFirstQuery(t, ds, entry)
+
+	resp, err := ds.ListRegistrationEntries(ctx, &datastore.ListRegistrationEntriesRequest{ByParentID: entry.ParentId})
+	require.NoError(t, err)
+	spiretest.RequireProtoListEqual(t, []*common.RegistrationEntry{entry}, resp.Entries)
+}
+
+func TestEntryFetchReadsOneSnapshot(t *testing.T) {
+	ds := newNodeTestPlugin(t)
+	ctx := context.Background()
+	want := make(map[string]*common.RegistrationEntry)
+	var ids []string
+	for i := range fetchOneStatementMax + 1 {
+		entry := createSnapshotTestEntry(t, ds, i)
+		want[entry.EntryId] = entry
+		ids = append(ids, entry.EntryId)
+	}
+	moveOnFirstQuery(t, ds, want[ids[0]])
+
+	got, err := ds.FetchRegistrationEntries(ctx, ids)
+	require.NoError(t, err)
+	spiretest.RequireProtoEqual(t, want[ids[0]], got[ids[0]])
+	require.Len(t, got, len(want))
+}
+
+func TestDeleteEntryEventUsesStoredID(t *testing.T) {
+	if TestDialect != "mysql" {
+		t.Skip("only MySQL matches entry IDs ignoring case")
+	}
+	ds := newNodeTestPlugin(t)
+	ctx := context.Background()
+	_, err := ds.CreateRegistrationEntry(ctx, &common.RegistrationEntry{
+		EntryId:   "abc",
+		ParentId:  "spiffe://example.org/a",
+		SpiffeId:  "spiffe://example.org/w",
+		Selectors: []*common.Selector{{Type: "a", Value: "1"}},
+	})
+	require.NoError(t, err)
+
+	deleted, err := ds.DeleteRegistrationEntry(ctx, "ABC")
+	require.NoError(t, err)
+	require.Equal(t, "abc", deleted.EntryId)
+	resp, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{})
+	require.NoError(t, err)
+	require.Equal(t, "abc", resp.Events[len(resp.Events)-1].EntryID)
+}
+
+func createSnapshotTestEntry(t *testing.T, ds *Plugin, i int) *common.RegistrationEntry {
+	entry, err := ds.CreateRegistrationEntry(context.Background(), &common.RegistrationEntry{
+		ParentId:  "spiffe://example.org/a",
+		SpiffeId:  fmt.Sprintf("spiffe://example.org/w%d", i),
+		Selectors: []*common.Selector{{Type: "a", Value: "1"}},
+	})
+	require.NoError(t, err)
+	return entry
+}
+
+// moveOnFirstQuery moves entry to another parent right after the next query
+// runs, from another connection.
+func moveOnFirstQuery(t *testing.T, ds *Plugin, entry *common.RegistrationEntry) {
+	moved := false
+	callbacks := ds.db.DB.Callback().Query()
+	require.NoError(t, callbacks.After("gorm:query").Register("test:move_entry", func(*gorm.DB) {
+		if moved {
+			return
+		}
+		moved = true
+		update := proto.CloneOf(entry)
+		update.ParentId = "spiffe://example.org/b"
+		_, err := ds.UpdateRegistrationEntry(context.Background(), update, &common.RegistrationEntryMask{ParentId: true})
+		require.NoError(t, err)
+	}))
+	t.Cleanup(func() {
+		_ = callbacks.Remove("test:move_entry")
+		require.True(t, moved, "no query ran")
+	})
 }
