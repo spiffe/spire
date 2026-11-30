@@ -26,6 +26,7 @@ import (
 	entryv1 "github.com/spiffe/spire-api-sdk/proto/spire/api/server/entry/v1"
 	svidv1 "github.com/spiffe/spire-api-sdk/proto/spire/api/server/svid/v1"
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
+	"github.com/spiffe/spire/pkg/agent/client"
 	"github.com/spiffe/spire/pkg/agent/manager/cache"
 	"github.com/spiffe/spire/pkg/agent/manager/storecache"
 	"github.com/spiffe/spire/pkg/agent/plugin/keymanager"
@@ -2065,6 +2066,66 @@ func TestSurvivesCARotation(t *testing.T) {
 	}, time.Minute, 10*time.Millisecond)
 	require.Contains(t, newRoots, initialRoot)
 	require.Len(t, newRoots, 2)
+}
+
+func TestIssueWorkloadX509SVID(t *testing.T) {
+	const entryID = "workload-entry"
+	csr := []byte("workload CSR")
+	svid := &client.X509SVID{CertChain: []byte("SVID chain"), ExpiresAt: 1234}
+	upstreamErr := errors.New("upstream issuance failed")
+
+	for _, tt := range []struct {
+		name       string
+		svids      map[string]*client.X509SVID
+		clientErr  error
+		wantChain  []byte
+		wantExpiry int64
+		wantErr    string
+	}{
+		{
+			name:       "issued SVID",
+			svids:      map[string]*client.X509SVID{entryID: svid},
+			wantChain:  svid.CertChain,
+			wantExpiry: svid.ExpiresAt,
+		},
+		{
+			name:      "upstream error",
+			clientErr: upstreamErr,
+			wantErr:   upstreamErr.Error(),
+		},
+		{
+			name:    "missing SVID for requested entry",
+			svids:   map[string]*client.X509SVID{"other-entry": svid},
+			wantErr: "SPIRE Server declined X.509-SVID issuance",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &manager{client: workloadX509TestClient{
+				newX509SVIDs: func(csrs map[string][]byte) (map[string]*client.X509SVID, error) {
+					assert.Equal(t, map[string][]byte{entryID: csr}, csrs)
+					return tt.svids, tt.clientErr
+				},
+			}}
+
+			chain, expiry, err := m.IssueWorkloadX509SVID(t.Context(), entryID, csr)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantChain, chain)
+			assert.Equal(t, tt.wantExpiry, expiry)
+		})
+	}
+}
+
+type workloadX509TestClient struct {
+	client.Client
+	newX509SVIDs func(map[string][]byte) (map[string]*client.X509SVID, error)
+}
+
+func (c workloadX509TestClient) NewX509SVIDs(_ context.Context, csrs map[string][]byte) (map[string]*client.X509SVID, error) {
+	return c.newX509SVIDs(csrs)
 }
 
 func TestFetchJWTSVID(t *testing.T) {
