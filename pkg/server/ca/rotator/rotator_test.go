@@ -3,6 +3,7 @@ package rotator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -416,6 +417,39 @@ func TestRotateX509CAActivatesExtendingRenewal(t *testing.T) {
 	require.Equal(t, now.Add(time.Hour), current.notAfter)
 }
 
+func TestRotateX509CAWaitsAfterRepreparation(t *testing.T) {
+	for _, deadlinePassed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deadline passed %t", deadlinePassed), func(t *testing.T) {
+			test := setupTest(t)
+			now := test.clock.Now()
+			current := test.fakeCAManager.currentX509CASlot
+			next := test.fakeCAManager.nextX509CASlot
+			current.activationTime = now.Add(2 * time.Hour)
+			if deadlinePassed {
+				current.activationTime = now.Add(-time.Second)
+			}
+			current.notAfter = now.Add(3 * time.Hour)
+			next.hasValue = true
+			next.issuedAt = now.Add(-2 * time.Hour)
+			next.notAfter = current.notAfter
+			test.fakeCAManager.caActivationDelay = time.Hour
+			test.fakeCAManager.prepareX509CANotAfter = now.Add(6 * time.Hour)
+
+			require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+			require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
+			if deadlinePassed {
+				require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
+				return
+			}
+			require.Zero(t, test.fakeCAManager.rotateX509CACount)
+			test.clock.Add(time.Hour + time.Second)
+			require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+			require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
+			require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
+		})
+	}
+}
+
 func TestRunWITKeyRotation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -585,6 +619,7 @@ type fakeCAManager struct {
 	prepareX509CANotAfter time.Time
 	prepareX509CACount    int
 	rotateX509CACount     int
+	caActivationDelay     time.Duration
 
 	disableJWTSVIDs   bool
 	currentJWTKeySlot *fakeSlot
@@ -623,6 +658,11 @@ func (f *fakeCAManager) GetNextX509CASlot() manager.Slot {
 	return f.nextX509CASlot
 }
 
+func (f *fakeCAManager) ShouldActivateNextX509CA(now time.Time) bool {
+	return f.currentX509CASlot.ShouldActivateNext(now) ||
+		(f.caActivationDelay > 0 && !f.nextX509CASlot.IsEmpty() && now.After(f.nextX509CASlot.issuedAt.Add(f.caActivationDelay)))
+}
+
 func (f *fakeCAManager) PrepareX509CA(context.Context) error {
 	f.cleanX509CACh()
 	f.prepareX509CACount++
@@ -637,6 +677,7 @@ func (f *fakeCAManager) PrepareX509CA(context.Context) error {
 	}
 
 	slot.hasValue = true
+	slot.issuedAt = f.clk.Now()
 	slot.preparationTime = f.clk.Now().Add(time.Minute)
 	slot.activationTime = f.clk.Now().Add(2 * time.Minute)
 	if f.prepareX509CANotAfter.IsZero() {
@@ -681,6 +722,10 @@ func (f *fakeCAManager) GetNextJWTKeySlot() manager.Slot {
 	return f.nextJWTKeySlot
 }
 
+func (f *fakeCAManager) ShouldActivateNextJWTKey(now time.Time) bool {
+	return f.currentJWTKeySlot.ShouldActivateNext(now)
+}
+
 func (f *fakeCAManager) PrepareJWTKey(context.Context) error {
 	f.cleanJWTKeyCh()
 	if f.prepareJWTKeyErr != nil {
@@ -722,6 +767,10 @@ func (f *fakeCAManager) GetCurrentWITKeySlot() manager.Slot {
 
 func (f *fakeCAManager) GetNextWITKeySlot() manager.Slot {
 	return f.nextWITKeySlot
+}
+
+func (f *fakeCAManager) ShouldActivateNextWITKey(now time.Time) bool {
+	return f.currentWITKeySlot.ShouldActivateNext(now)
 }
 
 func (f *fakeCAManager) PrepareWITKey(context.Context) error {
@@ -852,6 +901,7 @@ type fakeSlot struct {
 	keyID           string
 	preparationTime time.Time
 	activationTime  time.Time
+	issuedAt        time.Time
 	hasValue        bool
 	isActive        bool
 	status          journal.Status
