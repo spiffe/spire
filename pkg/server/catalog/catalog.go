@@ -48,6 +48,8 @@ const (
 
 var ReconfigureTask = catalog.ReconfigureTask
 
+var errDataStorePluggability = fmt.Errorf("pluggability for the DataStore is deprecated; only the built-in %q and %q plugins are supported", ds_sql.PluginName, ds_sql_v2.PluginName)
+
 type Catalog interface {
 	GetBundlePublishers() []bundlepublisher.BundlePublisher
 	GetCredentialComposers() []credentialcomposer.CredentialComposer
@@ -94,19 +96,6 @@ type sqlDataStorePlugin interface {
 	ConfigureFormat(ctx context.Context, configuration string, format catalog.ConfigFormat) error
 	Validate(ctx context.Context, coreConfig catalog.CoreConfig, configuration string, format catalog.ConfigFormat) (*configv1.ValidateResponse, error)
 }
-
-func newSQLDataStore(name string, log logrus.FieldLogger) (sqlDataStorePlugin, error) {
-	switch name {
-	case ds_sql.PluginName:
-		return ds_sql.New(log), nil
-	case ds_sql_v2.PluginName:
-		return ds_sql_v2.New(log), nil
-	default:
-		return nil, errDataStorePluggability
-	}
-}
-
-var errDataStorePluggability = fmt.Errorf("pluggability for the DataStore is deprecated; only the built-in %q and %q plugins are supported", ds_sql.PluginName, ds_sql_v2.PluginName)
 
 type dsConfigurer struct {
 	ds sqlDataStorePlugin
@@ -239,27 +228,8 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 		dsName = dataStoreConfigs[0].Name
 	}
 	datastorePluginId := fmt.Sprintf("%s \"%s\"", dataStoreType, dsName)
-	if len(dataStoreConfigs) == 0 {
-		pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], "'datastore' must be configured")
-	} else if dataStoreConfigs[0].IsExternal() {
-		pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], errDataStorePluggability.Error())
-	} else if ds, err := newSQLDataStore(dsName, config.Log); err != nil {
-		pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], err.Error())
-	} else {
-		dsConfigString, dsConfigFormat, err := catalog.GetPluginConfigString(dataStoreConfigs[0])
-		if err != nil {
-			return nil, fmt.Errorf("failed to get DataStore configuration: %w", err)
-		}
-
-		resp, err := ds.Validate(ctx, coreConfig, dsConfigString, dsConfigFormat)
-		switch {
-		case resp != nil && len(resp.Notes) != 0:
-			pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], resp.Notes...)
-		case err != nil:
-			pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], err.Error())
-		}
-
-		repo.dsCloser = ds
+	if dsNotes := validateDataStore(ctx, config, coreConfig, dataStoreConfigs, repo); len(dsNotes) != 0 {
+		pluginNotes[datastorePluginId] = dsNotes
 	}
 
 	validateResp, err := catalog.ValidatePluginConfigs(ctx, catalog.Config{
@@ -278,6 +248,35 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 	}
 
 	return pluginNotes, err
+}
+
+// validateDataStore returns the notes for the DataStore configuration.
+func validateDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, dataStoreConfigs catalog.PluginConfigs, repo *Repository) []string {
+	if len(dataStoreConfigs) == 0 {
+		return []string{"'datastore' must be configured"}
+	}
+	dsConfig := dataStoreConfigs[0]
+	if dsConfig.IsExternal() {
+		return []string{errDataStorePluggability.Error()}
+	}
+	ds, err := newSQLDataStore(dsConfig.Name, config.Log)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	repo.dsCloser = ds
+
+	dsConfigString, dsConfigFormat, err := catalog.GetPluginConfigString(dsConfig)
+	if err != nil {
+		return []string{fmt.Sprintf("failed to read plugin configuration: %s", err)}
+	}
+	resp, err := ds.Validate(ctx, coreConfig, dsConfigString, dsConfigFormat)
+	switch {
+	case resp != nil && len(resp.Notes) != 0:
+		return resp.Notes
+	case err != nil:
+		return []string{err.Error()}
+	}
+	return nil
 }
 
 func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, datastoreConfigs catalog.PluginConfigs) (sqlDataStorePlugin, error) {
@@ -313,4 +312,15 @@ func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.Cor
 
 	config.Log.WithField(telemetry.Reconfigurable, false).Info("Configured DataStore")
 	return ds, nil
+}
+
+func newSQLDataStore(name string, log logrus.FieldLogger) (sqlDataStorePlugin, error) {
+	switch name {
+	case ds_sql.PluginName:
+		return ds_sql.New(log), nil
+	case ds_sql_v2.PluginName:
+		return ds_sql_v2.New(log), nil
+	default:
+		return nil, errDataStorePluggability
+	}
 }
