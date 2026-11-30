@@ -190,6 +190,7 @@ protos := \
 	proto/spire/common/common.proto \
 
 api-protos := \
+	proto/private/agent/workloadx509/v1/workloadx509.proto
 
 plugin-protos := \
 	proto/spire/common/plugin/plugin.proto

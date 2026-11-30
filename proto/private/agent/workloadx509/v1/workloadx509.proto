@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package spire.agent.workloadx509.v1;
+
+option go_package = "github.com/spiffe/spire/proto/private/agent/workloadx509/v1;workloadx509v1";
+
+service WorkloadX509 {
+    // IssueX509SVID issues a certificate for a key held by the local caller.
+    rpc IssueX509SVID(IssueX509SVIDRequest) returns (IssueX509SVIDResponse);
+}
+
+message IssueX509SVIDRequest {
+    // Required. One SPIFFE ID available to the attested caller.
+    string spiffe_id = 1;
+
+    // Required. Signed PKCS#10 certificate request, encoded as ASN.1 DER.
+    // The certificate profile comes from the matching registration entry.
+    bytes csr = 2;
+}
+
+message IssueX509SVIDResponse {
+    // Concatenated ASN.1 DER certificates, leaf first.
+    bytes x509_svid = 1;
+
+    // Expiration time in seconds since the Unix epoch.
+    int64 expires_at = 2;
+}
