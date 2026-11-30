@@ -215,6 +215,29 @@ With a bootstrap file pointed to by `GRPC_XDS_BOOTSTRAP`:
 }
 ```
 
+### Workload X.509-SVID issuance from a CSR
+
+Set `enable_workload_x509_svid_csr = true` in the agent's `experimental`
+block to enable the companion `spire.agent.workloadx509.v1.WorkloadX509`
+service on the Workload Endpoint. Send the `workload.spiffe.io: true`
+metadata header with each request.
+
+The `IssueX509SVID` RPC takes a SPIFFE ID and a signed DER PKCS#10 CSR.
+The agent attests the calling process and requires exactly one matching
+registration entry for the requested ID. The server uses the entry for
+identity, DNS names and lifetime. It uses the CSR for the public key.
+
+The response contains the DER certificate chain and its expiration time.
+The workload retains its signer and calls the RPC again to renew. It can
+subscribe to trust bundle updates with the standard `FetchX509Bundles` RPC.
+Each call requests issuance from the server. By default the agent allows
+10 calls per second per attested selector set. Set
+`experimental.ratelimit.issue_x509_svid` to a positive value to override it.
+
+The CSR demonstrates proof of possession. Hardware-backed key provenance
+requires separate evidence. Regular `FetchX509SVID` clients can still
+obtain agent-generated credentials for entries they are authorized to use.
+
 ### Workload API Rate Limiting
 
 The `ratelimit` configuration block enforces per-caller rate limits on Workload API and Envoy SDS methods to protect the agent from noisy-neighbor workloads and reconnection storms.

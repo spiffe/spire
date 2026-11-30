@@ -282,6 +282,7 @@ type sdsConfig struct {
 }
 
 type workloadAPIRateLimitConfig struct {
+	IssueX509SVID    *int `hcl:"issue_x509_svid" yaml:"issue_x509_svid"`
 	FetchX509SVID    *int `hcl:"fetch_x509_svid" yaml:"fetch_x509_svid"`
 	FetchJWTSVID     *int `hcl:"fetch_jwt_svid" yaml:"fetch_jwt_svid"`
 	FetchX509Bundles *int `hcl:"fetch_x509_bundles" yaml:"fetch_x509_bundles"`
@@ -320,6 +321,7 @@ type experimentalConfig struct {
 	AdminNamedPipeName        string `hcl:"admin_named_pipe_name" yaml:"admin_named_pipe_name"`
 	RequirePQKEM              bool   `hcl:"require_pq_kem" yaml:"require_pq_kem"`
 	ServerLoadBalancingConfig string `hcl:"server_load_balancing_config" yaml:"server_load_balancing_config"`
+	EnableWorkloadX509SVIDCSR bool   `hcl:"enable_workload_x509_svid_csr" yaml:"enable_workload_x509_svid_csr"`
 	EnableWITSVIDs            bool   `hcl:"enable_wit_svids" yaml:"enable_wit_svids"`
 	WITSVIDCacheMaxSize       int    `hcl:"wit_svid_cache_max_size" yaml:"wit_svid_cache_max_size"`
 
@@ -872,6 +874,10 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 	ac.TrustDomain = td
 
 	ac.DisableWorkloadAPI = c.Agent.DisableWorkloadAPI
+	ac.EnableWorkloadX509SVIDCSR = c.Agent.Experimental.EnableWorkloadX509SVIDCSR
+	if ac.DisableWorkloadAPI && ac.EnableWorkloadX509SVIDCSR {
+		return nil, errors.New("experimental.enable_workload_x509_svid_csr requires the Workload API")
+	}
 	ac.DisableSDSAPI = c.Agent.DisableSDSAPI
 	if c.Agent.endpointEnabled() {
 		addr, err := c.Agent.getAddr()
@@ -1058,6 +1064,7 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 		return *p
 	}
 	ac.WorkloadAPIRateLimit = agent.WorkloadAPIRateLimitConfig{
+		IssueX509SVID:    intVal(c.Agent.Experimental.RateLimit.IssueX509SVID),
 		FetchX509SVID:    intVal(c.Agent.Experimental.RateLimit.FetchX509SVID),
 		FetchJWTSVID:     intVal(c.Agent.Experimental.RateLimit.FetchJWTSVID),
 		FetchX509Bundles: intVal(c.Agent.Experimental.RateLimit.FetchX509Bundles),
@@ -1066,6 +1073,9 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 		FetchWITBundles:  intVal(c.Agent.Experimental.RateLimit.FetchWITBundles),
 		StreamSecrets:    intVal(c.Agent.Experimental.RateLimit.StreamSecrets),
 		FetchSecrets:     intVal(c.Agent.Experimental.RateLimit.FetchSecrets),
+	}
+	if ac.WorkloadAPIRateLimit.IssueX509SVID < 0 {
+		return nil, errors.New("experimental.ratelimit.issue_x509_svid must not be negative")
 	}
 	if ac.WorkloadAPIRateLimit.FetchX509SVID < 0 {
 		return nil, errors.New("experimental.ratelimit.fetch_x509_svid must not be negative")

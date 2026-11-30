@@ -13,6 +13,7 @@ import (
 const (
 	serverAPIPrefix = "spire.api.server."
 
+	WorkloadX509ServiceName            = "spire.agent.workloadx509.v1.WorkloadX509"
 	WorkloadAPIServiceName             = "SpiffeWorkloadAPI"
 	WorkloadAPIServiceShortName        = "WorkloadAPI"
 	EnvoySDSv3ServiceName              = "envoy.service.secret.v3.SecretDiscoveryService"
@@ -37,6 +38,7 @@ var (
 	serviceReplacer = strings.NewReplacer(
 		serverAPIPrefix, "",
 		WorkloadAPIServiceName, WorkloadAPIServiceShortName,
+		WorkloadX509ServiceName, "WorkloadX509",
 		EnvoySDSv3ServiceName, EnvoySDSv3ServiceShortName,
 		HealthServiceName, HealthServiceShortName,
 		ServerLoggerServiceName, LoggerServiceShortName,

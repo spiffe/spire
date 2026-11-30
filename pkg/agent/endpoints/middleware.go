@@ -41,7 +41,9 @@ func addWatcherPID(ctx context.Context, _ string, _ any) (context.Context, error
 }
 
 func verifySecurityHeader(ctx context.Context, fullMethod string, _ any) (context.Context, error) {
-	if isWorkloadAPIMethod(fullMethod) && !hasSecurityHeader(ctx) {
+	requiresSecurityHeader := isWorkloadAPIMethod(fullMethod) ||
+		strings.HasPrefix(fullMethod, "/"+middleware.WorkloadX509ServiceName+"/")
+	if requiresSecurityHeader && !hasSecurityHeader(ctx) {
 		return nil, status.Error(codes.InvalidArgument, "security header missing from request")
 	}
 	return ctx, nil

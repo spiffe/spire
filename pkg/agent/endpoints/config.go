@@ -19,6 +19,7 @@ import (
 // WorkloadAPIRateLimitConfig configures per-selector-set rate limits for Workload API methods.
 // A value of 0 means no limit is applied for that method.
 type WorkloadAPIRateLimitConfig struct {
+	IssueX509SVID    int
 	FetchX509SVID    int
 	FetchJWTSVID     int
 	FetchX509Bundles int
@@ -59,6 +60,8 @@ type Config struct {
 	LogSelectors []string
 
 	TrustDomain spiffeid.TrustDomain
+
+	EnableWorkloadX509SVIDCSR bool
 
 	DisableWorkloadAPI bool
 

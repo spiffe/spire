@@ -12,6 +12,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/telemetry/agent/workloadapi"
 	"github.com/spiffe/spire/pkg/common/util"
+	workloadx509v1 "github.com/spiffe/spire/proto/private/agent/workloadx509/v1"
 	"github.com/spiffe/spire/proto/spire/common"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc/codes"
@@ -103,6 +104,7 @@ func NewWorkloadRateLimiter(cfg WorkloadAPIRateLimitConfig, log logrus.FieldLogg
 	}
 
 	methods := []methodLimit{
+		{workloadx509v1.WorkloadX509_IssueX509SVID_FullMethodName, cfg.IssueX509SVID},
 		{workload.MethodFetchX509SVID, cfg.FetchX509SVID},
 		{workload.MethodFetchJWTSVID, cfg.FetchJWTSVID},
 		{workload.MethodFetchX509Bundles, cfg.FetchX509Bundles},

@@ -31,6 +31,9 @@ type Config struct {
 	// Address to bind the public Workload API/SDS endpoint to. Nil disables the endpoint.
 	BindAddress net.Addr
 
+	// EnableWorkloadX509SVIDCSR serves the experimental workload CSR API.
+	EnableWorkloadX509SVIDCSR bool
+
 	// DisableWorkloadAPI disables serving the SPIFFE Workload API.
 	DisableWorkloadAPI bool
 

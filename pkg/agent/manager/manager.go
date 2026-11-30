@@ -105,6 +105,9 @@ type Manager interface {
 	// for the matching entries.
 	FetchEntriesAndBundles(selectors []*common.Selector) *cache.EntriesAndBundlesUpdate
 
+	// IssueWorkloadX509SVID requests a certificate using the caller's CSR.
+	IssueWorkloadX509SVID(ctx context.Context, entryID string, csr []byte) (chain []byte, expiresAt int64, err error)
+
 	// FetchJWTSVID returns a JWT SVID for the specified SPIFFEID and audience. If there
 	// is no JWT cached, the manager will get one signed upstream.
 	FetchJWTSVID(ctx context.Context, entry *common.RegistrationEntry, audience []string) (*client.JWTSVID, error)
@@ -339,6 +342,18 @@ func (m *manager) FetchWorkloadUpdate(selectors []*common.Selector) *cache.X509W
 
 func (m *manager) FetchEntriesAndBundles(selectors []*common.Selector) *cache.EntriesAndBundlesUpdate {
 	return m.x509Cache.FetchEntriesAndBundles(selectors)
+}
+
+func (m *manager) IssueWorkloadX509SVID(ctx context.Context, entryID string, csr []byte) ([]byte, int64, error) {
+	svids, err := m.client.NewX509SVIDs(ctx, map[string][]byte{entryID: csr})
+	if err != nil {
+		return nil, 0, err
+	}
+	svid := svids[entryID]
+	if svid == nil {
+		return nil, 0, errors.New("SPIRE Server declined X.509-SVID issuance")
+	}
+	return svid.CertChain, svid.ExpiresAt, nil
 }
 
 func (m *manager) FetchJWTSVID(ctx context.Context, entry *common.RegistrationEntry, audience []string) (*client.JWTSVID, error) {

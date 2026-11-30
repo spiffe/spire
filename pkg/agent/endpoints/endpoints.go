@@ -15,9 +15,11 @@ import (
 	healthv1 "github.com/spiffe/spire/pkg/agent/api/health/v1"
 	"github.com/spiffe/spire/pkg/agent/endpoints/sdsv3"
 	"github.com/spiffe/spire/pkg/agent/endpoints/workload"
+	"github.com/spiffe/spire/pkg/agent/endpoints/workloadx509"
 	"github.com/spiffe/spire/pkg/common/api/middleware"
 	"github.com/spiffe/spire/pkg/common/peertracker"
 	"github.com/spiffe/spire/pkg/common/telemetry"
+	workloadx509v1 "github.com/spiffe/spire/proto/private/agent/workloadx509/v1"
 )
 
 const (
@@ -31,13 +33,14 @@ type Server interface {
 }
 
 type Endpoints struct {
-	addr              net.Addr
-	log               logrus.FieldLogger
-	metrics           telemetry.Metrics
-	workloadAPIServer workload_pb.SpiffeWorkloadAPIServer
-	sdsv3Server       secret_v3.SecretDiscoveryServiceServer
-	healthServer      grpc_health_v1.HealthServer
-	apiNames          string
+	addr               net.Addr
+	log                logrus.FieldLogger
+	metrics            telemetry.Metrics
+	workloadAPIServer  workload_pb.SpiffeWorkloadAPIServer
+	workloadX509Server workloadx509v1.WorkloadX509Server
+	sdsv3Server        secret_v3.SecretDiscoveryServiceServer
+	healthServer       grpc_health_v1.HealthServer
+	apiNames           string
 
 	hooks struct {
 		listening chan struct{} // Hook to signal when the server starts listening
@@ -68,6 +71,11 @@ func New(c Config) *Endpoints {
 		allowedClaims[claim] = struct{}{}
 	}
 
+	const defaultIssueX509SVIDRate = 10
+	enableWorkloadX509 := !c.DisableWorkloadAPI && c.EnableWorkloadX509SVIDCSR
+	if enableWorkloadX509 && c.WorkloadAPIRateLimit.IssueX509SVID == 0 {
+		c.WorkloadAPIRateLimit.IssueX509SVID = defaultIssueX509SVIDRate
+	}
 	workloadRateLimiter := NewWorkloadRateLimiter(c.WorkloadAPIRateLimit, c.Log, c.Metrics)
 
 	var workloadAPIServer workload_pb.SpiffeWorkloadAPIServer
@@ -81,6 +89,11 @@ func New(c Config) *Endpoints {
 			LogSelectors:                  c.LogSelectors,
 			TrustDomain:                   c.TrustDomain,
 		})
+	}
+
+	var workloadX509Server workloadx509v1.WorkloadX509Server
+	if enableWorkloadX509 {
+		workloadX509Server = workloadx509.New(attestor, c.Manager, workloadRateLimiter)
 	}
 
 	var sdsv3Server secret_v3.SecretDiscoveryServiceServer
@@ -102,13 +115,14 @@ func New(c Config) *Endpoints {
 	})
 
 	return &Endpoints{
-		addr:              c.BindAddr,
-		log:               c.Log,
-		metrics:           c.Metrics,
-		workloadAPIServer: workloadAPIServer,
-		sdsv3Server:       sdsv3Server,
-		healthServer:      healthServer,
-		apiNames:          apiNames(c.DisableWorkloadAPI, c.DisableSDSAPI),
+		addr:               c.BindAddr,
+		log:                c.Log,
+		metrics:            c.Metrics,
+		workloadAPIServer:  workloadAPIServer,
+		workloadX509Server: workloadX509Server,
+		sdsv3Server:        sdsv3Server,
+		healthServer:       healthServer,
+		apiNames:           apiNames(c.DisableWorkloadAPI, c.DisableSDSAPI),
 		hooks: struct {
 			listening chan struct{}
 		}{
@@ -131,6 +145,9 @@ func (e *Endpoints) ListenAndServe(ctx context.Context) error {
 
 	if e.workloadAPIServer != nil {
 		workload_pb.RegisterSpiffeWorkloadAPIServer(server, e.workloadAPIServer)
+	}
+	if e.workloadX509Server != nil {
+		workloadx509v1.RegisterWorkloadX509Server(server, e.workloadX509Server)
 	}
 	if e.sdsv3Server != nil {
 		secret_v3.RegisterSecretDiscoveryServiceServer(server, e.sdsv3Server)

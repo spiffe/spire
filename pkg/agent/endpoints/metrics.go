@@ -32,7 +32,7 @@ type connectionMetrics struct {
 func (m *connectionMetrics) Preprocess(ctx context.Context, _ string, _ any) (context.Context, error) {
 	if names, ok := rpccontext.Names(ctx); ok {
 		switch names.RawService {
-		case middleware.WorkloadAPIServiceName:
+		case middleware.WorkloadAPIServiceName, middleware.WorkloadX509ServiceName:
 			workloadAPITelemetry.IncrConnectionCounter(m.metrics)
 			workloadAPITelemetry.SetConnectionTotalGauge(m.metrics, atomic.AddInt32(&m.workloadAPIConns, 1))
 		case middleware.EnvoySDSv3ServiceName:
@@ -62,7 +62,7 @@ func (m *connectionMetrics) Preprocess(ctx context.Context, _ string, _ any) (co
 func (m *connectionMetrics) Postprocess(ctx context.Context, _ string, _ bool, _ error) {
 	if names, ok := rpccontext.Names(ctx); ok {
 		switch names.RawService {
-		case middleware.WorkloadAPIServiceName:
+		case middleware.WorkloadAPIServiceName, middleware.WorkloadX509ServiceName:
 			workloadAPITelemetry.SetConnectionTotalGauge(m.metrics, atomic.AddInt32(&m.workloadAPIConns, -1))
 		case middleware.EnvoySDSv3ServiceName:
 			sdsAPITelemetry.SetSDSAPIConnectionTotalGauge(m.metrics, atomic.AddInt32(&m.sdsAPIConns, -1))
