@@ -84,9 +84,9 @@ func NewRotator(c Config) *Rotator {
 }
 
 func (r *Rotator) Initialize(ctx context.Context) error {
-	x509CAErr, jwtKeyErr, witKeyErr := r.rotateAll(ctx)
+	x509CAErr, jwtKeyErr, witKeyErr := r.rotate(ctx)
 
-	// Failures are logged by rotateAll and Run() will keep retrying. Only fail
+	// Failures are logged by rotate and Run() will keep retrying. Only fail
 	// startup for an authority that failed and has no usable current value to
 	// serve with. Disabled JWT and WIT profiles never return an error.
 	x509CA := r.c.Manager.GetCurrentX509CASlot()
@@ -140,21 +140,16 @@ func (r *Rotator) rotateEvery(ctx context.Context, interval time.Duration) error
 		select {
 		case <-ticker.C:
 			// rotate() errors are logged by rotate() and shouldn't cause the
-			// manager run task to bail so ignore them here. The error returned
-			// by rotate is used by the unit tests, so we need to keep it for
-			// now.
-			_ = r.rotate(ctx)
+			// manager run task to bail so ignore them here. The errors
+			// returned by rotate are used by Initialize and the unit tests.
+			_, _, _ = r.rotate(ctx)
 		case <-ctx.Done():
 			return nil
 		}
 	}
 }
 
-func (r *Rotator) rotate(ctx context.Context) error {
-	return errors.Join(r.rotateAll(ctx))
-}
-
-func (r *Rotator) rotateAll(ctx context.Context) (x509CAErr, jwtKeyErr, witKeyErr error) {
+func (r *Rotator) rotate(ctx context.Context) (x509CAErr, jwtKeyErr, witKeyErr error) {
 	x509CAErr = r.rotateX509CA(ctx)
 	if x509CAErr != nil {
 		atomic.AddUint64(&r.failedRotationNum, 1)
