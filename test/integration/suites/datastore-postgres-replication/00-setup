@@ -9,5 +9,8 @@ PKGDIR="${REPODIR}/pkg/server/datastore/sqlstore"
 log-debug "building postgres replication test harness..."
 (cd "${PKGDIR}"; go test -c -o "${DIR}"/postgres.replication.test -ldflags "-X github.com/spiffe/spire/pkg/server/datastore/sqlstore.TestDialect=postgres")
 
+log-debug "building gorm v2 postgres replication test harness..."
+(cd "${REPODIR}/pkg/server/datastore/sqlstorev2"; go test -c -o "${DIR}"/postgres.replication-v2.test -ldflags "-X github.com/spiffe/spire/pkg/server/datastore/sqlstorev2.TestDialect=postgres")
+
 log-debug "pulling postgres docker images..."
 retry docker compose pull

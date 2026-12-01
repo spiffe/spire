@@ -12,5 +12,12 @@ cd "${PKGDIR}"
 go test -c -o "${DIR}"/mysql-replicated.test -ldflags "-X github.com/spiffe/spire/pkg/server/datastore/sqlstore.TestDialect=mysql -X github.com/spiffe/spire/pkg/server/datastore/sqlstore.TestConnString=spire:test@tcp(localhost:9999)/spire?parseTime=true -X github.com/spiffe/spire/pkg/server/datastore/sqlstore.TestROConnString=spire:test@tcp(localhost:10000)/spire?parseTime=true"
 )
 
+log-debug "building gorm v2 mysql replication test harness..."
+V2PKG=github.com/spiffe/spire/pkg/server/datastore/sqlstorev2
+(
+cd "${REPODIR}/pkg/server/datastore/sqlstorev2"
+go test -c -o "${DIR}"/mysql-replicated-v2.test -ldflags "-X ${V2PKG}.TestDialect=mysql -X ${V2PKG}.TestConnString=spire:test@tcp(localhost:9999)/spire?parseTime=true -X ${V2PKG}.TestROConnString=spire:test@tcp(localhost:10000)/spire?parseTime=true"
+)
+
 log-debug "pulling mysql docker images..."
 retry docker compose pull

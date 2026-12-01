@@ -1,0 +1,106 @@
+#!/bin/bash
+
+# Functions shared by the steps. Each step runs one database through a series
+# of server restarts, switching the DataStore plugin between "sql" and
+# "sql_v2" on the same database.
+
+server() {
+    docker compose exec -T spire-server /opt/spire/bin/spire-server "$@"
+}
+
+# set-plugin writes the server config for the given plugin and database.
+set-plugin() {
+    local plugin=$1 database_type=$2 connection_string=$3
+    sed -e "s#PLUGIN#${plugin}#" \
+        -e "s#DATABASE_TYPE#${database_type}#" \
+        -e "s#CONNECTION_STRING#${connection_string}#" \
+        conf/server/server.conf.tmpl > conf/server/server.conf
+}
+
+wait-for-database() {
+    local service=$1 check=$2 i
+    for ((i=1;i<=40;i++)); do
+        log-info "waiting for ${service} ($i of 40 max)..."
+        if docker compose exec -T "${service}" sh -c "${check}" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 3
+    done
+    fail-now "timed out waiting for ${service}"
+}
+
+start-server-and-agent() {
+    docker-spire-server-up spire-server
+    server bundle show > conf/agent/bootstrap.crt
+    local token
+    token=$(server token generate -spiffeID spiffe://domain.test/node | awk '{print $2}' | tr -d '\r')
+    sed "s#TOKEN#${token}#" conf/agent/agent.conf.tmpl > conf/agent/agent.conf
+    docker-up spire-agent
+}
+
+# create-entry creates workload entry N and waits until the agent serves it.
+create-entry() {
+    local i
+    server entry create \
+        -parentID "spiffe://domain.test/node" \
+        -spiffeID "spiffe://domain.test/workload-$1" \
+        -selector "unix:uid:0"
+    for ((i=1;i<=30;i++)); do
+        log-info "waiting for the agent to serve workload-$1 ($i of 30 max)..."
+        if docker compose exec -T spire-agent /opt/spire/bin/spire-agent api fetch x509 | grep "spiffe://domain.test/workload-$1"; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail-now "timed out waiting for the agent to serve workload-$1"
+}
+
+# check-data checks that the agent and workload entries 1 to N are stored.
+check-data() {
+    server agent list | grep "spiffe://domain.test/spire/agent/join_token/" || fail-now "agent not listed"
+    local i
+    for ((i=1;i<=$1;i++)); do
+        server entry show -spiffeID "spiffe://domain.test/workload-${i}" | grep "workload-${i}" ||
+            fail-now "entry workload-${i} not found"
+    done
+}
+
+# v1-opens counts the "Opening SQL database" lines, which only the v1 "sql"
+# plugin logs, once each time it starts.
+v1-opens() {
+    docker compose logs spire-server | grep -c "Opening SQL database" || true
+}
+
+# check-plugin checks that the plugin that started is the configured one.
+check-plugin() {
+    local plugin=$1 before=$2 want
+    want=$((before + 1))
+    if [ "${plugin}" = "sql_v2" ]; then
+        want=${before}
+    fi
+    [ "$(v1-opens)" -eq "${want}" ] || fail-now "the server did not start the ${plugin} plugin"
+}
+
+# run-switch starts the server with each plugin in turn on one database. Each
+# phase checks the data written so far and adds an entry.
+run-switch() {
+    local database_type=$1 connection_string=$2
+    shift 2
+    local n=0 plugin before
+    for plugin in "$@"; do
+        log-info "running the server with DataStore \"${plugin}\" on ${database_type}..."
+        set-plugin "${plugin}" "${database_type}" "${connection_string}"
+        if [ "${n}" -eq 0 ]; then
+            start-server-and-agent
+            check-plugin "${plugin}" 0
+        else
+            before=$(v1-opens)
+            docker-spire-server-restart spire-server
+            check-plugin "${plugin}" "${before}"
+            check-data "${n}"
+        fi
+        n=$((n + 1))
+        create-entry "${n}"
+    done
+    docker compose rm -sf spire-server spire-agent
+}

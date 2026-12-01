@@ -2,11 +2,14 @@ package catalog_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	commoncatalog "github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/health"
 	"github.com/spiffe/spire/pkg/server/catalog"
@@ -20,6 +23,8 @@ func Test(t *testing.T) {
 		prepareConfig func(dir string, config *catalog.Config)
 		expectErr     string
 		expectLogs    []spiretest.LogEntry
+		// expectDDL appears in the bundles table DDL: v1 writes varchar(255), v2 writes text.
+		expectDDL string
 	}{
 		{
 			desc: "join_token node attestor cannot be overridden",
@@ -41,7 +46,29 @@ func Test(t *testing.T) {
 					}
 				}
 			},
-			expectErr: `pluggability for the DataStore is deprecated; only the built-in "sql" plugin is supported`,
+			expectErr: `pluggability for the DataStore is deprecated; only the built-in "sql" and "sql_v2" plugins are supported`,
+		},
+		{
+			desc:      "sql datastore",
+			expectDDL: `"trust_domain" varchar(255)`,
+		},
+		{
+			desc: "sql_v2 datastore",
+			prepareConfig: func(_ string, config *catalog.Config) {
+				setDataStoreName(config, "sql_v2")
+			},
+			expectLogs: []spiretest.LogEntry{{
+				Level:   logrus.WarnLevel,
+				Message: `DataStore "sql_v2" is experimental. Please see doc/upgrading.md for upgrade and compatibility considerations for experimental features.`,
+			}},
+			expectDDL: `"trust_domain" text`,
+		},
+		{
+			desc: "unknown datastore",
+			prepareConfig: func(_ string, config *catalog.Config) {
+				setDataStoreName(config, "other")
+			},
+			expectErr: `pluggability for the DataStore is deprecated; only the built-in "sql" and "sql_v2" plugins are supported`,
 		},
 	} {
 		t.Run(tt.desc, func(t *testing.T) {
@@ -50,6 +77,7 @@ func Test(t *testing.T) {
 
 			config := catalog.Config{
 				Log:           log,
+				TrustDomain:   spiffeid.RequireTrustDomainFromString("example.org"),
 				HealthChecker: fakeHealthChecker{},
 				PluginConfigs: catalog.PluginConfigs{
 					{
@@ -86,7 +114,68 @@ func Test(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			db, err := sql.Open("sqlite3", filepath.Join(dir, "test.sql"))
+			require.NoError(t, err)
+			defer db.Close()
+			var ddl string
+			require.NoError(t, db.QueryRow("SELECT sql FROM sqlite_master WHERE name = 'bundles'").Scan(&ddl))
+			require.Contains(t, ddl, tt.expectDDL)
 		})
+	}
+}
+
+func TestValidateConfigDataStore(t *testing.T) {
+	pluggability := `pluggability for the DataStore is deprecated; only the built-in "sql" and "sql_v2" plugins are supported`
+	for _, tt := range []struct {
+		desc        string
+		name        string
+		config      string
+		external    bool
+		extraBlock  bool
+		expectNotes []string
+	}{
+		{desc: "sql valid", name: "sql", config: `database_type = "sqlite3"
+connection_string = "test.db"`},
+		{desc: "sql_v2 valid", name: "sql_v2", config: `database_type = "sqlite3"
+connection_string = "test.db"`},
+		{desc: "sql missing connection string", name: "sql", config: `database_type = "sqlite3"`, expectNotes: []string{"datastore-sql: connection_string must be set"}},
+		{desc: "sql_v2 missing connection string", name: "sql_v2", config: `database_type = "sqlite3"`, expectNotes: []string{"datastore-sql: connection_string must be set"}},
+		{desc: "sql_v2 invalid HCL", name: "sql_v2", config: `database_type = "sqlite3`, expectNotes: []string{"At 1:25: literal not terminated"}},
+		{desc: "sql_v2 external", name: "sql_v2", external: true, expectNotes: []string{pluggability}},
+		{desc: "unknown", name: "other", expectNotes: []string{pluggability}},
+		{desc: "sql and sql_v2 blocks", name: "sql", extraBlock: true, expectNotes: []string{"only one DataStore plugin is allowed"}},
+	} {
+		t.Run(tt.desc, func(t *testing.T) {
+			log, _ := test.NewNullLogger()
+			pluginConfig := commoncatalog.PluginConfig{
+				Type:       "DataStore",
+				Name:       tt.name,
+				DataSource: commoncatalog.FixedData{Data: tt.config, Format: commoncatalog.ConfigFormatHCL},
+			}
+			if tt.external {
+				pluginConfig.Path = "does-not-exist"
+			}
+			pluginConfigs := catalog.PluginConfigs{pluginConfig}
+			if tt.extraBlock {
+				extra := pluginConfig
+				extra.Name = "sql_v2"
+				pluginConfigs = append(pluginConfigs, extra)
+			}
+			notes, err := catalog.ValidateConfig(context.Background(), catalog.Config{
+				Log:           log,
+				PluginConfigs: pluginConfigs,
+			})
+			require.NoError(t, err)
+			require.Equal(t, tt.expectNotes, notes[fmt.Sprintf("DataStore %q", tt.name)])
+		})
+	}
+}
+
+func setDataStoreName(config *catalog.Config, name string) {
+	for i, pluginConfig := range config.PluginConfigs {
+		if pluginConfig.Type == "DataStore" {
+			config.PluginConfigs[i].Name = name
+		}
 	}
 }
 
