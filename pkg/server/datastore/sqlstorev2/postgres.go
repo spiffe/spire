@@ -6,20 +6,15 @@ import (
 	"errors"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"github.com/spiffe/spire/pkg/server/datastore/sqldriver/awsrds"
 	"github.com/spiffe/spire/pkg/server/datastore/sqldriver/azurerds"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-)
-
-var (
-	keywordSSLMode         = regexp.MustCompile(`(^|\s)sslmode\s*=`)
-	keywordAppName         = regexp.MustCompile(`(^|\s)application_name\s*=`)
-	keywordFallbackAppName = regexp.MustCompile(`(^|\s)fallback_application_name\s*=\s*('(?:\\.|[^'\\])*'|\S*)`)
 )
 
 type postgresDB struct{}
@@ -49,10 +44,14 @@ func (p postgresDB) connect(ctx context.Context, cfg *sqlcommon.Configuration, i
 			return nil, "", false, err
 		}
 	default:
-		connString := withDescribeExecMode(withLibPQDefaults(sqlcommon.GetConnectionString(cfg, isReadOnly)))
-		db, err = gorm.Open(postgres.Open(connString), gormConfig())
+		connConfig, err := parsePostgresConfig(withTLSRequiredByDefault(withDescribeExecMode(sqlcommon.GetConnectionString(cfg, isReadOnly))))
 		if err != nil {
 			return nil, "", false, err
+		}
+		sqlDB := stdlib.OpenDB(*connConfig)
+		db, err = gorm.Open(newPostgresDialector(sqlDB), gormConfig())
+		if err != nil {
+			return nil, "", false, errors.Join(err, sqlDB.Close())
 		}
 	}
 
@@ -73,39 +72,60 @@ func newPostgresDialector(conn *sql.DB) gorm.Dialector {
 	return postgres.New(postgres.Config{Conn: conn})
 }
 
-// withLibPQDefaults makes pgx connect as lib/pq, the driver of the sql plugin,
-// does: TLS is required unless sslmode or PGSSLMODE says otherwise, and
-// fallback_application_name, which PostgreSQL rejects as a parameter, is used
-// as application_name when that is unset.
-func withLibPQDefaults(dsn string) string {
-	setSSLMode := os.Getenv("PGSSLMODE") == ""
-	if isPostgresURL(dsn) {
-		u, err := url.Parse(dsn)
-		if err != nil {
+// withTLSRequiredByDefault sets sslmode=require unless dsn or PGSSLMODE sets
+// sslmode. lib/pq, the driver of the sql plugin, requires TLS by default;
+// pgx falls back to plaintext.
+func withTLSRequiredByDefault(dsn string) string {
+	if os.Getenv("PGSSLMODE") != "" {
+		return dsn
+	}
+	if !isPostgresURL(dsn) {
+		// A later sslmode in dsn overrides this one.
+		return "sslmode=require " + dsn
+	}
+	query, hasQuery := urlQuery(dsn)
+	for pair := range strings.SplitSeq(query, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if key, err := url.QueryUnescape(key); err == nil && (key == "sslmode" || key == "ssl") {
 			return dsn
 		}
-		q := u.Query()
-		if setSSLMode && !q.Has("sslmode") {
-			q.Set("sslmode", "require")
+	}
+	switch {
+	case !hasQuery:
+		return dsn + "?sslmode=require"
+	case query == "" || strings.HasSuffix(query, "&"):
+		return dsn + "sslmode=require"
+	default:
+		return dsn + "&sslmode=require"
+	}
+}
+
+// urlQuery returns the query of a postgres URL, found as pgx finds it: after
+// the userinfo, which ends at the first '@' before any '/'.
+func urlQuery(dsn string) (string, bool) {
+	_, rest, _ := strings.Cut(dsn, "://")
+	if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+		rest = rest[i+1:]
+	}
+	_, query, ok := strings.Cut(rest, "?")
+	return query, ok
+}
+
+// parsePostgresConfig parses dsn with pgx. As lib/pq does,
+// fallback_application_name, which PostgreSQL rejects as a parameter, is used
+// as application_name when that is unset.
+func parsePostgresConfig(dsn string) (*pgx.ConnConfig, error) {
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if name, ok := cfg.RuntimeParams["fallback_application_name"]; ok {
+		if _, ok := cfg.RuntimeParams["application_name"]; !ok {
+			cfg.RuntimeParams["application_name"] = name
 		}
-		if q.Has("fallback_application_name") {
-			if !q.Has("application_name") {
-				q.Set("application_name", q.Get("fallback_application_name"))
-			}
-			q.Del("fallback_application_name")
-		}
-		u.RawQuery = q.Encode()
-		return u.String()
+		delete(cfg.RuntimeParams, "fallback_application_name")
 	}
-	if keywordAppName.MatchString(dsn) {
-		dsn = keywordFallbackAppName.ReplaceAllString(dsn, "$1")
-	} else {
-		dsn = keywordFallbackAppName.ReplaceAllString(dsn, "${1}application_name=$2")
-	}
-	if setSSLMode && !keywordSSLMode.MatchString(dsn) {
-		dsn += " sslmode=require"
-	}
-	return dsn
+	return cfg, nil
 }
 
 func isPostgresURL(dsn string) bool {

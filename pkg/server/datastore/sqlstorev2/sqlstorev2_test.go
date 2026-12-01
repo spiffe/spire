@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
@@ -173,38 +172,48 @@ func TestWithDescribeExecMode(t *testing.T) {
 	}
 }
 
-func TestWithLibPQDefaults(t *testing.T) {
+func TestPostgresConnectionDefaults(t *testing.T) {
+	isolatePostgresEnv(t)
 	t.Setenv("PGSSLMODE", "")
-	for _, tt := range []struct{ dsn, expected string }{
-		{"postgres://u@h/db", "postgres://u@h/db?sslmode=require"},
-		{"postgresql://u@h/db?sslmode=disable", "postgresql://u@h/db?sslmode=disable"},
-		{"postgres://u@h/db?sslmode=disable&fallback_application_name=spire", "postgres://u@h/db?application_name=spire&sslmode=disable"},
-		{"postgres://u@h/db?sslmode=disable&fallback_application_name=a&application_name=b", "postgres://u@h/db?application_name=b&sslmode=disable"},
-		{"host=h dbname=db", "host=h dbname=db sslmode=require"},
-		{"host=h sslmode = disable", "host=h sslmode = disable"},
-		{"host=h sslmode=disable fallback_application_name=spire", "host=h sslmode=disable application_name=spire"},
-		{"host=h sslmode=disable fallback_application_name='my app' dbname=db", "host=h sslmode=disable application_name='my app' dbname=db"},
-		{"application_name=b host=h sslmode=disable fallback_application_name = 'it\\'s' dbname=db", "application_name=b host=h sslmode=disable  dbname=db"},
-		{"postgres://u@h:bad/db", "postgres://u@h:bad/db"},
+	for _, tt := range []struct {
+		dsn       string
+		plaintext []bool // per connection attempt: true if it skips TLS
+		password  string
+		appName   string
+	}{
+		{dsn: "host=db.example.org user=u", plaintext: []bool{false}},
+		{dsn: "postgres://u@db.example.org/db", plaintext: []bool{false}},
+		{dsn: "postgres://u@db.example.org/db?", plaintext: []bool{false}},
+		{dsn: "postgres://u@db.example.org/db?connect_timeout=5", plaintext: []bool{false}},
+		{dsn: "postgres://u:pa#ss@db.example.org/db", plaintext: []bool{false}, password: "pa#ss"},
+		{dsn: "postgres://u:pa?ss@db.example.org/db", plaintext: []bool{false}, password: "pa?ss"},
+		{dsn: "postgres://u@[::1]:5432,[::2]:5433/db", plaintext: []bool{false, false}},
+		{dsn: "host=h1,h2 user=u", plaintext: []bool{false, false}},
+		{dsn: "host=h user=u password='a sslmode=disable'", plaintext: []bool{false}, password: "a sslmode=disable"},
+		{dsn: "host=/tmp user=u", plaintext: []bool{true}},
+		{dsn: "host=h user=u sslmode=prefer", plaintext: []bool{false, true}},
+		{dsn: "host=h user=u sslmode=disable", plaintext: []bool{true}},
+		{dsn: "postgres://u@h/db?sslmode=disable", plaintext: []bool{true}},
+		{dsn: "postgres://u@h/db?ssl=true", plaintext: []bool{false}},
+		{dsn: "host=h user=u sslmode=disable fallback_application_name=spire", plaintext: []bool{true}, appName: "spire"},
+		{dsn: "postgres://u@h/db?sslmode=disable&fallback_application_name=spire", plaintext: []bool{true}, appName: "spire"},
+		{dsn: "host=h user=u sslmode=disable application_name=a fallback_application_name=b", plaintext: []bool{true}, appName: "a"},
+		{dsn: "host=h user=u sslmode=disable password='x fallback_application_name=y'", plaintext: []bool{true}, password: "x fallback_application_name=y"},
 	} {
-		require.Equal(t, tt.expected, withLibPQDefaults(tt.dsn), tt.dsn)
+		cfg, err := parsePostgresConfig(withTLSRequiredByDefault(withDescribeExecMode(tt.dsn)))
+		require.NoError(t, err, tt.dsn)
+		plaintext := []bool{cfg.TLSConfig == nil}
+		for _, f := range cfg.Fallbacks {
+			plaintext = append(plaintext, f.TLSConfig == nil)
+		}
+		require.Equal(t, tt.plaintext, plaintext, tt.dsn)
+		if tt.password != "" {
+			require.Equal(t, tt.password, cfg.Password, tt.dsn)
+		}
+		require.Equal(t, tt.appName, cfg.RuntimeParams["application_name"], tt.dsn)
+		require.NotContains(t, cfg.RuntimeParams, "fallback_application_name", tt.dsn)
 	}
 
 	t.Setenv("PGSSLMODE", "disable")
-	require.Equal(t, "host=h", withLibPQDefaults("host=h"))
-	require.Equal(t, "postgres://u@h/db", withLibPQDefaults("postgres://u@h/db"))
-}
-
-// The sql plugin's driver, lib/pq, never falls back to plaintext when sslmode
-// is unset; pgx does unless sslmode is set.
-func TestWithLibPQDefaultsRequiresTLS(t *testing.T) {
-	isolatePostgresEnv(t)
-	t.Setenv("PGSSLMODE", "")
-	for _, dsn := range []string{"host=db.example.org dbname=db user=u", "postgres://u@db.example.org/db"} {
-		cfg, err := pgx.ParseConfig(withLibPQDefaults(dsn))
-		require.NoError(t, err)
-		require.NotNil(t, cfg.TLSConfig, dsn)
-		require.Empty(t, cfg.Fallbacks, dsn)
-		require.NotContains(t, cfg.RuntimeParams, "fallback_application_name")
-	}
+	require.Equal(t, "host=h", withTLSRequiredByDefault("host=h"))
 }
