@@ -62,6 +62,7 @@ type Rotator struct {
 	x509CARenewalFor        time.Time
 	x509CARenewalRetryDelay time.Duration
 	x509CARenewalRetryAt    time.Time
+	x509CAFallbackFor       time.Time
 
 	// For keeping track of number of failed rotations since the last fully
 	// successful rotation cycle.
@@ -83,7 +84,21 @@ func NewRotator(c Config) *Rotator {
 }
 
 func (r *Rotator) Initialize(ctx context.Context) error {
-	return r.rotate(ctx)
+	err := r.rotate(ctx)
+	if err == nil {
+		return nil
+	}
+
+	// rotate() has already logged the failure and Run() will keep retrying.
+	// Only fail startup if there is no usable current authority to serve with.
+	now := r.c.Clock.Now()
+	x509CA := r.c.Manager.GetCurrentX509CASlot()
+	if x509CA.IsEmpty() || !x509CA.NotAfter().After(now) ||
+		r.c.Manager.GetCurrentJWTKeySlot().IsEmpty() ||
+		r.c.Manager.GetCurrentWITKeySlot().IsEmpty() {
+		return err
+	}
+	return nil
 }
 
 func (r *Rotator) Run(ctx context.Context) error {
@@ -244,7 +259,7 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 	// if there is no next keypair set and the current is within the
 	// preparation threshold, generate one.
 	if r.c.Manager.GetNextX509CASlot().IsEmpty() && currentX509CA.ShouldPrepareNext(now) {
-		if err := r.c.Manager.PrepareX509CA(ctx); err != nil {
+		if err := r.prepareNextX509CA(ctx, currentX509CA); err != nil {
 			return err
 		}
 	}
@@ -262,7 +277,7 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 			return nil
 		}
 
-		if err := r.c.Manager.PrepareX509CA(ctx); err != nil {
+		if err := r.prepareNextX509CA(ctx, currentX509CA); err != nil {
 			return err
 		}
 		nextX509CA = r.c.Manager.GetNextX509CASlot()
@@ -280,6 +295,21 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// prepareNextX509CA prepares the next X509 CA. A current CA loaded from the
+// journal inside its activation window is not activated by the manager, which
+// expects the next CA to take over. If preparation fails, activate the current
+// CA (once) so the server can keep issuing while it is still valid.
+func (r *Rotator) prepareNextX509CA(ctx context.Context, current manager.Slot) error {
+	err := r.c.Manager.PrepareX509CA(ctx)
+	now := r.c.Clock.Now()
+	if err != nil && current.ShouldActivateNext(now) && current.NotAfter().After(now) &&
+		!r.x509CAFallbackFor.Equal(current.NotAfter()) {
+		r.x509CAFallbackFor = current.NotAfter()
+		r.c.Manager.ActivateX509CA(ctx)
+	}
+	return err
 }
 
 func x509CARenewalRetryDelay(now, expiration time.Time) time.Duration {

@@ -156,27 +156,6 @@ func TestInitialize(t *testing.T) {
 			moveToPrepare:         true,
 		},
 		{
-			name:             "failed to prepare next X509CA",
-			hasCurrent:       true,
-			expectError:      "oh no",
-			prepareX509CAErr: errors.New("oh no"),
-			moveToPrepare:    true,
-		},
-		{
-			name:             "failed to prepare next JWT Key",
-			hasCurrent:       true,
-			expectError:      "oh no",
-			prepareJWTKeyErr: errors.New("oh no"),
-			moveToPrepare:    true,
-		},
-		{
-			name:             "failed to prepare next WIT Key",
-			hasCurrent:       true,
-			expectError:      "oh no",
-			prepareWITKeyErr: errors.New("oh no"),
-			moveToPrepare:    true,
-		},
-		{
 			name:                  "activate next",
 			hasCurrent:            true,
 			expectCurrentJWTKeyID: "jwt-b",
@@ -238,6 +217,65 @@ func TestInitialize(t *testing.T) {
 				require.True(t, test.fakeCAManager.nextJWTKeySlot.IsEmpty())
 				require.True(t, test.fakeCAManager.nextWITKeySlot.IsEmpty())
 			}
+		})
+	}
+}
+
+func TestInitializeWithFailedNextPreparation(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		prepareJWTKeyErr error
+		prepareX509CAErr error
+		prepareWITKeyErr error
+		advance          time.Duration
+		expectError      string
+		expectX509Active bool
+	}{
+		{
+			name:             "next X509CA in preparation window",
+			prepareX509CAErr: errors.New("oh no"),
+			advance:          time.Minute + time.Second,
+		},
+		{
+			name:             "next X509CA in activation window activates current CA",
+			prepareX509CAErr: errors.New("oh no"),
+			advance:          2*time.Minute + time.Second,
+			expectX509Active: true,
+		},
+		{
+			name:             "current X509CA expired",
+			prepareX509CAErr: errors.New("oh no"),
+			advance:          3*time.Minute + time.Second,
+			expectError:      "oh no",
+		},
+		{
+			name:             "next JWT key",
+			prepareJWTKeyErr: errors.New("oh no"),
+			advance:          time.Minute + time.Second,
+		},
+		{
+			name:             "next WIT key",
+			prepareWITKeyErr: errors.New("oh no"),
+			advance:          time.Minute + time.Second,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			test := setupTest(t)
+			// Simulate a current CA loaded from the journal that the manager
+			// did not activate.
+			test.fakeCAManager.currentX509CASlot.isActive = false
+			test.fakeCAManager.prepareJWTKeyErr = tt.prepareJWTKeyErr
+			test.fakeCAManager.prepareX509CAErr = tt.prepareX509CAErr
+			test.fakeCAManager.prepareWITKeyErr = tt.prepareWITKeyErr
+			test.clock.Add(tt.advance)
+
+			err := test.rotator.Initialize(context.Background())
+			if tt.expectError != "" {
+				require.EqualError(t, err, tt.expectError)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.expectX509Active, test.fakeCAManager.currentX509CASlot.isActive)
 		})
 	}
 }
