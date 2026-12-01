@@ -115,6 +115,7 @@ test-mysql-replication() {
 
     log-info "running tests against ${readwrite_service_name} and ${readonly_service_name}..."
     ./mysql-replicated.test || fail-now "tests failed"
+    ./mysql-replicated-v2.test || fail-now "gorm v2 tests failed"
     docker-stop "${readwrite_service_name}" "${readonly_service_name}"
 }
 
