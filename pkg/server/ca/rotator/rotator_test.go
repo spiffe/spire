@@ -227,6 +227,8 @@ func TestInitializeWithFailedNextPreparation(t *testing.T) {
 		prepareJWTKeyErr error
 		prepareX509CAErr error
 		prepareWITKeyErr error
+		disableJWTSVIDs  bool
+		disableWITSVIDs  bool
 		advance          time.Duration
 		expectError      string
 		expectX509Active bool
@@ -249,6 +251,18 @@ func TestInitializeWithFailedNextPreparation(t *testing.T) {
 			expectError:      "oh no",
 		},
 		{
+			name:             "next X509CA with JWT-SVIDs disabled",
+			prepareX509CAErr: errors.New("oh no"),
+			disableJWTSVIDs:  true,
+			advance:          time.Minute + time.Second,
+		},
+		{
+			name:             "next X509CA with WIT-SVIDs disabled",
+			prepareX509CAErr: errors.New("oh no"),
+			disableWITSVIDs:  true,
+			advance:          time.Minute + time.Second,
+		},
+		{
 			name:             "next JWT key",
 			prepareJWTKeyErr: errors.New("oh no"),
 			advance:          time.Minute + time.Second,
@@ -267,6 +281,14 @@ func TestInitializeWithFailedNextPreparation(t *testing.T) {
 			test.fakeCAManager.prepareJWTKeyErr = tt.prepareJWTKeyErr
 			test.fakeCAManager.prepareX509CAErr = tt.prepareX509CAErr
 			test.fakeCAManager.prepareWITKeyErr = tt.prepareWITKeyErr
+			if tt.disableJWTSVIDs {
+				test.fakeCAManager.disableJWTSVIDs = true
+				test.fakeCAManager.currentJWTKeySlot = createSlot("jwt-a", test.clock.Now(), false)
+			}
+			if tt.disableWITSVIDs {
+				test.fakeCAManager.disableWITSVIDs = true
+				test.fakeCAManager.currentWITKeySlot = createSlot("wit-a", test.clock.Now(), false)
+			}
 			test.clock.Add(tt.advance)
 
 			err := test.rotator.Initialize(context.Background())
@@ -629,6 +651,7 @@ type fakeCAManager struct {
 	nextJWTKeySlot    *fakeSlot
 	prepareJWTKeyErr  error
 
+	disableWITSVIDs   bool
 	currentWITKeySlot *fakeSlot
 	nextWITKeySlot    *fakeSlot
 	prepareWITKeyErr  error
@@ -720,6 +743,9 @@ func (f *fakeCAManager) GetNextJWTKeySlot() manager.Slot {
 }
 
 func (f *fakeCAManager) PrepareJWTKey(context.Context) error {
+	if f.disableJWTSVIDs {
+		return nil
+	}
 	f.cleanJWTKeyCh()
 	if f.prepareJWTKeyErr != nil {
 		return f.prepareJWTKeyErr
@@ -738,12 +764,18 @@ func (f *fakeCAManager) PrepareJWTKey(context.Context) error {
 }
 
 func (f *fakeCAManager) ActivateJWTKey(context.Context) {
+	if f.disableJWTSVIDs {
+		return
+	}
 	f.cleanJWTKeyCh()
 	f.currentJWTKeySlot.isActive = true
 	f.jwtKeyCh <- struct{}{}
 }
 
 func (f *fakeCAManager) RotateJWTKey(context.Context) {
+	if f.disableJWTSVIDs {
+		return
+	}
 	f.cleanJWTKeyCh()
 	currentID := f.currentJWTKeySlot.keyID
 
@@ -763,6 +795,9 @@ func (f *fakeCAManager) GetNextWITKeySlot() manager.Slot {
 }
 
 func (f *fakeCAManager) PrepareWITKey(context.Context) error {
+	if f.disableWITSVIDs {
+		return nil
+	}
 	f.cleanWITKeyCh()
 	if f.prepareWITKeyErr != nil {
 		return f.prepareWITKeyErr
@@ -781,12 +816,18 @@ func (f *fakeCAManager) PrepareWITKey(context.Context) error {
 }
 
 func (f *fakeCAManager) ActivateWITKey(context.Context) {
+	if f.disableWITSVIDs {
+		return
+	}
 	f.cleanWITKeyCh()
 	f.currentWITKeySlot.isActive = true
 	f.witKeyCh <- struct{}{}
 }
 
 func (f *fakeCAManager) RotateWITKey(context.Context) {
+	if f.disableWITSVIDs {
+		return
+	}
 	f.cleanWITKeyCh()
 	currentID := f.currentWITKeySlot.keyID
 

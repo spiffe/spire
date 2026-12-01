@@ -84,19 +84,19 @@ func NewRotator(c Config) *Rotator {
 }
 
 func (r *Rotator) Initialize(ctx context.Context) error {
-	err := r.rotate(ctx)
-	if err == nil {
-		return nil
-	}
+	x509CAErr, jwtKeyErr, witKeyErr := r.rotateAll(ctx)
 
-	// rotate() has already logged the failure and Run() will keep retrying.
-	// Only fail startup if there is no usable current authority to serve with.
-	now := r.c.Clock.Now()
+	// Failures are logged by rotateAll and Run() will keep retrying. Only fail
+	// startup for an authority that failed and has no usable current value to
+	// serve with. Disabled JWT and WIT profiles never return an error.
 	x509CA := r.c.Manager.GetCurrentX509CASlot()
-	if x509CA.IsEmpty() || !x509CA.NotAfter().After(now) ||
-		r.c.Manager.GetCurrentJWTKeySlot().IsEmpty() ||
-		r.c.Manager.GetCurrentWITKeySlot().IsEmpty() {
-		return err
+	switch {
+	case x509CAErr != nil && (x509CA.IsEmpty() || !x509CA.NotAfter().After(r.c.Clock.Now())):
+		return x509CAErr
+	case jwtKeyErr != nil && r.c.Manager.GetCurrentJWTKeySlot().IsEmpty():
+		return jwtKeyErr
+	case witKeyErr != nil && r.c.Manager.GetCurrentWITKeySlot().IsEmpty():
+		return witKeyErr
 	}
 	return nil
 }
@@ -151,7 +151,11 @@ func (r *Rotator) rotateEvery(ctx context.Context, interval time.Duration) error
 }
 
 func (r *Rotator) rotate(ctx context.Context) error {
-	x509CAErr := r.rotateX509CA(ctx)
+	return errors.Join(r.rotateAll(ctx))
+}
+
+func (r *Rotator) rotateAll(ctx context.Context) (x509CAErr, jwtKeyErr, witKeyErr error) {
+	x509CAErr = r.rotateX509CA(ctx)
 	if x509CAErr != nil {
 		atomic.AddUint64(&r.failedRotationNum, 1)
 		r.c.Log.WithError(x509CAErr).Error("Unable to rotate X509 CA")
@@ -159,30 +163,29 @@ func (r *Rotator) rotate(ctx context.Context) error {
 			// Preparation of the X509 CA failed, and there is no active X509
 			// authority. We will be unable to store the JWT authority, so we
 			// don't try to rotate the JWT key in this case.
-			return x509CAErr
+			return x509CAErr, nil, nil
 		}
 	}
 
-	jwtKeyErr := r.rotateJWTKey(ctx)
+	jwtKeyErr = r.rotateJWTKey(ctx)
 	if jwtKeyErr != nil {
 		atomic.AddUint64(&r.failedRotationNum, 1)
 		r.c.Log.WithError(jwtKeyErr).Error("Unable to rotate JWT key")
 	}
 
-	witKeyErr := r.rotateWITKey(ctx)
+	witKeyErr = r.rotateWITKey(ctx)
 	if witKeyErr != nil {
 		atomic.AddUint64(&r.failedRotationNum, 1)
 		r.c.Log.WithError(witKeyErr).Error("Unable to rotate WIT key")
 	}
 
-	err := errors.Join(x509CAErr, jwtKeyErr, witKeyErr)
-	if err == nil {
+	if x509CAErr == nil && jwtKeyErr == nil && witKeyErr == nil {
 		// All keys are rotated at this time, so we can reset any failed
 		// rotation count.
 		atomic.StoreUint64(&r.failedRotationNum, 0)
 	}
 
-	return err
+	return x509CAErr, jwtKeyErr, witKeyErr
 }
 
 func (r *Rotator) rotateJWTKey(ctx context.Context) error {
