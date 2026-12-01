@@ -51,6 +51,9 @@ experimental: try it outside production first. `sql` remains the default.
 Running `sql` and `sql_v2` servers on the same database at the same time has not been tested. When several servers
 share a database, stop all of them before changing the plugin name instead of switching through a rolling restart.
 
+With PostgreSQL, `sql_v2` rejects `sslmode=prefer`, `sslmode=allow` and an empty `sslmode`, which `sql` accepts. Use
+`require`, `verify-ca` or `verify-full`, or `disable` for a server without TLS.
+
 The `sql_v2` name is temporary. Once this implementation becomes the default, it will be used through `sql`, and the
 `sql_v2` name will be removed after a deprecation period.
 

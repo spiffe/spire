@@ -158,6 +158,9 @@ func (ds *Plugin) Validate(_ context.Context, _ catalog.CoreConfig, configuratio
 	if err == nil {
 		err = sqlcommon.ConfigValidate(config)
 	}
+	if err == nil {
+		err = validatePostgresConfig(config)
+	}
 	if err != nil {
 		return &configv1.ValidateResponse{Notes: []string{err.Error()}}, err
 	}

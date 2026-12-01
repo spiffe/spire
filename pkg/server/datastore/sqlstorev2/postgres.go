@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"github.com/spiffe/spire/pkg/server/datastore/sqldriver/awsrds"
@@ -44,7 +45,7 @@ func (p postgresDB) connect(ctx context.Context, cfg *sqlcommon.Configuration, i
 			return nil, "", false, err
 		}
 	default:
-		connConfig, err := parsePostgresConfig(withTLSRequiredByDefault(withDescribeExecMode(sqlcommon.GetConnectionString(cfg, isReadOnly))))
+		connConfig, err := postgresConnConfig(cfg, isReadOnly)
 		if err != nil {
 			return nil, "", false, err
 		}
@@ -70,6 +71,26 @@ func (p postgresDB) isConstraintViolation(err error) bool {
 
 func newPostgresDialector(conn *sql.DB) gorm.Dialector {
 	return postgres.New(postgres.Config{Conn: conn})
+}
+
+func postgresConnConfig(cfg *sqlcommon.Configuration, isReadOnly bool) (*pgx.ConnConfig, error) {
+	return parsePostgresConfig(withTLSRequiredByDefault(withDescribeExecMode(sqlcommon.GetConnectionString(cfg, isReadOnly))))
+}
+
+// validatePostgresConfig parses the connection strings of a PostgreSQL
+// database_type as connect does, without connecting.
+func validatePostgresConfig(cfg *sqlcommon.Configuration) error {
+	if cfg.DBTypeConfig.DatabaseType != sqlcommon.PostgreSQL {
+		return nil
+	}
+	if _, err := postgresConnConfig(cfg, false); err != nil {
+		return err
+	}
+	if cfg.RoConnectionString == "" {
+		return nil
+	}
+	_, err := postgresConnConfig(cfg, true)
+	return err
 }
 
 // withTLSRequiredByDefault sets sslmode=require unless dsn or PGSSLMODE sets
@@ -119,6 +140,9 @@ func parsePostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := rejectPlaintextFallback(&cfg.Config); err != nil {
+		return nil, err
+	}
 	if name, ok := cfg.RuntimeParams["fallback_application_name"]; ok {
 		if _, ok := cfg.RuntimeParams["application_name"]; !ok {
 			cfg.RuntimeParams["application_name"] = name
@@ -126,6 +150,28 @@ func parsePostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 		delete(cfg.RuntimeParams, "fallback_application_name")
 	}
 	return cfg, nil
+}
+
+// rejectPlaintextFallback rejects sslmode prefer, allow and empty values, which
+// let pgx use a host without TLS, and with TLS skip the sslrootcert check.
+func rejectPlaintextFallback(cfg *pgconn.Config) error {
+	attempts := append([]*pgconn.FallbackConfig{{Host: cfg.Host, Port: cfg.Port, TLSConfig: cfg.TLSConfig}}, cfg.Fallbacks...)
+	type hostPort struct {
+		host string
+		port uint16
+	}
+	withTLS := make(map[hostPort]bool)
+	for _, a := range attempts {
+		if a.TLSConfig != nil {
+			withTLS[hostPort{a.Host, a.Port}] = true
+		}
+	}
+	for _, a := range attempts {
+		if a.TLSConfig == nil && withTLS[hostPort{a.Host, a.Port}] {
+			return errors.New(`sslmode (or PGSSLMODE) "prefer", "allow" and empty values are not supported; use "require", "verify-ca", "verify-full" or "disable"`)
+		}
+	}
+	return nil
 }
 
 func isPostgresURL(dsn string) bool {
