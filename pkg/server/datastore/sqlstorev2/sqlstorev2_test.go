@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
@@ -169,5 +170,41 @@ func TestWithDescribeExecMode(t *testing.T) {
 		{"postgres://u@h:bad/db", "postgres://u@h:bad/db"},
 	} {
 		require.Equal(t, tt.expected, withDescribeExecMode(tt.dsn), tt.dsn)
+	}
+}
+
+func TestWithLibPQDefaults(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+	for _, tt := range []struct{ dsn, expected string }{
+		{"postgres://u@h/db", "postgres://u@h/db?sslmode=require"},
+		{"postgresql://u@h/db?sslmode=disable", "postgresql://u@h/db?sslmode=disable"},
+		{"postgres://u@h/db?sslmode=disable&fallback_application_name=spire", "postgres://u@h/db?application_name=spire&sslmode=disable"},
+		{"postgres://u@h/db?sslmode=disable&fallback_application_name=a&application_name=b", "postgres://u@h/db?application_name=b&sslmode=disable"},
+		{"host=h dbname=db", "host=h dbname=db sslmode=require"},
+		{"host=h sslmode = disable", "host=h sslmode = disable"},
+		{"host=h sslmode=disable fallback_application_name=spire", "host=h sslmode=disable application_name=spire"},
+		{"host=h sslmode=disable fallback_application_name='my app' dbname=db", "host=h sslmode=disable application_name='my app' dbname=db"},
+		{"application_name=b host=h sslmode=disable fallback_application_name = 'it\\'s' dbname=db", "application_name=b host=h sslmode=disable  dbname=db"},
+		{"postgres://u@h:bad/db", "postgres://u@h:bad/db"},
+	} {
+		require.Equal(t, tt.expected, withLibPQDefaults(tt.dsn), tt.dsn)
+	}
+
+	t.Setenv("PGSSLMODE", "disable")
+	require.Equal(t, "host=h", withLibPQDefaults("host=h"))
+	require.Equal(t, "postgres://u@h/db", withLibPQDefaults("postgres://u@h/db"))
+}
+
+// The sql plugin's driver, lib/pq, never falls back to plaintext when sslmode
+// is unset; pgx does unless sslmode is set.
+func TestWithLibPQDefaultsRequiresTLS(t *testing.T) {
+	isolatePostgresEnv(t)
+	t.Setenv("PGSSLMODE", "")
+	for _, dsn := range []string{"host=db.example.org dbname=db user=u", "postgres://u@db.example.org/db"} {
+		cfg, err := pgx.ParseConfig(withLibPQDefaults(dsn))
+		require.NoError(t, err)
+		require.NotNil(t, cfg.TLSConfig, dsn)
+		require.Empty(t, cfg.Fallbacks, dsn)
+		require.NotContains(t, cfg.RuntimeParams, "fallback_application_name")
 	}
 }

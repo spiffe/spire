@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	commoncatalog "github.com/spiffe/spire/pkg/common/catalog"
@@ -56,6 +57,10 @@ func Test(t *testing.T) {
 			prepareConfig: func(_ string, config *catalog.Config) {
 				setDataStoreName(config, "sql_v2")
 			},
+			expectLogs: []spiretest.LogEntry{{
+				Level:   logrus.WarnLevel,
+				Message: `DataStore "sql_v2" is experimental. Please see doc/upgrading.md for upgrade and compatibility considerations for experimental features.`,
+			}},
 			expectDDL: `"trust_domain" text`,
 		},
 		{
@@ -126,6 +131,7 @@ func TestValidateConfigDataStore(t *testing.T) {
 		name        string
 		config      string
 		external    bool
+		extraBlock  bool
 		expectNotes []string
 	}{
 		{desc: "sql valid", name: "sql", config: `database_type = "sqlite3"
@@ -137,6 +143,7 @@ connection_string = "test.db"`},
 		{desc: "sql_v2 invalid HCL", name: "sql_v2", config: `database_type = "sqlite3`, expectNotes: []string{"At 1:25: literal not terminated"}},
 		{desc: "sql_v2 external", name: "sql_v2", external: true, expectNotes: []string{pluggability}},
 		{desc: "unknown", name: "other", expectNotes: []string{pluggability}},
+		{desc: "sql and sql_v2 blocks", name: "sql", extraBlock: true, expectNotes: []string{"only one DataStore plugin is allowed"}},
 	} {
 		t.Run(tt.desc, func(t *testing.T) {
 			log, _ := test.NewNullLogger()
@@ -148,9 +155,15 @@ connection_string = "test.db"`},
 			if tt.external {
 				pluginConfig.Path = "does-not-exist"
 			}
+			pluginConfigs := catalog.PluginConfigs{pluginConfig}
+			if tt.extraBlock {
+				extra := pluginConfig
+				extra.Name = "sql_v2"
+				pluginConfigs = append(pluginConfigs, extra)
+			}
 			notes, err := catalog.ValidateConfig(context.Background(), catalog.Config{
 				Log:           log,
-				PluginConfigs: catalog.PluginConfigs{pluginConfig},
+				PluginConfigs: pluginConfigs,
 			})
 			require.NoError(t, err)
 			require.Equal(t, tt.expectNotes, notes[fmt.Sprintf("DataStore %q", tt.name)])

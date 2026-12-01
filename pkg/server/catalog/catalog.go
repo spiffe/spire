@@ -252,8 +252,11 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 
 // validateDataStore returns the notes for the DataStore configuration.
 func validateDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, dataStoreConfigs catalog.PluginConfigs, repo *Repository) []string {
-	if len(dataStoreConfigs) == 0 {
+	switch {
+	case len(dataStoreConfigs) == 0:
 		return []string{"'datastore' must be configured"}
+	case len(dataStoreConfigs) > 1:
+		return []string{"only one DataStore plugin is allowed"}
 	}
 	dsConfig := dataStoreConfigs[0]
 	if dsConfig.IsExternal() {
@@ -300,6 +303,9 @@ func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.Cor
 	ds, err := newSQLDataStore(sqlConfig.Name, dsLog)
 	if err != nil {
 		return nil, err
+	}
+	if sqlConfig.Name == ds_sql_v2.PluginName {
+		config.Log.Warn(`DataStore "sql_v2" is experimental. Please see doc/upgrading.md for upgrade and compatibility considerations for experimental features.`)
 	}
 	dsConf := &dsConfigurer{ds: ds}
 	if _, err := catalog.ConfigurePlugin(ctx, coreConfig, dsConf, sqlConfig.DataSource, ""); err != nil {

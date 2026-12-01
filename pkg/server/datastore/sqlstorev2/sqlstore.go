@@ -261,7 +261,7 @@ func (ds *Plugin) prepareConnection(ctx context.Context, config *sqlcommon.Confi
 	// The read-only connection points at the same schema and must not
 	// attempt DDL, so only the read-write connection is migrated.
 	if !isReadOnly {
-		if err := migrateDB(gdb, config.DBTypeConfig.DatabaseType, config.DisableMigration, ds.log); err != nil {
+		if err := migrateDB(gdb.WithContext(ctx), config.DBTypeConfig.DatabaseType, config.DisableMigration, ds.log); err != nil {
 			return nil, errors.Join(err, raw.Close())
 		}
 	}

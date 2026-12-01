@@ -46,8 +46,13 @@ plugins:
 ```
 
 An existing database needs no data migration, and the server can be switched back to `sql` at any time. `sql_v2` is
-experimental: try it outside production first. Running `sql` and `sql_v2` servers on the same database at the same
-time has not been tested. `sql` remains the default.
+experimental: try it outside production first. `sql` remains the default.
+
+Running `sql` and `sql_v2` servers on the same database at the same time has not been tested. When several servers
+share a database, stop all of them before changing the plugin name instead of switching through a rolling restart.
+
+The `sql_v2` name is temporary. Once this implementation becomes the default, it will be used through `sql`, and the
+`sql_v2` name will be removed after a deprecation period.
 
 ## Database configurations
 
