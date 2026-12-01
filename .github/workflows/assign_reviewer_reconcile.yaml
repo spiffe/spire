@@ -53,6 +53,6 @@ jobs:
       issues: write        # add/remove assignees (the issues API endpoint)
       pull-requests: write # add/remove assignees on the pull request
     steps:
-      - uses: spiffe/assign-reviewer/reconcile@438a6a3984a58cf27b76d459b5399415b0a0d9b4 # main
+      - uses: spiffe/assign-reviewer/reconcile@0c01757b0febdbd94866dda41060e8e6abf14855 # main
         with:
           pr-number: ${{ inputs.pr_number }}
