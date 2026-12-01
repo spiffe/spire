@@ -291,6 +291,10 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 			return r.c.Manager.RotateX509CA(ctx)
 		}
 
+		// The prepared CA does not extend the current one, so the current CA
+		// keeps serving.
+		r.activateCurrentX509CA(ctx, currentX509CA)
+
 		if r.x509CARenewalRetryDelay == 0 {
 			r.x509CARenewalRetryDelay = x509CARenewalRetryDelay(now, currentX509CA.NotAfter())
 		}
@@ -300,19 +304,26 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 	return nil
 }
 
-// prepareNextX509CA prepares the next X509 CA. A current CA loaded from the
-// journal inside its activation window is not activated by the manager, which
-// expects the next CA to take over. If preparation fails, activate the current
-// CA (once) so the server can keep issuing while it is still valid.
 func (r *Rotator) prepareNextX509CA(ctx context.Context, current manager.Slot) error {
 	err := r.c.Manager.PrepareX509CA(ctx)
+	if err != nil {
+		r.activateCurrentX509CA(ctx, current)
+	}
+	return err
+}
+
+// activateCurrentX509CA activates the current CA (once per CA expiry) when it
+// is inside its activation window and no next CA is taking over. The manager
+// does not activate a CA loaded from the journal in that window, since it
+// expects the next CA to take over, so without this the server could not issue
+// while the current CA is still valid.
+func (r *Rotator) activateCurrentX509CA(ctx context.Context, current manager.Slot) {
 	now := r.c.Clock.Now()
-	if err != nil && current.ShouldActivateNext(now) && current.NotAfter().After(now) &&
+	if current.ShouldActivateNext(now) && current.NotAfter().After(now) &&
 		!r.x509CAFallbackFor.Equal(current.NotAfter()) {
 		r.x509CAFallbackFor = current.NotAfter()
 		r.c.Manager.ActivateX509CA(ctx)
 	}
-	return err
 }
 
 func x509CARenewalRetryDelay(now, expiration time.Time) time.Duration {

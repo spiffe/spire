@@ -229,6 +229,7 @@ func TestInitializeWithFailedNextPreparation(t *testing.T) {
 		prepareWITKeyErr error
 		disableJWTSVIDs  bool
 		disableWITSVIDs  bool
+		sameExpiry       bool
 		advance          time.Duration
 		expectError      string
 		expectX509Active bool
@@ -241,6 +242,12 @@ func TestInitializeWithFailedNextPreparation(t *testing.T) {
 		{
 			name:             "next X509CA in activation window activates current CA",
 			prepareX509CAErr: errors.New("oh no"),
+			advance:          2*time.Minute + time.Second,
+			expectX509Active: true,
+		},
+		{
+			name:             "next X509CA does not extend current CA",
+			sameExpiry:       true,
 			advance:          2*time.Minute + time.Second,
 			expectX509Active: true,
 		},
@@ -288,6 +295,9 @@ func TestInitializeWithFailedNextPreparation(t *testing.T) {
 			if tt.disableWITSVIDs {
 				test.fakeCAManager.disableWITSVIDs = true
 				test.fakeCAManager.currentWITKeySlot = createSlot("wit-a", test.clock.Now(), false)
+			}
+			if tt.sameExpiry {
+				test.fakeCAManager.prepareX509CANotAfter = test.fakeCAManager.currentX509CASlot.notAfter
 			}
 			test.clock.Add(tt.advance)
 
