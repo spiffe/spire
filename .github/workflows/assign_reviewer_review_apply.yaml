@@ -43,4 +43,4 @@ jobs:
       pull-requests: write # add/remove assignees on the pull request
       actions: read        # download the artifact from the capture run
     steps:
-      - uses: spiffe/assign-reviewer/apply@438a6a3984a58cf27b76d459b5399415b0a0d9b4 # main
+      - uses: spiffe/assign-reviewer/apply@0c01757b0febdbd94866dda41060e8e6abf14855 # main
