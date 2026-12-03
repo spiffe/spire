@@ -808,6 +808,153 @@ func TestGenerateKey(t *testing.T) {
 	}
 }
 
+func TestGenerateKeyFailureDeletesUnusedKey(t *testing.T) {
+	newKeyArn := arnFromKeyID("0")
+	accessDenied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "denied"}
+	alreadyExists := &types.AlreadyExistsException{Message: aws.String("alias exists")}
+	existingKey := fakeKeyEntry{
+		AliasName: aws.String(aliasName),
+		KeyID:     aws.String(keyID),
+		KeySpec:   types.KeySpecEccNistP256,
+		Enabled:   true,
+		PublicKey: []byte("foo"),
+	}
+
+	for _, tt := range []struct {
+		name                   string
+		fakeEntries            []fakeKeyEntry
+		createAliasErr         error
+		createAliasApplied     bool
+		updateAliasErr         error
+		aliasOnOtherKey        bool
+		describeKeyErr         error
+		getPublicKeyErr        error
+		getPublicKeyMalformed  bool
+		scheduleKeyDeletionErr error
+		expectDeleted          bool
+		logs                   []spiretest.LogEntry
+	}{
+		{
+			name:           "create alias denied",
+			createAliasErr: accessDenied,
+			expectDeleted:  true,
+		},
+		{
+			name:           "create alias target not found",
+			createAliasErr: &types.NotFoundException{Message: aws.String("key not found")},
+			expectDeleted:  true,
+		},
+		{
+			name:           "update alias denied",
+			fakeEntries:    []fakeKeyEntry{existingKey},
+			updateAliasErr: accessDenied,
+			expectDeleted:  true,
+		},
+		{
+			name:           "create alias connection error",
+			createAliasErr: errors.New("connection reset"),
+		},
+		{
+			name:           "create alias throttled",
+			createAliasErr: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "rate exceeded"},
+		},
+		{
+			name:           "update alias connection error",
+			fakeEntries:    []fakeKeyEntry{existingKey},
+			updateAliasErr: errors.New("connection reset"),
+		},
+		{
+			name:            "alias already exists on another key",
+			createAliasErr:  alreadyExists,
+			aliasOnOtherKey: true,
+			expectDeleted:   true,
+		},
+		{
+			name:               "alias already exists on the new key",
+			createAliasErr:     alreadyExists,
+			createAliasApplied: true,
+		},
+		{
+			name:           "alias already exists but is not visible yet",
+			createAliasErr: alreadyExists,
+		},
+		{
+			name:            "alias already exists and the alias lookup fails",
+			createAliasErr:  alreadyExists,
+			aliasOnOtherKey: true,
+			describeKeyErr:  errors.New("describe key error"),
+		},
+		{
+			name:            "get public key error",
+			getPublicKeyErr: errors.New("public key error"),
+			expectDeleted:   true,
+		},
+		{
+			name:                  "malformed get public key response",
+			getPublicKeyMalformed: true,
+			expectDeleted:         true,
+		},
+		{
+			name:                   "schedule key deletion error",
+			createAliasErr:         accessDenied,
+			scheduleKeyDeletionErr: errors.New("schedule key deletion error"),
+			logs: []spiretest.LogEntry{
+				{
+					Level:   logrus.WarnLevel,
+					Message: "Failed to schedule deletion of unused key",
+					Data: logrus.Fields{
+						keyArnTag: newKeyArn,
+						reasonTag: "schedule key deletion error",
+					},
+				},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := setupTest(t)
+			ts.fakeKMSClient.setEntries(tt.fakeEntries)
+			_, err := ts.plugin.Configure(ctx, configureRequestWithDefaults(t))
+			require.NoError(t, err)
+
+			if tt.aliasOnOtherKey {
+				ts.fakeKMSClient.store.SaveKeyEntry(&fakeKeyEntry{
+					KeyID:     aws.String("other"),
+					KeySpec:   types.KeySpecEccNistP256,
+					Enabled:   true,
+					PublicKey: []byte("bar"),
+				})
+				require.NoError(t, ts.fakeKMSClient.store.SaveAlias("other", aliasName))
+			}
+
+			ts.fakeKMSClient.mu.Lock()
+			ts.fakeKMSClient.createAliasErr = tt.createAliasErr
+			ts.fakeKMSClient.createAliasAppliedOnErr = tt.createAliasApplied
+			ts.fakeKMSClient.updateAliasErr = tt.updateAliasErr
+			ts.fakeKMSClient.describeKeyErr = tt.describeKeyErr
+			ts.fakeKMSClient.getPublicKeyErr = tt.getPublicKeyErr
+			ts.fakeKMSClient.getPublicKeyMalformed = tt.getPublicKeyMalformed
+			ts.fakeKMSClient.scheduleKeyDeletionErr = tt.scheduleKeyDeletionErr
+			ts.fakeKMSClient.mu.Unlock()
+
+			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_EC_P256,
+			})
+			require.Error(t, err)
+
+			ts.fakeKMSClient.mu.RLock()
+			deleteCalls := ts.fakeKMSClient.scheduleKeyDeletionCalls
+			ts.fakeKMSClient.mu.RUnlock()
+			if tt.expectDeleted {
+				require.Equal(t, []string{newKeyArn}, deleteCalls)
+			} else {
+				require.Empty(t, deleteCalls)
+			}
+			spiretest.AssertLogsContainEntries(t, ts.logHook.AllEntries(), tt.logs)
+		})
+	}
+}
+
 func TestSignData(t *testing.T) {
 	sum256 := sha256.Sum256(nil)
 	sum384 := sha512.Sum384(nil)
