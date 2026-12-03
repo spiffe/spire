@@ -294,6 +294,10 @@ const (
 	// specific condition is named by the AlertCondition field.
 	AgentIdentityAlertType = "agent_identity"
 
+	// WorkloadAttestationAlertType tags alerts about workload attestation. The
+	// specific condition is named by the AlertCondition field.
+	WorkloadAttestationAlertType = "workload_attestation"
+
 	// AlertCondition names the specific condition behind an alert log event,
 	// so alerts that share an alert type can be told apart.
 	AlertCondition = "alert_condition"
@@ -316,6 +320,11 @@ const (
 	// RebootstrapAlertCondition marks an agent that is rebootstrapping its
 	// trust bundle because it no longer agrees with the server.
 	RebootstrapAlertCondition = "rebootstrap"
+
+	// PartialSelectorsAlertCondition marks a workload attestation that
+	// succeeded with only a subset of selectors because at least one workload
+	// attestor plugin failed.
+	PartialSelectorsAlertCondition = "partial_selectors"
 
 	// DeprecatedServiceName tags the deprecated service name
 	DeprecatedServiceName = "deprecated_service_name"

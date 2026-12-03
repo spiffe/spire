@@ -170,7 +170,11 @@ func (wla *attestor) attest(ctx context.Context, attestFunc func(attestor worklo
 	}
 
 	if len(errs) > 0 {
-		wla.c.Log.WithError(errors.Join(errs...)).Error("Failed to collect all selectors")
+		wla.c.Log.WithFields(logrus.Fields{
+			telemetry.Alert:          true,
+			telemetry.AlertType:      telemetry.WorkloadAttestationAlertType,
+			telemetry.AlertCondition: telemetry.PartialSelectorsAlertCondition,
+		}).WithError(errors.Join(errs...)).Error("Failed to collect all selectors")
 	}
 
 	telemetry_workload.AddDiscoveredSelectorsSample(wla.c.Metrics, float32(len(selectors)))

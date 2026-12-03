@@ -47,7 +47,7 @@ Some log records include fields identifying conditions that may require operator
 | --- | --- |
 | `alert` | Set to `true` on records marked for operator attention. |
 | `alert_type` | Identifies the category of the condition. |
-| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity`. |
+| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity` and `workload_attestation`. |
 
 Filter on `alert=true` to find marked records, and use `alert_type` to distinguish the conditions you want to monitor. The fields are present in both text and JSON output, and normal `log_level` filtering applies.
 
@@ -59,6 +59,7 @@ The following alert types are currently emitted:
 | `deprecated_config` | Server and Agent | A deprecated configuration setting or behavior is in use. See [upgrade guidance](upgrading.md#configuration-and-behavior-compatibility). |
 | `deprecated_service` | Server and Agent | A plugin implements a deprecated service interface. See [plugin interface compatibility](upgrading.md#interface-compatibility). |
 | `shortened_lifetime` | Server | Requested credential lifetimes may be shortened, or CA rotation is constrained by usable certificate lifetimes. See [CA and SVID lifetimes](spire_server.md#ca-and-svid-lifetimes). |
+| `workload_attestation` | Agent | A condition affecting workload attestation. The `alert_condition` field names which one; see [workload attestation conditions](#workload-attestation-conditions). |
 
 ### Agent identity conditions
 
@@ -71,3 +72,11 @@ Records with `alert_type=agent_identity` carry one of these `alert_condition` va
 | `reattestation_required` | The server asked the agent to re-attest while the agent was starting up. The agent removes its SVID and shuts down without attempting re-attestation. |
 | `reattestation_failed` | The server asked the running agent to re-attest and re-attestation failed. The agent removes its SVID and shuts down. |
 | `rebootstrap` | The agent's trust bundle and the server have disagreed for longer than `rebootstrap_delay`, so the agent is rebootstrapping its trust bundle on its own, as allowed by `rebootstrap_mode`. No action is needed unless this repeats. |
+
+### Workload attestation conditions
+
+Records with `alert_type=workload_attestation` carry one of these `alert_condition` values:
+
+| Alert condition | Meaning |
+| --- | --- |
+| `partial_selectors` | At least one workload attestor plugin failed while another succeeded, so attestation proceeded with a partial set of selectors. Requests where all supporting plugins fail, or where the context ends before selector collection completes, are not marked with this condition. |
