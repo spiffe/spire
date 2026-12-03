@@ -594,14 +594,15 @@ func (p *Plugin) aliasCallMissedKey(ctx context.Context, entry *keyEntry, aliasE
 	if !errors.As(aliasErr, &apiErr) {
 		return false
 	}
-	switch apiErr.ErrorCode() {
-	// KMS rejected the call, and the SDK does not retry these codes.
-	case "AccessDeniedException", "InvalidAliasNameException", "KMSInvalidStateException", "NotFoundException":
+
+	// KMS rejected the call, and the SDK does not retry these errors.
+	switch apiErr.(type) {
+	case *types.InvalidAliasNameException, *types.KMSInvalidStateException, *types.NotFoundException:
 		return true
-	case "AlreadyExistsException":
+	case *types.AlreadyExistsException:
 		return p.aliasTargetsOtherKey(ctx, entry)
 	default:
-		return false
+		return apiErr.ErrorCode() == "AccessDeniedException"
 	}
 }
 
