@@ -1202,13 +1202,12 @@ func TestRunSynchronizerRebootstrapAlert(t *testing.T) {
 }
 
 func TestRunSynchronizerAlertsWhenSyncKeepsFailing(t *testing.T) {
-	const maxAttempts = 30
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	// The initial synchronization succeeds, every later one fails.
-	failures, syncTimes, maxInterval, lastSync := runFailingSynchronizer(t, ctx, cancel, maxAttempts, func(attempt int32) bool {
-		return attempt == 1
+	failures, syncTimes, maxInterval, lastSync := runFailingSynchronizer(ctx, t, cancel, 30, func(sync int32) bool {
+		return sync == 0
 	})
 	require.Len(t, failures, len(syncTimes))
 
@@ -1232,14 +1231,13 @@ func TestRunSynchronizerAlertsWhenSyncKeepsFailing(t *testing.T) {
 }
 
 func TestRunSynchronizerSingleFailuresDoNotAlert(t *testing.T) {
-	const maxAttempts = 30
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	// Every failed synchronization sits between two successful ones, so no
 	// streak ever reaches the maximum retry interval.
-	failures, _, _, _ := runFailingSynchronizer(t, ctx, cancel, maxAttempts, func(attempt int32) bool {
-		return attempt%2 == 1
+	failures, _, _, _ := runFailingSynchronizer(ctx, t, cancel, 30, func(sync int32) bool {
+		return sync%2 == 0
 	})
 	require.NotEmpty(t, failures)
 	for i, entry := range failures {
@@ -1250,19 +1248,16 @@ func TestRunSynchronizerSingleFailuresDoNotAlert(t *testing.T) {
 }
 
 // runFailingSynchronizer runs the synchronizer on a mock clock that fires
-// every timer right away. The attempt-th GetAuthorizedEntries call succeeds
-// when succeeds(attempt) is true and fails otherwise. It returns the
-// "Synchronize failed" records with the mock clock time at which each failed
-// synchronization ran, the maximum sync retry interval, and the time of the
-// initial successful synchronization.
-func runFailingSynchronizer(t *testing.T, ctx context.Context, cancel context.CancelFunc, maxAttempts int32, succeeds func(attempt int32) bool) ([]*logrus.Entry, []time.Time, time.Duration, time.Time) {
-	var attempts atomic.Int32
+// every timer right away. Synchronization 0 is the one Initialize runs and
+// synchronization n the one after the n-th timer; it succeeds when
+// succeeds(n) is true and fails otherwise. The synchronizer stops after
+// maxSyncs timers. It returns the "Synchronize failed" records with the mock
+// clock time at which each failed synchronization ran, the maximum sync retry
+// interval, and the time of the initial successful synchronization.
+func runFailingSynchronizer(ctx context.Context, t *testing.T, cancel context.CancelFunc, maxSyncs int32, succeeds func(sync int32) bool) ([]*logrus.Entry, []time.Time, time.Duration, time.Time) {
+	var sync atomic.Int32
 	m, logHook := newAlertTestManager(t, func(*mockAPI, int32, *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
-		attempt := attempts.Add(1)
-		if attempt >= maxAttempts {
-			cancel()
-		}
-		if succeeds(attempt) {
+		if succeeds(sync.Load()) {
 			return makeGetAuthorizedEntriesResponse(t, "resp1", "resp2"), nil
 		}
 		return nil, status.Error(codes.Unavailable, "server unavailable by test")
@@ -1278,6 +1273,9 @@ func runFailingSynchronizer(t *testing.T, ctx context.Context, cancel context.Ca
 	clk.SetAfterHook(func(d time.Duration) <-chan time.Time {
 		clk.Add(d)
 		syncTimes = append(syncTimes, clk.Now())
+		if sync.Add(1) >= maxSyncs {
+			cancel()
+		}
 		c := make(chan time.Time, 1)
 		c <- clk.Now()
 		return c
@@ -1285,18 +1283,21 @@ func runFailingSynchronizer(t *testing.T, ctx context.Context, cancel context.Ca
 
 	require.NoError(t, m.runSynchronizer(ctx))
 
-	// Keep the times of the failed synchronizations only. The i-th timer
-	// fires the (i+2)-th GetAuthorizedEntries call (the first one is the
-	// initialization).
+	// Keep the failures the test injected. Once ctx is canceled the
+	// synchronizer may still pick a fired timer over ctx.Done and log a few
+	// more failures for the canceled call.
 	var failures []*logrus.Entry
 	for _, entry := range logHook.AllEntries() {
-		if entry.Message == "Synchronize failed" {
+		if entry.Message != "Synchronize failed" {
+			continue
+		}
+		if err, ok := entry.Data[logrus.ErrorKey].(error); ok && status.Code(err) == codes.Unavailable {
 			failures = append(failures, entry)
 		}
 	}
 	var failureTimes []time.Time
 	for i, at := range syncTimes {
-		if !succeeds(int32(i) + 2) {
+		if !succeeds(int32(i) + 1) {
 			failureTimes = append(failureTimes, at)
 		}
 	}
