@@ -294,6 +294,10 @@ const (
 	// specific condition is named by the AlertCondition field.
 	AgentIdentityAlertType = "agent_identity"
 
+	// SynchronizeAlertType tags alerts about the agent failing to synchronize
+	// with the server for a while.
+	SynchronizeAlertType = "synchronize"
+
 	// AlertCondition names the specific condition behind an alert log event,
 	// so alerts that share an alert type can be told apart.
 	AlertCondition = "alert_condition"

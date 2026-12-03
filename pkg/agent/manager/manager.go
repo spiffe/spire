@@ -431,7 +431,7 @@ func (m *manager) runSynchronizer(ctx context.Context) error {
 			m.c.Log.WithError(err).Error("Synchronize failed")
 			return err
 		case err != nil:
-			m.c.Log.WithError(err).Error("Synchronize failed")
+			m.syncFailureLog().WithError(err).Error("Synchronize failed")
 			// Increase sync interval and wait for next synchronization
 			syncInterval = m.synchronizeBackoff.NextBackOff()
 		default:
@@ -561,6 +561,22 @@ func (m *manager) deleteSVID() {
 
 // alertLog returns a logger that marks the record as an agent identity alert
 // for the given condition.
+// syncFailureLog returns the logger for a failed synchronization. Once no
+// synchronization has succeeded for the maximum sync retry interval, the
+// failure is marked as an alert, so that a single failed sync during a server
+// restart or network blip stays a plain error.
+func (m *manager) syncFailureLog() logrus.FieldLogger {
+	lastSync := m.GetLastSync()
+	if lastSync.IsZero() || m.clk.Now().Sub(lastSync) < EffectiveSyncRetryMaxInterval(m.c.SyncInterval, m.c.SyncRetryBackoff) {
+		return m.c.Log
+	}
+	return m.c.Log.WithFields(logrus.Fields{
+		telemetry.Alert:     true,
+		telemetry.AlertType: telemetry.SynchronizeAlertType,
+		"last_sync":         lastSync.UTC().Format(time.RFC3339),
+	})
+}
+
 func (m *manager) alertLog(condition string) logrus.FieldLogger {
 	return m.c.Log.WithFields(logrus.Fields{
 		telemetry.Alert:          true,

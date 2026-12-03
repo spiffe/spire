@@ -1201,6 +1201,54 @@ func TestRunSynchronizerRebootstrapAlert(t *testing.T) {
 	})
 }
 
+func TestRunSynchronizerAlertsWhenSyncKeepsFailing(t *testing.T) {
+	const maxAttempts = 30
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var getAuthorizedEntriesAttempts atomic.Int32
+	m, logHook := newAlertTestManager(t, func(*mockAPI, int32, *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
+		attempt := getAuthorizedEntriesAttempts.Add(1)
+		if attempt == 1 {
+			return makeGetAuthorizedEntriesResponse(t, "resp1", "resp2"), nil
+		}
+		if attempt >= maxAttempts {
+			cancel()
+		}
+		return nil, status.Error(codes.Unavailable, "server unavailable by test")
+	})
+	require.NoError(t, m.Initialize(ctx))
+
+	// Fire every sync timer right away, moving the clock forward by the
+	// interval the synchronizer waited for.
+	clk := m.c.Clk.(*clock.Mock)
+	clk.SetAfterHook(func(d time.Duration) <-chan time.Time {
+		clk.Add(d)
+		c := make(chan time.Time, 1)
+		c <- clk.Now()
+		return c
+	})
+
+	require.NoError(t, m.runSynchronizer(ctx))
+
+	var failures []*logrus.Entry
+	for _, entry := range logHook.AllEntries() {
+		if entry.Message == "Synchronize failed" {
+			failures = append(failures, entry)
+		}
+	}
+	require.NotEmpty(t, failures)
+
+	// The first failures, within the maximum retry interval, are not alerts.
+	require.NotContains(t, failures[0].Data, telemetry.Alert)
+
+	// Once no sync has succeeded for the maximum retry interval, they are.
+	last := failures[len(failures)-1]
+	require.Equal(t, true, last.Data[telemetry.Alert])
+	require.Equal(t, telemetry.SynchronizeAlertType, last.Data[telemetry.AlertType])
+	require.Contains(t, last.Data, "last_sync")
+}
+
 // failingRotator wraps a rotator so Run and Reattest return canned errors.
 type failingRotator struct {
 	agentsvid.Rotator
