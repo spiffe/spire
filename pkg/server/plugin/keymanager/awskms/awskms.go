@@ -864,7 +864,7 @@ func (p *Plugin) disposeAliases(ctx context.Context) error {
 // It will delete keys that have a CreationDate value older than 48hs.
 // It will only delete keys belonging to the current trust domain and without an alias.
 // disposeKeysTask relies on how the keys description is built to do all this.
-// Key description example: `SPIRE_SERVER/{TRUST_DOMAIN}`
+// Key description example: `SPIRE_SERVER_KEY/{TRUST_DOMAIN}/{KEY_ID}`
 // Keys belonging to a server should never be without an alias.
 // The goal of this task is to remove keys that ended in this invalid state during a failure on alias assignment.
 func (p *Plugin) disposeKeysTask(ctx context.Context) {
