@@ -184,35 +184,17 @@ func TestRotator(t *testing.T) {
 			<-rotator.hooks.runRotatorSignal
 
 			// All tests should get through one rotation loop or error
-			select {
-			case <-clk.WaitForAfterCh():
-			case err = <-errCh:
-				t.Fatalf("unexpected error during first rotation loop: %v", err)
-			case <-time.After(testTimeout):
-				if hook.LastEntry() != nil && hook.LastEntry().Level == logrus.ErrorLevel {
-					t.Fatalf("timed out waiting for first rotation loop to finish: %s", hook.LastEntry().Message)
-				}
-				t.Fatal("timed out waiting for first rotation loop to finish")
-			}
+			interval := waitForRotationLoop(t, clk, errCh, hook)
 
-			// Wait for the rotation check to finish
 			if tt.shouldRotate {
-				// Optionally advance the clock by the specified amount
-				// before waiting for the rotation check to finish.
-				if tt.notAfter != 0 {
-					require.Greaterf(t, tt.notAfter, DefaultRotatorInterval, "notAfter must be larger than %v", DefaultRotatorInterval)
-					clk.Add(tt.notAfter)
-				}
-
-				select {
-				case <-rotationDone:
-				case err = <-errCh:
-					t.Fatalf("unexpected error during rotation: %v", err)
-				case <-time.After(testTimeout):
-					if hook.LastEntry() != nil && hook.LastEntry().Level == logrus.ErrorLevel {
-						t.Fatalf("timed out waiting for rotation check to finish: %s", hook.LastEntry().Message)
-					}
-					t.Fatal("timed out waiting for rotation check to finish")
+				// Advance the clock one rotation interval at a time until the
+				// SVID is rotated. The rotator is already waiting on the clock
+				// whenever an interval is received, so it never evaluates the
+				// SVID while the clock is still moving.
+				for !rotationFinished(rotationDone) {
+					require.False(t, clk.Now().After(svid[0].NotAfter), "SVID expired without being rotated")
+					clk.Add(interval)
+					interval = waitForRotationLoop(t, clk, errCh, hook)
 				}
 			} else if tt.forceRotation {
 				err := rotator.Reattest(context.Background())
@@ -253,6 +235,36 @@ func TestRotator(t *testing.T) {
 
 			assert.Equal(t, tt.reattest, mockAgentService.attested)
 		})
+	}
+}
+
+// waitForRotationLoop waits for the rotator to finish a rotation loop and
+// returns the interval it will wait on the clock before starting the next one.
+func waitForRotationLoop(t *testing.T, clk *clock.Mock, errCh <-chan error, hook *test.Hook) time.Duration {
+	t.Helper()
+
+	select {
+	case interval := <-clk.WaitForAfterCh():
+		return interval
+	case err := <-errCh:
+		t.Fatalf("unexpected error during rotation loop: %v", err)
+	case <-time.After(testTimeout):
+		if hook.LastEntry() != nil && hook.LastEntry().Level == logrus.ErrorLevel {
+			t.Fatalf("timed out waiting for rotation loop to finish: %s", hook.LastEntry().Message)
+		}
+		t.Fatal("timed out waiting for rotation loop to finish")
+	}
+	return 0
+}
+
+// rotationFinished reports whether the rotation finished hook has been called
+// since the last time it was checked.
+func rotationFinished(rotationDone <-chan struct{}) bool {
+	select {
+	case <-rotationDone:
+		return true
+	default:
+		return false
 	}
 }
 
