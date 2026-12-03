@@ -1206,24 +1206,78 @@ func TestRunSynchronizerAlertsWhenSyncKeepsFailing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	var getAuthorizedEntriesAttempts atomic.Int32
-	m, logHook := newAlertTestManager(t, func(*mockAPI, int32, *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
-		attempt := getAuthorizedEntriesAttempts.Add(1)
-		if attempt == 1 {
-			return makeGetAuthorizedEntriesResponse(t, "resp1", "resp2"), nil
+	// The initial synchronization succeeds, every later one fails.
+	failures, syncTimes, maxInterval, lastSync := runFailingSynchronizer(t, ctx, cancel, maxAttempts, func(attempt int32) bool {
+		return attempt == 1
+	})
+	require.Len(t, failures, len(syncTimes))
+
+	var alerts, plain int
+	for i, entry := range failures {
+		// The streak starts at the first failure, not at the last success.
+		if syncTimes[i].Sub(syncTimes[0]) < maxInterval {
+			plain++
+			require.NotContains(t, entry.Data, telemetry.Alert, "failure %d", i)
+			require.NotContains(t, entry.Data, telemetry.AlertType, "failure %d", i)
+			require.NotContains(t, entry.Data, telemetry.LastSync, "failure %d", i)
+			continue
 		}
+		alerts++
+		require.Equal(t, true, entry.Data[telemetry.Alert], "failure %d", i)
+		require.Equal(t, telemetry.SynchronizeAlertType, entry.Data[telemetry.AlertType], "failure %d", i)
+		require.Equal(t, lastSync.UTC().Format(time.RFC3339), entry.Data[telemetry.LastSync], "failure %d", i)
+	}
+	require.NotZero(t, plain)
+	require.NotZero(t, alerts)
+}
+
+func TestRunSynchronizerSingleFailuresDoNotAlert(t *testing.T) {
+	const maxAttempts = 30
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Every failed synchronization sits between two successful ones, so no
+	// streak ever reaches the maximum retry interval.
+	failures, _, _, _ := runFailingSynchronizer(t, ctx, cancel, maxAttempts, func(attempt int32) bool {
+		return attempt%2 == 1
+	})
+	require.NotEmpty(t, failures)
+	for i, entry := range failures {
+		require.NotContains(t, entry.Data, telemetry.Alert, "failure %d", i)
+		require.NotContains(t, entry.Data, telemetry.AlertType, "failure %d", i)
+		require.NotContains(t, entry.Data, telemetry.LastSync, "failure %d", i)
+	}
+}
+
+// runFailingSynchronizer runs the synchronizer on a mock clock that fires
+// every timer right away. The attempt-th GetAuthorizedEntries call succeeds
+// when succeeds(attempt) is true and fails otherwise. It returns the
+// "Synchronize failed" records with the mock clock time at which each failed
+// synchronization ran, the maximum sync retry interval, and the time of the
+// initial successful synchronization.
+func runFailingSynchronizer(t *testing.T, ctx context.Context, cancel context.CancelFunc, maxAttempts int32, succeeds func(attempt int32) bool) ([]*logrus.Entry, []time.Time, time.Duration, time.Time) {
+	var attempts atomic.Int32
+	m, logHook := newAlertTestManager(t, func(*mockAPI, int32, *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
+		attempt := attempts.Add(1)
 		if attempt >= maxAttempts {
 			cancel()
+		}
+		if succeeds(attempt) {
+			return makeGetAuthorizedEntriesResponse(t, "resp1", "resp2"), nil
 		}
 		return nil, status.Error(codes.Unavailable, "server unavailable by test")
 	})
 	require.NoError(t, m.Initialize(ctx))
+	lastSync := m.GetLastSync()
 
 	// Fire every sync timer right away, moving the clock forward by the
-	// interval the synchronizer waited for.
+	// interval the synchronizer waited for, and remember when each
+	// synchronization ran.
 	clk := m.c.Clk.(*clock.Mock)
+	var syncTimes []time.Time
 	clk.SetAfterHook(func(d time.Duration) <-chan time.Time {
 		clk.Add(d)
+		syncTimes = append(syncTimes, clk.Now())
 		c := make(chan time.Time, 1)
 		c <- clk.Now()
 		return c
@@ -1231,22 +1285,24 @@ func TestRunSynchronizerAlertsWhenSyncKeepsFailing(t *testing.T) {
 
 	require.NoError(t, m.runSynchronizer(ctx))
 
+	// Keep the times of the failed synchronizations only. The i-th timer
+	// fires the (i+2)-th GetAuthorizedEntries call (the first one is the
+	// initialization).
 	var failures []*logrus.Entry
 	for _, entry := range logHook.AllEntries() {
 		if entry.Message == "Synchronize failed" {
 			failures = append(failures, entry)
 		}
 	}
-	require.NotEmpty(t, failures)
-
-	// The first failures, within the maximum retry interval, are not alerts.
-	require.NotContains(t, failures[0].Data, telemetry.Alert)
-
-	// Once no sync has succeeded for the maximum retry interval, they are.
-	last := failures[len(failures)-1]
-	require.Equal(t, true, last.Data[telemetry.Alert])
-	require.Equal(t, telemetry.SynchronizeAlertType, last.Data[telemetry.AlertType])
-	require.Contains(t, last.Data, "last_sync")
+	var failureTimes []time.Time
+	for i, at := range syncTimes {
+		if !succeeds(int32(i) + 2) {
+			failureTimes = append(failureTimes, at)
+		}
+	}
+	// The last timer may fire without a synchronization following it.
+	failureTimes = failureTimes[:min(len(failureTimes), len(failures))]
+	return failures, failureTimes, EffectiveSyncRetryMaxInterval(m.c.SyncInterval, m.c.SyncRetryBackoff), lastSync
 }
 
 // failingRotator wraps a rotator so Run and Reattest return canned errors.
