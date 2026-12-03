@@ -24,6 +24,13 @@ const restMapperRefreshCooldown = 30 * time.Second
 type refreshableRESTMapper struct {
 	mu sync.RWMutex
 
+	// refreshMu serializes discovery and installation. Lookups that miss the
+	// mapper take it so a burst of requests observing the same stale mapping
+	// triggers a single discovery round instead of one per request. Periodic
+	// refreshes take it as well so a delayed miss-triggered refresh cannot
+	// overwrite a newer periodic mapper.
+	refreshMu sync.Mutex
+
 	mapper    meta.RESTMapper
 	newMapper func() (meta.RESTMapper, error)
 	gen       uint64
@@ -56,16 +63,33 @@ func (m *refreshableRESTMapper) generation() uint64 {
 }
 
 // refreshAfterMiss replaces the mapper with a fresh one unless a refresh was
-// already attempted within the cooldown window. Discovery happens before the
-// lock is taken so lookups are not blocked by an in-flight refresh.
+// already attempted within the cooldown window. Discovery happens without
+// holding the mapper lock so ordinary lookups are not blocked by an in-flight
+// refresh, but refresh operations themselves are serialized.
 func (m *refreshableRESTMapper) refreshAfterMiss() error {
 	m.mu.RLock()
-	now := m.now()
-	if !m.lastMissRefresh.IsZero() && now.Sub(m.lastMissRefresh) < m.refreshCooldown {
-		m.mu.RUnlock()
+	generation := m.gen
+	rateLimited := m.withinMissCooldown(m.now())
+	m.mu.RUnlock()
+	if rateLimited {
 		return nil
 	}
+
+	// Serialize discovery so concurrent lookups that all miss the mapper only
+	// trigger a single refresh.
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+
+	// Another refresh may have completed while this lookup waited for the
+	// lock. The caller retries when the generation changes, so skip the
+	// redundant discovery.
+	m.mu.RLock()
+	rateLimited = m.withinMissCooldown(m.now())
+	generationChanged := m.gen != generation
 	m.mu.RUnlock()
+	if rateLimited || generationChanged {
+		return nil
+	}
 
 	mapper, err := m.newMapper()
 	if err != nil {
@@ -74,45 +98,36 @@ func (m *refreshableRESTMapper) refreshAfterMiss() error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	// Another lookup may have refreshed the mapper while discovery was in
-	// flight. Keep the mapper that was installed first.
-	now = m.now()
-	if !m.lastMissRefresh.IsZero() && now.Sub(m.lastMissRefresh) < m.refreshCooldown {
-		return nil
-	}
-	m.lastMissRefresh = now
+	m.lastMissRefresh = m.now()
 	m.mapper = mapper
 	m.gen++
 	return nil
 }
 
-// refresh replaces the mapper with one built from fresh discovery. The
-// replacement mapper is built before the lock is taken, so slow or failing
-// discovery does not block lookups. If discovery fails, the current mapper is
-// kept so objects that were previously attested remain resolvable.
+// refresh replaces the mapper with one built from fresh discovery. Discovery
+// happens without holding the mapper lock, so slow or failing discovery does
+// not block lookups. If discovery fails, the current mapper is kept so objects
+// that were previously attested remain resolvable.
 func (m *refreshableRESTMapper) refresh() error {
-	m.mu.RLock()
-	generation := m.gen
-	m.mu.RUnlock()
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
 
 	mapper, err := m.newMapper()
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// A lookup-triggered refresh may have installed a mapper while discovery
-	// was in flight. Keep the mapper that was installed first.
-	if m.gen != generation {
-		return nil
-	}
-
 	if err != nil {
 		return err
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.mapper = mapper
 	m.gen++
 	return nil
+}
+
+// withinMissCooldown reports whether a miss-triggered refresh was already
+// attempted recently. The caller must hold m.mu.
+func (m *refreshableRESTMapper) withinMissCooldown(now time.Time) bool {
+	return !m.lastMissRefresh.IsZero() && now.Sub(m.lastMissRefresh) < m.refreshCooldown
 }
 
 func (m *refreshableRESTMapper) KindFor(resource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
