@@ -2,10 +2,9 @@ package tpmdevid
 
 import (
 	"context"
-	"crypto"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +17,7 @@ import (
 	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"github.com/spiffe/spire/pkg/agent/plugin/nodeattestor/tpmdevid/tpmutil"
 	"github.com/spiffe/spire/pkg/common/catalog"
+	"github.com/spiffe/spire/pkg/common/pemutil"
 	common_devid "github.com/spiffe/spire/pkg/common/plugin/tpmdevid"
 	"github.com/spiffe/spire/pkg/common/pluginconf"
 	"github.com/spiffe/spire/pkg/common/plugindecode"
@@ -49,9 +49,11 @@ type Config struct {
 	DevIDPubPath  string `hcl:"devid_pub_path" yaml:"devid_pub_path"`
 	DevIDCertPath string `hcl:"devid_cert_path" yaml:"devid_cert_path"`
 
-	// EndorsementCertPath optionally points to the endorsement certificate on
-	// disk. When set, it is sent instead of the certificate stored in the TPM's
-	// RSA EK certificate NV index.
+	// EndorsementCertPath optionally points to a PEM file with the endorsement
+	// certificate. When set, it is sent instead of the certificate stored in
+	// the TPM's RSA EK certificate NV index. It is meant for TPMs whose NV
+	// index cannot provide a certificate the server can verify, such as some
+	// virtual TPMs.
 	EndorsementCertPath string `hcl:"endorsement_cert_path" yaml:"endorsement_cert_path"`
 
 	DevIDKeyPassword             string `hcl:"devid_password" yaml:"devid_password"`
@@ -146,7 +148,7 @@ func (p *Plugin) AidAttestation(stream nodeattestorv1.NodeAttestor_AidAttestatio
 	var ekCert []byte
 	if conf.ekCert != nil {
 		if err := verifyEKCertMatchesTPM(conf.ekCert, ekPub); err != nil {
-			return status.Errorf(codes.InvalidArgument, "endorsement certificate from endorsement_cert_path cannot be used: %v", err)
+			return status.Errorf(codes.FailedPrecondition, "endorsement certificate from endorsement_cert_path cannot be used: %v", err)
 		}
 		ekCert = conf.ekCert.Raw
 	} else {
@@ -258,6 +260,17 @@ func (p *Plugin) Configure(_ context.Context, req *configv1.ConfigureRequest) (*
 		newConfig.DevicePath = tpmPath
 	}
 
+	// Load the endorsement certificate before changing the current
+	// configuration: if it cannot be loaded, the plugin must not be left
+	// without it, which would make the agent fall back to the NV index.
+	var ekCert *x509.Certificate
+	if newConfig.EndorsementCertPath != "" {
+		ekCert, err = pemutil.LoadCertificate(newConfig.EndorsementCertPath)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "unable to load endorsement certificate: %v", err)
+		}
+	}
+
 	p.m.Lock()
 	defer p.m.Unlock()
 
@@ -268,13 +281,7 @@ func (p *Plugin) Configure(_ context.Context, req *configv1.ConfigureRequest) (*
 		return nil, status.Errorf(codes.Internal, "unable to load DevID files: %v", err)
 	}
 
-	p.c.ekCert = nil
-	if newConfig.EndorsementCertPath != "" {
-		p.c.ekCert, err = loadEndorsementCertificate(newConfig.EndorsementCertPath)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "unable to load endorsement certificate: %v", err)
-		}
-	}
+	p.c.ekCert = ekCert
 
 	p.c.passwords.DevIDKey = newConfig.DevIDKeyPassword
 	p.c.passwords.OwnerHierarchy = newConfig.OwnerHierarchyPassword
@@ -325,32 +332,17 @@ func (p *Plugin) loadDevIDFiles(c *Config) error {
 	return nil
 }
 
-// loadEndorsementCertificate reads a single endorsement certificate, PEM or DER
-// encoded, from path.
-func loadEndorsementCertificate(path string) (*x509.Certificate, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-
-	block, rest := pem.Decode(data)
-	if block == nil {
-		// Not PEM: expect a single DER encoded certificate
-		return x509.ParseCertificate(data)
-	}
-	if block.Type != "CERTIFICATE" {
-		return nil, fmt.Errorf("unexpected PEM block type %q", block.Type)
-	}
-	if next, _ := pem.Decode(rest); next != nil {
-		return nil, errors.New("file must contain exactly one certificate")
-	}
-	return x509.ParseCertificate(block.Bytes)
-}
-
 // verifyEKCertMatchesTPM checks that the endorsement certificate was issued for
 // the endorsement key regenerated in this TPM. The server performs the same
 // check; doing it here gives a clear local error for a misconfigured file.
 func verifyEKCertMatchesTPM(ekCert *x509.Certificate, ekPubBlob []byte) error {
+	// The agent regenerates the RSA endorsement key, and the server only
+	// accepts endorsement certificates for RSA keys.
+	certKey, ok := ekCert.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		return errors.New("certificate public key is not an RSA key")
+	}
+
 	ekPub, err := tpm2.DecodePublic(ekPubBlob)
 	if err != nil {
 		return fmt.Errorf("cannot decode endorsement key public blob: %w", err)
@@ -359,8 +351,7 @@ func verifyEKCertMatchesTPM(ekCert *x509.Certificate, ekPubBlob []byte) error {
 	if err != nil {
 		return fmt.Errorf("cannot get endorsement public key: %w", err)
 	}
-	certKey, ok := ekCert.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
-	if !ok || !certKey.Equal(tpmKey) {
+	if !certKey.Equal(tpmKey) {
 		return errors.New("certificate public key does not match the TPM endorsement key")
 	}
 	return nil
