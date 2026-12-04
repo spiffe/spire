@@ -3,16 +3,25 @@
 package tpmdevid_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path"
 	"runtime"
 	"testing"
+	"time"
 
+	"github.com/google/go-tpm-tools/client"
 	"github.com/google/go-tpm/legacy/tpm2"
 	"github.com/hashicorp/go-hclog"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -41,6 +50,12 @@ var (
 	devIDPrivPath                 string
 	devIDPubPath                  string
 	devIDWithoutIntermediatesPath string
+
+	// An endorsement certificate for the simulator's EK, issued by a CA other
+	// than the one that issued the certificate in the TPM NV index.
+	ekCertFromFile *x509.Certificate
+	ekCertPEMPath  string
+	ekCertDERPath  string
 
 	tpmPasswords = tpmutil.TPMPasswords{
 		EndorsementHierarchy: "endorsement-hierarchy-pass",
@@ -83,6 +98,7 @@ func setupSimulator(t *testing.T) *tpmsimulator.TPMSimulator {
 
 	// Write files into temporal directory
 	writeDevIDFiles(t)
+	writeEKCertFiles(t, sim)
 	return sim
 }
 
@@ -106,6 +122,56 @@ func writeDevIDFiles(t *testing.T) {
 	)
 	require.NoError(t, os.WriteFile(devIDPrivPath, devID.PrivateBlob, 0600))
 	require.NoError(t, os.WriteFile(devIDPubPath, devID.PublicBlob, 0600))
+}
+
+// writeEKCertFiles issues a new endorsement certificate for the simulator's EK
+// from a separate CA, and writes it in PEM and DER form.
+func writeEKCertFiles(t *testing.T, sim *tpmsimulator.TPMSimulator) {
+	ekHandle, ekPublicBlob, _, _, _, _, err := tpm2.CreatePrimaryEx(sim, tpm2.HandleEndorsement,
+		tpm2.PCRSelection{}, tpmPasswords.EndorsementHierarchy, "", client.DefaultEKTemplateRSA())
+	require.NoError(t, err)
+	require.NoError(t, tpm2.FlushContext(sim, ekHandle))
+	ekPublic, err := tpm2.DecodePublic(ekPublicBlob)
+	require.NoError(t, err)
+	ekKey, err := ekPublic.Key()
+	require.NoError(t, err)
+
+	ekCertFromFile = createEKCertificate(t, ekKey)
+
+	dir := t.TempDir()
+	ekCertPEMPath = path.Join(dir, "ek.crt.pem")
+	ekCertDERPath = path.Join(dir, "ek.crt.der")
+	require.NoError(t, os.WriteFile(ekCertPEMPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ekCertFromFile.Raw}), 0600))
+	require.NoError(t, os.WriteFile(ekCertDERPath, ekCertFromFile.Raw, 0600))
+}
+
+// createEKCertificate issues a certificate for key from a new self-signed CA.
+func createEKCertificate(t *testing.T, key any) *x509.Certificate {
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "file endorsement CA"},
+		NotAfter:              time.Now().Add(time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	ca, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	ekTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment,
+	}
+	ekDER, err := x509.CreateCertificate(rand.Reader, ekTmpl, ca, key, caKey)
+	require.NoError(t, err)
+	ekCert, err := x509.ParseCertificate(ekDER)
+	require.NoError(t, err)
+	return ekCert
 }
 
 func TestConfigureCommon(t *testing.T) {
@@ -152,6 +218,55 @@ func TestConfigureCommon(t *testing.T) {
 				devIDCertPath,
 				devIDPrivPath,
 				devIDPubPath),
+		},
+		{
+			name:        "Configure fails if the endorsement certificate cannot be read",
+			trustDomain: "example.org",
+			hclConf: fmt.Sprintf(`devid_cert_path = %q
+						devid_priv_path = %q
+						devid_pub_path = %q
+						endorsement_cert_path = "non-existent-path/to/ek.crt"`,
+				devIDCertPath,
+				devIDPrivPath,
+				devIDPubPath),
+			expErr: "rpc error: code = Internal desc = unable to load endorsement certificate",
+		},
+		{
+			name:        "Configure fails if the endorsement certificate file holds more than one certificate",
+			trustDomain: "example.org",
+			hclConf: fmt.Sprintf(`devid_cert_path = %q
+						devid_priv_path = %q
+						devid_pub_path = %q
+						endorsement_cert_path = %q`,
+				devIDCertPath,
+				devIDPrivPath,
+				devIDPubPath,
+				devIDCertPath), // the DevID chain: more than one certificate
+			expErr: "rpc error: code = Internal desc = unable to load endorsement certificate: file must contain exactly one certificate",
+		},
+		{
+			name:        "Configure succeeds with a PEM endorsement certificate",
+			trustDomain: "example.org",
+			hclConf: fmt.Sprintf(`devid_cert_path = %q
+						devid_priv_path = %q
+						devid_pub_path = %q
+						endorsement_cert_path = %q`,
+				devIDCertPath,
+				devIDPrivPath,
+				devIDPubPath,
+				ekCertPEMPath),
+		},
+		{
+			name:        "Configure succeeds with a DER endorsement certificate",
+			trustDomain: "example.org",
+			hclConf: fmt.Sprintf(`devid_cert_path = %q
+						devid_priv_path = %q
+						devid_pub_path = %q
+						endorsement_cert_path = %q`,
+				devIDCertPath,
+				devIDPrivPath,
+				devIDPubPath,
+				ekCertDERPath),
 		},
 		{
 			name:        "Configure succeeds if DevID does not have intermediates certificates",
@@ -587,6 +702,100 @@ func TestAidAttestationSucceeds(t *testing.T) {
 	p := loadAndConfigurePlugin(t, tpmPasswords)
 	err = p.Attest(context.Background(), ss)
 	require.NoError(t, err)
+}
+
+func TestAidAttestationWithEndorsementCertPath(t *testing.T) {
+	tests := []struct {
+		name           string
+		removeNVEKCert bool
+		wrongKeyEKCert bool
+		expErr         string
+	}{
+		{
+			name: "AidAttestation sends the endorsement certificate from the file instead of the NV index",
+		},
+		{
+			name:           "AidAttestation does not need the NV index when the endorsement certificate is a file",
+			removeNVEKCert: true,
+		},
+		{
+			name:           "AidAttestation fails if the endorsement certificate is not for the TPM endorsement key",
+			wrongKeyEKCert: true,
+			expErr:         "rpc error: code = InvalidArgument desc = nodeattestor(tpm_devid): endorsement certificate from endorsement_cert_path cannot be used: certificate public key does not match the TPM endorsement key",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sim := setupSimulator(t)
+			tpmdevid.NewSession = tpmutil.NewSession
+
+			ekCertPath := ekCertDERPath
+			if tt.wrongKeyEKCert {
+				// A certificate for a key that is not this TPM's EK
+				otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+				require.NoError(t, err)
+				ekCertPath = path.Join(t.TempDir(), "wrong-ek.crt.der")
+				require.NoError(t, os.WriteFile(ekCertPath, createEKCertificate(t, &otherKey.PublicKey).Raw, 0600))
+			}
+			if tt.removeNVEKCert {
+				require.NoError(t, tpm2.NVUndefineSpace(sim, "", tpm2.HandlePlatform, tpmutil.EKCertificateHandleRSA))
+			}
+
+			// The handler checks the endorsement certificate in the payload, then
+			// stops the exchange: the challenges are covered by other tests.
+			errPayloadChecked := errors.New("payload checked")
+			ss := streamBuilder.Handle(func(payload []byte) ([]byte, error) {
+				req := new(common_devid.AttestationRequest)
+				if err := json.Unmarshal(payload, req); err != nil {
+					return nil, err
+				}
+				if !bytes.Equal(req.EKCert, ekCertFromFile.Raw) {
+					return nil, errors.New("payload does not carry the endorsement certificate from the file")
+				}
+				return nil, errPayloadChecked
+			}).Build()
+
+			p := loadAndConfigurePluginWithEKCert(t, tpmPasswords, ekCertPath)
+			err := p.Attest(context.Background(), ss)
+			if tt.expErr != "" {
+				require.ErrorContains(t, err, tt.expErr)
+				return
+			}
+			require.ErrorContains(t, err, errPayloadChecked.Error())
+		})
+	}
+}
+
+func loadAndConfigurePluginWithEKCert(t *testing.T, passwords tpmutil.TPMPasswords, ekCertPath string) nodeattestor.NodeAttestor {
+	devicePath := tpmDevicePath
+	if isWindows {
+		devicePath = ""
+	}
+	config := fmt.Sprintf(`
+		tpm_device_path = %q
+		devid_cert_path = %q
+		devid_priv_path = %q
+		devid_pub_path = %q
+		devid_password = %q
+		owner_hierarchy_password = %q
+		endorsement_hierarchy_password = %q
+		endorsement_cert_path = %q`,
+		devicePath,
+		devIDCertPath,
+		devIDPrivPath,
+		devIDPubPath,
+		passwords.DevIDKey,
+		passwords.OwnerHierarchy,
+		passwords.EndorsementHierarchy,
+		ekCertPath,
+	)
+
+	return loadPlugin(t, plugintest.CoreConfig(catalog.CoreConfig{
+		TrustDomain: spiffeid.RequireTrustDomainFromString(trustDomain),
+	}),
+		plugintest.Configure(config),
+	)
 }
 
 func loadAndConfigurePlugin(t *testing.T, passwords tpmutil.TPMPasswords) nodeattestor.NodeAttestor {

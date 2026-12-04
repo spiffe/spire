@@ -54,6 +54,7 @@ spiffe://<trust_domain>/spire/agent/tpm_devid/<fingerprint>
 | `endorsement_hierarchy_password` | TPM endorsement hierarchy password.                                                  |   ""                                                      |
 | `owner_hierarchy_password`       | TPM owner hierarchy password.                                                        |   ""                                                      |
 | `devid_password`                 | DevID keys password (must be the same than the one used in the provisioning process) |   ""                                                      |
+| `endorsement_cert_path`          | The path to the endorsement certificate on disk, PEM or DER, one certificate. See [Endorsement certificate](#endorsement-certificate). | Read from the TPM's RSA EK certificate NV index (`0x01c00002`) |
 
 A sample configuration:
 
@@ -63,6 +64,39 @@ A sample configuration:
             devid_cert_path = "/opt/spire/conf/agent/devid.crt.pem"
             devid_priv_path = "/opt/spire/conf/agent/devid.priv.blob"
             devid_pub_path = "/opt/spire/conf/agent/devid.pub.blob"
+        }
+    }
+```
+
+## Endorsement certificate
+
+The server verifies the endorsement certificate against its `endorsement_ca_path`
+bundle and checks that it was issued for the TPM's endorsement key. By default the
+agent reads that certificate from the TPM's RSA EK certificate NV index
+(`0x01c00002`).
+
+Set `endorsement_cert_path` when that index cannot provide a certificate the server
+can verify, for example:
+
++ The TPM has no EK certificate, and one was issued for its EK during provisioning.
++ The index holds a certificate whose issuer is not available to the server. Some
+virtual TPMs (for example Hyper-V) populate the index with a certificate from a
+per-host CA that cannot be exported, in a platform-created index the guest cannot
+replace.
+
+The certificate in the file is still verified by the server against
+`endorsement_ca_path`, and the agent still has to solve the credential activation
+challenge for that endorsement key, so the proof of residency is unchanged. Before
+sending it, the agent checks that the certificate's public key matches the
+endorsement key regenerated in the TPM.
+
+```hcl
+    NodeAttestor "tpm_devid" {
+        plugin_data {
+            devid_cert_path = "/opt/spire/conf/agent/devid.crt.pem"
+            devid_priv_path = "/opt/spire/conf/agent/devid.priv.blob"
+            devid_pub_path = "/opt/spire/conf/agent/devid.pub.blob"
+            endorsement_cert_path = "/opt/spire/conf/agent/ek.crt.pem"
         }
     }
 ```
