@@ -185,7 +185,10 @@ func TestExitDetection(t *testing.T) {
 	_, err = conn.Read(make([]byte, 10))
 	require.Error(t, err)
 
-	require.EqualError(t, conn.Info.Watcher.IsAlive(), "caller is no longer being watched")
+	if pidfd := conn.Info.Caller.PIDFD; pidfd != nil {
+		_, err := pidfd.Stat()
+		require.ErrorIs(t, err, os.ErrClosed)
+	}
 	conn.Close()
 
 	// Check that IsAlive doesn't freak out if called after

@@ -111,9 +111,6 @@ func (w *windowsWatcher) Close() {
 	w.mtx.Lock()
 	defer w.mtx.Unlock()
 
-	if w.procHandle == windows.InvalidHandle {
-		return
-	}
 	if err := w.sc.CloseHandle(w.procHandle); err != nil {
 		w.log.WithError(err).Warn("Could not close process handle")
 	}

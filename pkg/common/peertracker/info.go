@@ -17,6 +17,12 @@ type CallerInfo struct {
 	PIDFD *os.File
 }
 
+func (c CallerInfo) cleanup() {
+	if c.PIDFD != nil {
+		c.PIDFD.Close()
+	}
+}
+
 type AuthInfo struct {
 	Caller  CallerInfo
 	Watcher Watcher

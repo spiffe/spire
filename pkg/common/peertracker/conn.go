@@ -10,11 +10,7 @@ type Conn struct {
 }
 
 func (c *Conn) Close() error {
-	if c.Info.Watcher != nil {
-		c.Info.Watcher.Close()
-	}
-	if c.Info.Caller.PIDFD != nil {
-		c.Info.Caller.PIDFD.Close()
-	}
+	c.Info.Watcher.Close()
+	c.Info.Caller.cleanup()
 	return c.Conn.Close()
 }
