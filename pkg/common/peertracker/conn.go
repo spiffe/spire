@@ -11,6 +11,6 @@ type Conn struct {
 
 func (c *Conn) Close() error {
 	c.Info.Watcher.Close()
-	c.Info.Caller.Cleanup()
+	_ = c.Info.Caller.Close()
 	return c.Conn.Close()
 }
