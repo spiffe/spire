@@ -47,10 +47,6 @@
 - Data race in the keys handler of the OIDC Discovery Provider (#7469)
 - The bundle endpoint and the OIDC Discovery Provider now set the `Allow` header on 405 responses (#7380, #7405)
 
-### Security
-
-- Updated `github.com/klauspost/compress` to 1.20.3, which includes a fix for CVE-2026-116591 (#7396)
-
 ## [1.16.0] - 2026-11-05
 
 ### Added
