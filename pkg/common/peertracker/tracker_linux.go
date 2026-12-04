@@ -195,6 +195,7 @@ func (l *linuxWatcher) IsAlive() error {
 	return nil
 }
 
+// pollPeerPIDFD polls without blocking and reports whether the peer process has exited.
 func pollPeerPIDFD(pidfd syscall.RawConn) (bool, error) {
 	var n int
 	var pollErr error
