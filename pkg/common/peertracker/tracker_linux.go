@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/spire/pkg/common/telemetry"
@@ -40,7 +41,8 @@ type linuxWatcher struct {
 	pid       int32
 	mtx       sync.Mutex
 	procPath  string
-	procfd    int
+	fd        int
+	usesPIDFD bool
 	starttime string
 	uid       uint32
 	log       logrus.FieldLogger
@@ -50,6 +52,24 @@ func newLinuxWatcher(info CallerInfo, log logrus.FieldLogger) (*linuxWatcher, er
 	// If PID == 0, something is wrong...
 	if info.PID == 0 {
 		return nil, errors.New("could not resolve caller information")
+	}
+
+	log = log.WithFields(logrus.Fields{
+		telemetry.CallerGID: info.GID,
+		telemetry.PID:       info.PID,
+		telemetry.CallerUID: info.UID,
+	})
+
+	if info.socket != nil {
+		pidfd, err := openPeerPIDFD(info.socket)
+		if err == nil {
+			return &linuxWatcher{pid: info.PID, fd: pidfd, usesPIDFD: true, log: log}, nil
+		}
+		// Older kernels do not support SO_PEERPIDFD. Other errors may mean
+		// the peer has already exited, so fail instead of reopening its PID.
+		if !errors.Is(err, unix.ENOPROTOOPT) {
+			return nil, fmt.Errorf("could not get caller pidfd: %w", err)
+		}
 	}
 
 	procPath := fmt.Sprintf("/proc/%v", info.PID)
@@ -67,10 +87,7 @@ func newLinuxWatcher(info CallerInfo, log logrus.FieldLogger) (*linuxWatcher, er
 	}
 
 	log = log.WithFields(logrus.Fields{
-		telemetry.CallerGID: info.GID,
-		telemetry.PID:       info.PID,
 		telemetry.Path:      procPath,
-		telemetry.CallerUID: info.UID,
 		telemetry.StartTime: starttime,
 	})
 
@@ -78,7 +95,7 @@ func newLinuxWatcher(info CallerInfo, log logrus.FieldLogger) (*linuxWatcher, er
 		gid:       info.GID,
 		pid:       info.PID,
 		procPath:  procPath,
-		procfd:    procfd,
+		fd:        procfd,
 		starttime: starttime,
 		uid:       info.UID,
 		log:       log,
@@ -89,28 +106,47 @@ func (l *linuxWatcher) Close() {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
-	if l.procfd < 0 {
+	if l.fd < 0 {
 		return
 	}
 
-	unix.Close(l.procfd)
-	l.procfd = -1
+	unix.Close(l.fd)
+	l.fd = -1
 }
 
 func (l *linuxWatcher) IsAlive() error {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
-	if l.procfd < 0 {
+	if l.fd < 0 {
 		l.log.Warn("Caller is no longer being watched")
 		return errors.New("caller is no longer being watched")
+	}
+
+	if l.usesPIDFD {
+		fds := []unix.PollFd{{Fd: int32(l.fd), Events: unix.POLLIN}}
+		for {
+			n, err := unix.Poll(fds, 0)
+			switch {
+			case errors.Is(err, unix.EINTR):
+				continue
+			case err != nil:
+				l.log.WithError(err).Warn("Could not poll caller pidfd")
+				return fmt.Errorf("could not poll caller pidfd: %w", err)
+			case n != 0:
+				l.log.Warn("Caller exit detected via pidfd")
+				return errors.New("caller exit detected via pidfd")
+			default:
+				return nil
+			}
+		}
 	}
 
 	// First we will check if we can read from the original directory handle.
 	// If the process has exited since we opened it, the read should fail (i.e.
 	// the ReadDirent syscall will return -1)
 	var buf [8196]byte
-	n, err := unix.ReadDirent(l.procfd, buf[:])
+	n, err := unix.ReadDirent(l.fd, buf[:])
 	if err != nil {
 		l.log.WithError(err).Warn("Caller exit suspected due to failed readdirent")
 		return errors.New("caller exit suspected due to failed readdirent")
@@ -166,6 +202,18 @@ func (l *linuxWatcher) IsAlive() error {
 	}
 
 	return nil
+}
+
+// SO_PEERPIDFD refers to the original socket peer, even if its PID is reused.
+func openPeerPIDFD(socket syscall.RawConn) (int, error) {
+	var pidfd int
+	var sockErr error
+	if err := socket.Control(func(fd uintptr) {
+		pidfd, sockErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+	}); err != nil {
+		return -1, err
+	}
+	return pidfd, sockErr
 }
 
 func (l *linuxWatcher) PID() int32 {

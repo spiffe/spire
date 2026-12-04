@@ -28,5 +28,6 @@ func CallerFromUDSConn(conn net.Conn) (CallerInfo, error) {
 	}
 
 	info.Addr = conn.RemoteAddr()
+	info.socket = rawconn
 	return info, nil
 }

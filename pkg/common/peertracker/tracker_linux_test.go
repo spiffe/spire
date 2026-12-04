@@ -4,10 +4,68 @@ package peertracker
 
 import (
 	"errors"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
+
+func TestLinuxWatcherOwnerMismatch(t *testing.T) {
+	addr := addr(t)
+	listener, err := net.Listen(addr.Network(), addr.String())
+	require.NoError(t, err)
+	defer listener.Close()
+	client, err := dial(addr)
+	require.NoError(t, err)
+	defer client.Close()
+	conn, err := listener.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+
+	info, err := CallerFromUDSConn(conn)
+	require.NoError(t, err)
+	// Use different IDs to exercise both paths without changing the test
+	// process's credentials.
+	info.UID++
+	info.GID++
+
+	t.Run("socket peer pidfd", func(t *testing.T) {
+		raw, err := conn.(*net.UnixConn).SyscallConn()
+		require.NoError(t, err)
+		pidfd, err := openPeerPIDFD(raw)
+		if errors.Is(err, unix.ENOPROTOOPT) {
+			t.Skip("kernel does not support SO_PEERPIDFD")
+		}
+		require.NoError(t, err)
+		require.NoError(t, unix.Close(pidfd))
+
+		w, err := newLinuxWatcher(info, newNoopLogger())
+		require.NoError(t, err)
+		defer w.Close()
+		require.NoError(t, w.IsAlive())
+		w.Close()
+		require.ErrorContains(t, w.IsAlive(), "no longer being watched")
+	})
+
+	t.Run("proc fallback", func(t *testing.T) {
+		caller := info
+		caller.socket = nil
+		w, err := newLinuxWatcher(caller, newNoopLogger())
+		require.NoError(t, err)
+		defer w.Close()
+		require.ErrorContains(t, w.IsAlive(), "process uid")
+		w.uid = info.UID - 1
+		require.ErrorContains(t, w.IsAlive(), "process gid")
+	})
+
+	t.Run("socket error", func(t *testing.T) {
+		require.NoError(t, conn.Close())
+		_, err := newLinuxWatcher(info, newNoopLogger())
+		require.ErrorContains(t, err, "could not get caller pidfd")
+	})
+}
 
 func TestParseTaskStat(t *testing.T) {
 	tests := []struct {

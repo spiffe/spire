@@ -147,15 +147,21 @@ func TestExitDetection(t *testing.T) {
 		require.Equal(t, logrus.WarnLevel, secondEntry.Level)
 		require.Equal(t, "Caller exit detected via kevent notification", secondEntry.Message)
 	case "linux":
-		require.EqualError(t, conn.Info.Watcher.IsAlive(), "caller exit suspected due to failed readdirent")
+		exitErr := conn.Info.Watcher.IsAlive()
+		require.Error(t, exitErr)
 		require.Len(t, test.logHook.Entries, 2)
 		firstEntry := test.logHook.Entries[0]
 		require.Equal(t, logrus.WarnLevel, firstEntry.Level)
 		require.Equal(t, "Caller is no longer being watched", firstEntry.Message)
 		secondEntry := test.logHook.Entries[1]
 		require.Equal(t, logrus.WarnLevel, secondEntry.Level)
-		require.Equal(t, "Caller exit suspected due to failed readdirent", secondEntry.Message)
-		requireCallerExitFailedDirent(t, secondEntry.Data["error"])
+		if secondEntry.Message == "Caller exit detected via pidfd" {
+			require.EqualError(t, exitErr, "caller exit detected via pidfd")
+		} else {
+			require.EqualError(t, exitErr, "caller exit suspected due to failed readdirent")
+			require.Equal(t, "Caller exit suspected due to failed readdirent", secondEntry.Message)
+			requireCallerExitFailedDirent(t, secondEntry.Data["error"])
+		}
 	case "windows":
 		require.EqualError(t, conn.Info.Watcher.IsAlive(), "caller exit detected: exit code: 0")
 		require.Len(t, test.logHook.Entries, 2)
