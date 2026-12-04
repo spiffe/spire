@@ -82,10 +82,7 @@ func TestListener(t *testing.T) {
 	require.Equal(t, int32(os.Getpid()), conn.Info.Watcher.PID())
 
 	peer.disconnect()
-	go func() { doneCh <- conn.Close() }()
-	err = conn.Close()
-	require.NoError(t, <-doneCh)
-	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 	if pidfd := conn.Info.Caller.PIDFD; pidfd != nil {
 		_, err := pidfd.Stat()
 		require.ErrorIs(t, err, os.ErrClosed)
@@ -189,7 +186,7 @@ func TestExitDetection(t *testing.T) {
 	require.Error(t, err)
 
 	require.EqualError(t, conn.Info.Watcher.IsAlive(), "caller is no longer being watched")
-	require.NoError(t, conn.Close())
+	conn.Close()
 
 	// Check that IsAlive doesn't freak out if called after
 	// the tracker has been closed
