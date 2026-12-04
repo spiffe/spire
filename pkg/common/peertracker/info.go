@@ -17,7 +17,7 @@ type CallerInfo struct {
 	PIDFD *os.File
 }
 
-func (c CallerInfo) cleanup() {
+func (c CallerInfo) Cleanup() {
 	if c.PIDFD != nil {
 		c.PIDFD.Close()
 	}
