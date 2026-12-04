@@ -61,13 +61,15 @@ func (l *Listener) Accept() (net.Conn, error) {
 			continue
 		}
 
-		return &Conn{
+		wrappedConn := &Conn{
 			Conn: conn,
 			Info: AuthInfo{
 				Caller:  caller,
 				Watcher: closeOnIsAliveErr{Watcher: watcher, conn: conn, caller: caller},
 			},
-		}, nil
+		}
+
+		return wrappedConn, nil
 	}
 }
 
