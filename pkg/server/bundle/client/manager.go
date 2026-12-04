@@ -322,7 +322,7 @@ func (m *Manager) runUpdateOnce(ctx context.Context, log *logrus.Entry, trustDom
 				telemetry.Alert:          true,
 				telemetry.AlertType:      telemetry.FederationAlertType,
 				telemetry.AlertCondition: telemetry.BundleRefreshOverdueAlertCondition,
-				"last_refresh":           lastRefresh.UTC().Format(time.RFC3339),
+				telemetry.LastRefresh:    lastRefresh.UTC().Format(time.RFC3339),
 			})
 		}
 		errLog.Error("Error updating bundle")
@@ -350,12 +350,13 @@ func (m *Manager) runUpdateOnce(ctx context.Context, log *logrus.Entry, trustDom
 }
 
 // refreshOverdue reports whether the bundle has gone without a successful
-// refresh for longer than its refresh hint, meaning every attempt in that
-// window failed. Without a local bundle the default refresh interval is used.
+// refresh for longer than the interval between polls, meaning the poll that
+// was due has failed too. Without a local bundle the default refresh interval
+// is used.
 func (m *Manager) refreshOverdue(localBundle *spiffebundle.Bundle, lastRefresh time.Time) bool {
 	threshold := defaultRefreshInterval
 	if localBundle != nil {
-		threshold = bundleutil.CalculateRefreshHint(localBundle)
+		threshold = calculateNextUpdate(localBundle)
 	}
 	return m.clock.Now().Sub(lastRefresh) >= threshold
 }

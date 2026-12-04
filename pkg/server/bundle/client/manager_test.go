@@ -254,35 +254,34 @@ func TestManagerAlertsWhenBundleRefreshOverdue(t *testing.T) {
 	)
 	mt.WaitForConfigRefresh()
 
-	// Failures within the refresh hint are logged without an alert.
+	// The first failure is within the polling interval, so no alert.
 	mt.WaitForBundleRefresh(nextRefresh)
-	for range attemptsPerRefreshHint - 1 {
-		mt.AdvanceTime(nextRefresh)
-		mt.WaitForBundleRefresh(nextRefresh)
-	}
-	require.Equal(t, attemptsPerRefreshHint, mt.UpdateCount(trustDomain))
+	require.Equal(t, 1, mt.UpdateCount(trustDomain))
 	mt.requireLastUpdateError(false)
 
-	// Once a whole refresh hint has passed without a refresh, the failure is
-	// marked as an alert.
+	// Once a whole polling interval has passed without a refresh, the failure
+	// is marked as an alert.
 	mt.AdvanceTime(nextRefresh)
 	mt.WaitForBundleRefresh(nextRefresh)
 	mt.requireLastUpdateError(true)
 
-	// A successful refresh resets the window.
+	// A successful refresh resets the window, so the next alert reports it as
+	// the last refresh.
 	updater, ok := mt.bundleUpdaterFor(trustDomain)
 	require.True(t, ok)
 	updater.SetError(nil)
 	mt.AdvanceTime(nextRefresh)
 	mt.WaitForBundleRefresh(nextRefresh)
+	refreshedAt := mt.clock.Now()
 
 	updater.SetError(errors.New("OHNO"))
 	mt.AdvanceTime(nextRefresh)
 	mt.WaitForBundleRefresh(nextRefresh)
-	mt.requireLastUpdateError(false)
+	mt.requireLastUpdateError(true)
+	require.Equal(t, refreshedAt.UTC().Format(time.RFC3339), mt.lastUpdateErrorData()[telemetry.LastRefresh])
 }
 
-func (test *managerTest) requireLastUpdateError(alert bool) {
+func (test *managerTest) lastUpdateErrorData() logrus.Fields {
 	var last *logrus.Entry
 	for _, entry := range test.logHook.AllEntries() {
 		if entry.Message == "Error updating bundle" {
@@ -290,14 +289,18 @@ func (test *managerTest) requireLastUpdateError(alert bool) {
 		}
 	}
 	require.NotNil(test.t, last, "no update error was logged")
+	return last.Data
+}
 
+func (test *managerTest) requireLastUpdateError(alert bool) {
+	data := test.lastUpdateErrorData()
 	if !alert {
-		require.NotContains(test.t, last.Data, telemetry.Alert)
+		require.NotContains(test.t, data, telemetry.Alert)
 		return
 	}
-	require.Equal(test.t, true, last.Data[telemetry.Alert])
-	require.Equal(test.t, telemetry.FederationAlertType, last.Data[telemetry.AlertType])
-	require.Equal(test.t, telemetry.BundleRefreshOverdueAlertCondition, last.Data[telemetry.AlertCondition])
+	require.Equal(test.t, true, data[telemetry.Alert])
+	require.Equal(test.t, telemetry.FederationAlertType, data[telemetry.AlertType])
+	require.Equal(test.t, telemetry.BundleRefreshOverdueAlertCondition, data[telemetry.AlertCondition])
 }
 
 type managerTest struct {

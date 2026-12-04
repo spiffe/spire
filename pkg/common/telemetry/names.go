@@ -301,6 +301,9 @@ const (
 	// LastSync tags the time of the last successful synchronization.
 	LastSync = "last_sync"
 
+	// LastRefresh tags the time of the last successful bundle refresh.
+	LastRefresh = "last_refresh"
+
 	// FederationAlertType tags alerts about federation with other trust
 	// domains. The specific condition is named by the AlertCondition field.
 	FederationAlertType = "federation"
