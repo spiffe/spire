@@ -2,7 +2,7 @@ package peertracker
 
 import (
 	"net"
-	"syscall"
+	"os"
 )
 
 const (
@@ -15,8 +15,9 @@ type CallerInfo struct {
 	UID  uint32
 	GID  uint32
 
-	// Socket from which the peer credentials were obtained.
-	socket syscall.RawConn
+	// PIDFD identifies the original Linux socket peer when the kernel supports
+	// SO_PEERPIDFD. The listener owns it for the lifetime of the connection.
+	PIDFD *os.File
 }
 
 type AuthInfo struct {

@@ -83,6 +83,10 @@ func TestListener(t *testing.T) {
 
 	peer.disconnect()
 	conn.Close()
+	if pidfd := conn.Info.Caller.PIDFD; pidfd != nil {
+		_, err := pidfd.Stat()
+		require.ErrorIs(t, err, os.ErrClosed)
+	}
 }
 
 func TestExitDetection(t *testing.T) {

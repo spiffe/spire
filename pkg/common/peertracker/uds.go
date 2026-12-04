@@ -4,6 +4,8 @@ import (
 	"net"
 )
 
+// CallerFromUDSConn returns the socket peer credentials. The caller owns
+// the returned PIDFD, if present, and must close it after use.
 func CallerFromUDSConn(conn net.Conn) (CallerInfo, error) {
 	var info CallerInfo
 
@@ -28,6 +30,5 @@ func CallerFromUDSConn(conn net.Conn) (CallerInfo, error) {
 	}
 
 	info.Addr = conn.RemoteAddr()
-	info.socket = rawconn
 	return info, nil
 }

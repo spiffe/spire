@@ -26,6 +26,9 @@ func TestLinuxWatcherOwnerMismatch(t *testing.T) {
 
 	info, err := CallerFromUDSConn(conn)
 	require.NoError(t, err)
+	if info.PIDFD != nil {
+		defer info.PIDFD.Close()
+	}
 	// Use different IDs to exercise both paths without changing the test
 	// process's credentials.
 	info.UID++
@@ -34,12 +37,21 @@ func TestLinuxWatcherOwnerMismatch(t *testing.T) {
 	t.Run("socket peer pidfd", func(t *testing.T) {
 		raw, err := conn.(*net.UnixConn).SyscallConn()
 		require.NoError(t, err)
-		pidfd, err := openPeerPIDFD(raw)
-		if errors.Is(err, unix.ENOPROTOOPT) {
+		var sockErr error
+		require.NoError(t, raw.Control(func(fd uintptr) {
+			var pidfd int
+			pidfd, sockErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+			if sockErr == nil {
+				unix.Close(pidfd)
+			}
+		}))
+		if errors.Is(sockErr, unix.ENOPROTOOPT) {
+			require.Nil(t, info.PIDFD)
 			t.Skip("kernel does not support SO_PEERPIDFD")
 		}
-		require.NoError(t, err)
-		require.NoError(t, unix.Close(pidfd))
+		require.NoError(t, sockErr)
+		require.NotNil(t, info.PIDFD)
+		require.NoError(t, conn.Close())
 
 		w, err := newLinuxWatcher(info, newNoopLogger())
 		require.NoError(t, err)
@@ -51,7 +63,7 @@ func TestLinuxWatcherOwnerMismatch(t *testing.T) {
 
 	t.Run("proc fallback", func(t *testing.T) {
 		caller := info
-		caller.socket = nil
+		caller.PIDFD = nil
 		w, err := newLinuxWatcher(caller, newNoopLogger())
 		require.NoError(t, err)
 		defer w.Close()
@@ -60,10 +72,15 @@ func TestLinuxWatcherOwnerMismatch(t *testing.T) {
 		require.ErrorContains(t, w.IsAlive(), "process gid")
 	})
 
-	t.Run("socket error", func(t *testing.T) {
-		require.NoError(t, conn.Close())
-		_, err := newLinuxWatcher(info, newNoopLogger())
-		require.ErrorContains(t, err, "could not get caller pidfd")
+	t.Run("closed pidfd", func(t *testing.T) {
+		if info.PIDFD == nil {
+			t.Skip("kernel does not support SO_PEERPIDFD")
+		}
+		w, err := newLinuxWatcher(info, newNoopLogger())
+		require.NoError(t, err)
+		defer w.Close()
+		require.NoError(t, info.PIDFD.Close())
+		require.ErrorContains(t, w.IsAlive(), "could not poll caller pidfd")
 	})
 }
 
