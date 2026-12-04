@@ -65,7 +65,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 			Conn: conn,
 			Info: AuthInfo{
 				Caller:  caller,
-				Watcher: closeOnIsAliveErr{Watcher: watcher, conn: conn, cleanupCaller: caller.Cleanup},
+				Watcher: closeOnIsAliveErr{Watcher: watcher, conn: conn, caller: caller},
 			},
 		}, nil
 	}
@@ -82,14 +82,14 @@ func (l *Listener) Addr() net.Addr {
 
 type closeOnIsAliveErr struct {
 	Watcher
-	conn          io.Closer
-	cleanupCaller func()
+	conn   io.Closer
+	caller CallerInfo
 }
 
 func (w closeOnIsAliveErr) IsAlive() error {
 	err := w.Watcher.IsAlive()
 	if err != nil {
-		w.cleanupCaller()
+		w.caller.Cleanup()
 		_ = w.conn.Close()
 	}
 	return err
