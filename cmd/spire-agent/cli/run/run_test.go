@@ -1123,6 +1123,15 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "workload_key_type is set to rsa-4096",
+			input: func(c *Config) {
+				c.Agent.WorkloadX509SVIDKeyType = "rsa-4096"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, workloadkey.RSA4096, c.WorkloadKeyType)
+			},
+		},
+		{
 			msg: "workload_key_type is set to ml-dsa-44",
 			input: func(c *Config) {
 				c.Agent.WorkloadX509SVIDKeyType = "ml-dsa-44"
