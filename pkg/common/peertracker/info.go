@@ -15,8 +15,6 @@ type CallerInfo struct {
 	UID  uint32
 	GID  uint32
 
-	// PIDFD identifies the original Linux socket peer when the kernel supports
-	// SO_PEERPIDFD. The listener owns it for the lifetime of the connection.
 	PIDFD *os.File
 }
 
