@@ -5,7 +5,7 @@
 ### Added
 
 - `k8s_clustertrustbundle` BundlePublisher plugin to publish the X.509 authorities of the trust bundle in a Kubernetes ClusterTrustBundle (#7411)
-- Experimental `sql_v2` DataStore plugin, built on GORM v2, which takes the same configuration and uses the same database schema as `sql` (#7350, #7385, #7420, #7457, #7472, #7473)
+- Experimental `sql_v2` DataStore plugin, a GORM v2 implementation of the `sql` datastore that uses the same database schema (#7350, #7385, #7420, #7457, #7472, #7473)
 - Experimental support for YAML configuration files in SPIRE Server and SPIRE Agent (#7421)
 - `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types for `ca_key_type`, `jwt_key_type` and `workload_x509_svid_key_type`, supported by the `disk` and `memory` KeyManager plugins (#7436)
 - `windows:service_name` selector and `enable_service_discovery` option in the `windows` workload attestor to attest workloads running as Windows services (#7204, #7451)
