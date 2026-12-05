@@ -294,6 +294,13 @@ const (
 	// specific condition is named by the AlertCondition field.
 	AgentIdentityAlertType = "agent_identity"
 
+	// SynchronizeAlertType tags alerts about the agent failing to synchronize
+	// with the server for a while.
+	SynchronizeAlertType = "synchronize"
+
+	// LastSync tags the time of the last successful synchronization.
+	LastSync = "last_sync"
+
 	// WorkloadAttestationAlertType tags alerts about workload attestation. The
 	// specific condition is named by the AlertCondition field.
 	WorkloadAttestationAlertType = "workload_attestation"

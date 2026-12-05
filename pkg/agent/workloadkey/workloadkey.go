@@ -15,6 +15,8 @@ func KeyTypeFromString(s string) (KeyType, error) {
 	switch strings.ToLower(s) {
 	case "rsa-2048":
 		return RSA2048, nil
+	case "rsa-4096":
+		return RSA4096, nil
 	case "ec-p256":
 		return ECP256, nil
 	case "ec-p384":
@@ -26,7 +28,7 @@ func KeyTypeFromString(s string) (KeyType, error) {
 	case "ml-dsa-87":
 		return MLDSA87, nil
 	default:
-		return KeyTypeUnset, fmt.Errorf("key type %q is unknown; must be one of [rsa-2048, ec-p256, ec-p384, ml-dsa-44, ml-dsa-65, ml-dsa-87]", s)
+		return KeyTypeUnset, fmt.Errorf("key type %q is unknown; must be one of [rsa-2048, rsa-4096, ec-p256, ec-p384, ml-dsa-44, ml-dsa-65, ml-dsa-87]", s)
 	}
 }
 
@@ -41,6 +43,7 @@ const (
 	MLDSA44
 	MLDSA65
 	MLDSA87
+	RSA4096
 )
 
 // GenerateSigner generates a new key for the given key type
@@ -52,6 +55,8 @@ func (keyType KeyType) GenerateSigner() (crypto.Signer, error) {
 		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	case RSA2048:
 		return rsa.GenerateKey(rand.Reader, 2048)
+	case RSA4096:
+		return rsa.GenerateKey(rand.Reader, 4096)
 	case MLDSA44:
 		return mldsa.GenerateKey(mldsa.MLDSA44())
 	case MLDSA65:
@@ -71,7 +76,7 @@ func (keyType KeyType) SigningAlgorithm() (string, error) {
 		return "ES256", nil
 	case ECP384:
 		return "ES384", nil
-	case RSA2048:
+	case RSA2048, RSA4096:
 		return "RS256", nil
 	case MLDSA44:
 		return "ML-DSA-44", nil
@@ -95,6 +100,8 @@ func (keyType KeyType) String() string {
 		return "ec-p384"
 	case RSA2048:
 		return "rsa-2048"
+	case RSA4096:
+		return "rsa-4096"
 	case MLDSA44:
 		return "ml-dsa-44"
 	case MLDSA65:
