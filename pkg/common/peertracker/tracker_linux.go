@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/spire/pkg/common/telemetry"
@@ -41,6 +42,7 @@ type linuxWatcher struct {
 	mtx       sync.Mutex
 	procPath  string
 	procfd    int
+	pidfd     syscall.RawConn
 	starttime string
 	uid       uint32
 	log       logrus.FieldLogger
@@ -50,6 +52,20 @@ func newLinuxWatcher(info CallerInfo, log logrus.FieldLogger) (*linuxWatcher, er
 	// If PID == 0, something is wrong...
 	if info.PID == 0 {
 		return nil, errors.New("could not resolve caller information")
+	}
+
+	log = log.WithFields(logrus.Fields{
+		telemetry.CallerGID: info.GID,
+		telemetry.PID:       info.PID,
+		telemetry.CallerUID: info.UID,
+	})
+
+	if info.PIDFD != nil {
+		pidfd, err := info.PIDFD.SyscallConn()
+		if err != nil {
+			return nil, fmt.Errorf("could not access caller pidfd: %w", err)
+		}
+		return &linuxWatcher{pid: info.PID, pidfd: pidfd, procfd: -1, log: log}, nil
 	}
 
 	procPath := fmt.Sprintf("/proc/%v", info.PID)
@@ -67,10 +83,7 @@ func newLinuxWatcher(info CallerInfo, log logrus.FieldLogger) (*linuxWatcher, er
 	}
 
 	log = log.WithFields(logrus.Fields{
-		telemetry.CallerGID: info.GID,
-		telemetry.PID:       info.PID,
 		telemetry.Path:      procPath,
-		telemetry.CallerUID: info.UID,
 		telemetry.StartTime: starttime,
 	})
 
@@ -89,6 +102,7 @@ func (l *linuxWatcher) Close() {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
+	l.pidfd = nil
 	if l.procfd < 0 {
 		return
 	}
@@ -100,6 +114,19 @@ func (l *linuxWatcher) Close() {
 func (l *linuxWatcher) IsAlive() error {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
+
+	if l.pidfd != nil {
+		exited, err := pollPeerPIDFD(l.pidfd)
+		if err != nil {
+			l.log.WithError(err).Warn("Could not poll caller pidfd")
+			return fmt.Errorf("could not poll caller pidfd: %w", err)
+		}
+		if exited {
+			l.log.Warn("Caller exit detected via pidfd")
+			return errors.New("caller exit detected via pidfd")
+		}
+		return nil
+	}
 
 	if l.procfd < 0 {
 		l.log.Warn("Caller is no longer being watched")
@@ -166,6 +193,24 @@ func (l *linuxWatcher) IsAlive() error {
 	}
 
 	return nil
+}
+
+// pollPeerPIDFD polls without blocking and reports whether the peer process has exited.
+func pollPeerPIDFD(pidfd syscall.RawConn) (bool, error) {
+	var n int
+	var pollErr error
+	if err := pidfd.Control(func(fd uintptr) {
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		for {
+			n, pollErr = unix.Poll(fds, 0)
+			if !errors.Is(pollErr, unix.EINTR) {
+				return
+			}
+		}
+	}); err != nil {
+		return false, err
+	}
+	return n != 0, pollErr
 }
 
 func (l *linuxWatcher) PID() int32 {

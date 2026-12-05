@@ -56,6 +56,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 		watcher, err := l.Tracker.NewWatcher(caller)
 		if err != nil {
 			l.log.WithError(err).Warn("Connection failed during accept")
+			_ = caller.Close()
 			conn.Close()
 			continue
 		}
@@ -64,7 +65,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 			Conn: conn,
 			Info: AuthInfo{
 				Caller:  caller,
-				Watcher: closeOnIsAliveErr{Watcher: watcher, conn: conn},
+				Watcher: closeOnIsAliveErr{Watcher: watcher, conn: conn, caller: caller},
 			},
 		}
 
@@ -83,12 +84,14 @@ func (l *Listener) Addr() net.Addr {
 
 type closeOnIsAliveErr struct {
 	Watcher
-	conn io.Closer
+	conn   io.Closer
+	caller io.Closer
 }
 
 func (w closeOnIsAliveErr) IsAlive() error {
 	err := w.Watcher.IsAlive()
 	if err != nil {
+		_ = w.caller.Close()
 		_ = w.conn.Close()
 	}
 	return err

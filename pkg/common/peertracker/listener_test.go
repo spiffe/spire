@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path"
 	"testing"
 	"time"
@@ -18,15 +19,18 @@ import (
 
 var errMockWatcherFailed = errors.New("create new watcher failed")
 
-type failingMockTracker struct{}
+type failingMockTracker struct {
+	caller CallerInfo
+}
 
-func (failingMockTracker) Close() {}
-func (failingMockTracker) NewWatcher(CallerInfo) (Watcher, error) {
+func (*failingMockTracker) Close() {}
+func (f *failingMockTracker) NewWatcher(caller CallerInfo) (Watcher, error) {
+	f.caller = caller
 	return nil, errMockWatcherFailed
 }
 
 func newFailingMockTracker(_ logrus.FieldLogger) (PeerTracker, error) {
-	return failingMockTracker{}, nil
+	return &failingMockTracker{}, nil
 }
 
 func TestListenerTestSuite(t *testing.T) {
@@ -61,8 +65,9 @@ func (p *ListenerTestSuite) TestAcceptDoesntFailWhenTrackerFails() {
 	var err error
 	logger, hook := test.NewNullLogger()
 	logger.Level = logrus.WarnLevel
+	tracker := &failingMockTracker{}
 	lf := ListenerFactory{
-		NewTracker: newFailingMockTracker,
+		NewTracker: func(logrus.FieldLogger) (PeerTracker, error) { return tracker, nil },
 		Log:        logger,
 	}
 	p.ul, err = lf.ListenUnix(p.unixAddr.Network(), p.unixAddr)
@@ -128,6 +133,10 @@ func (p *ListenerTestSuite) TestAcceptDoesntFailWhenTrackerFails() {
 		p.Require().Error(acceptRes.err)
 		p.Require().Contains(acceptRes.err.Error(), "use of closed network connection")
 		p.Require().Nil(acceptRes.conn)
+		if pidfd := tracker.caller.PIDFD; pidfd != nil {
+			_, err := pidfd.Stat()
+			p.Require().ErrorIs(err, os.ErrClosed)
+		}
 	case <-time.After(time.Second):
 		p.Require().Fail("waited too long for listener to close")
 	}
