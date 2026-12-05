@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -235,9 +236,77 @@ func TestManagerConfigManualRefresh(t *testing.T) {
 	}, test.GetTrustDomainConfigs())
 }
 
+func TestManagerAlertsWhenBundleRefreshOverdue(t *testing.T) {
+	localBundle := spiffebundle.FromX509Authorities(trustDomain, []*x509.Certificate{createCACertificate(t, "local")})
+	localBundle.SetRefreshHint(time.Hour)
+	nextRefresh := calculateNextUpdate(localBundle)
+
+	source := NewTrustDomainConfigSet(TrustDomainConfigMap{
+		trustDomain: TrustDomainConfig{
+			EndpointURL:     "https://example.org/bundle",
+			EndpointProfile: HTTPSWebProfile{},
+		},
+	})
+
+	mt := newManagerTest(t, source,
+		func(spiffeid.TrustDomain) *spiffebundle.Bundle { return localBundle },
+		nil,
+	)
+	mt.WaitForConfigRefresh()
+
+	// The first failure is within the polling interval, so no alert.
+	mt.WaitForBundleRefresh(nextRefresh)
+	require.Equal(t, 1, mt.UpdateCount(trustDomain))
+	mt.requireLastUpdateError(false)
+
+	// Once a whole polling interval has passed without a refresh, the failure
+	// is marked as an alert.
+	mt.AdvanceTime(nextRefresh)
+	mt.WaitForBundleRefresh(nextRefresh)
+	mt.requireLastUpdateError(true)
+
+	// A successful refresh resets the window, so the next alert reports it as
+	// the last refresh.
+	updater, ok := mt.bundleUpdaterFor(trustDomain)
+	require.True(t, ok)
+	updater.SetError(nil)
+	mt.AdvanceTime(nextRefresh)
+	mt.WaitForBundleRefresh(nextRefresh)
+	refreshedAt := mt.clock.Now()
+
+	updater.SetError(errors.New("OHNO"))
+	mt.AdvanceTime(nextRefresh)
+	mt.WaitForBundleRefresh(nextRefresh)
+	mt.requireLastUpdateError(true)
+	require.Equal(t, refreshedAt.UTC().Format(time.RFC3339), mt.lastUpdateErrorData()[telemetry.LastRefresh])
+}
+
+func (test *managerTest) lastUpdateErrorData() logrus.Fields {
+	var last *logrus.Entry
+	for _, entry := range test.logHook.AllEntries() {
+		if entry.Message == "Error updating bundle" {
+			last = entry
+		}
+	}
+	require.NotNil(test.t, last, "no update error was logged")
+	return last.Data
+}
+
+func (test *managerTest) requireLastUpdateError(alert bool) {
+	data := test.lastUpdateErrorData()
+	if !alert {
+		require.NotContains(test.t, data, telemetry.Alert)
+		return
+	}
+	require.Equal(test.t, true, data[telemetry.Alert])
+	require.Equal(test.t, telemetry.FederationAlertType, data[telemetry.AlertType])
+	require.Equal(test.t, telemetry.BundleRefreshOverdueAlertCondition, data[telemetry.AlertCondition])
+}
+
 type managerTest struct {
 	t                 *testing.T
 	clock             *clock.Mock
+	logHook           *test.Hook
 	localBundles      func(spiffeid.TrustDomain) *spiffebundle.Bundle
 	endpointBundles   func(spiffeid.TrustDomain) *spiffebundle.Bundle
 	bundleUpdatersMtx sync.Mutex
@@ -248,7 +317,7 @@ type managerTest struct {
 }
 
 func newManagerTest(t *testing.T, source TrustDomainConfigSource, localBundles, endpointBundles func(spiffeid.TrustDomain) *spiffebundle.Bundle) *managerTest {
-	log, _ := test.NewNullLogger()
+	log, logHook := test.NewNullLogger()
 
 	if localBundles == nil {
 		localBundles = func(spiffeid.TrustDomain) *spiffebundle.Bundle { return nil }
@@ -260,6 +329,7 @@ func newManagerTest(t *testing.T, source TrustDomainConfigSource, localBundles, 
 	test := &managerTest{
 		t:                 t,
 		clock:             clock.NewMock(t),
+		logHook:           logHook,
 		localBundles:      localBundles,
 		endpointBundles:   endpointBundles,
 		bundleUpdaters:    make(map[spiffeid.TrustDomain]*fakeBundleUpdater),
@@ -371,6 +441,7 @@ type fakeBundleUpdater struct {
 	mtx            sync.Mutex
 	localBundle    *spiffebundle.Bundle
 	endpointBundle *spiffebundle.Bundle
+	err            error
 	updateCount    int
 	config         BundleUpdaterConfig
 }
@@ -378,7 +449,14 @@ type fakeBundleUpdater struct {
 func newFakeBundleUpdater(config BundleUpdaterConfig) *fakeBundleUpdater {
 	return &fakeBundleUpdater{
 		config: config,
+		err:    errors.New("OHNO"),
 	}
+}
+
+func (u *fakeBundleUpdater) SetError(err error) {
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+	u.err = err
 }
 
 func (u *fakeBundleUpdater) SetBundles(localBundle, endpointBundle *spiffebundle.Bundle) {
@@ -398,7 +476,7 @@ func (u *fakeBundleUpdater) UpdateBundle(context.Context) (*spiffebundle.Bundle,
 	u.mtx.Lock()
 	defer u.mtx.Unlock()
 	u.updateCount++
-	return u.localBundle, u.endpointBundle, errors.New("OHNO")
+	return u.localBundle, u.endpointBundle, u.err
 }
 
 func (u *fakeBundleUpdater) GetTrustDomainConfig() TrustDomainConfig {
