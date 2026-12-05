@@ -61,7 +61,9 @@ type Config struct {
 	// AllowedReferenceTypesByCaller restricts which WorkloadReference type
 	// URLs each authenticated caller (broker SPIFFE ID) may use and whether
 	// each type is also allowed over TCP. A caller missing from the map has
-	// no restriction over UDS, but remains denied over TCP.
+	// no restriction over UDS for reference types the agent can attest, but
+	// remains denied over TCP, and is always denied reference types that
+	// require an explicit grant (see requiresExplicitGrant).
 	AllowedReferenceTypesByCaller map[spiffeid.ID]ReferenceTypePolicy
 
 	// ReattestInterval is how often workload references are re-attested while
@@ -76,6 +78,11 @@ type Config struct {
 
 	// Clock is used for re-attestation timing. Defaults to the system clock.
 	Clock clock.Clock
+
+	// SelectorAssertionByCaller holds the per-caller policy for reference
+	// types that carry broker-asserted selectors. A caller missing from the
+	// map may not assert selectors at all.
+	SelectorAssertionByCaller map[spiffeid.ID]SelectorAssertionPolicy
 }
 
 func New(config Config) *Service {
@@ -91,14 +98,19 @@ func New(config Config) *Service {
 	if clk == nil {
 		clk = clock.New()
 	}
+	metrics := config.Metrics
+	if metrics == nil {
+		metrics = telemetry.Blackhole{}
+	}
 	return &Service{
 		manager:                       config.Manager,
 		peerAttestor:                  config.Attestor,
-		metrics:                       config.Metrics,
+		metrics:                       metrics,
 		allowedReferenceTypesByCaller: config.AllowedReferenceTypesByCaller,
 		reattestInterval:              reattestInterval,
 		reattestJitter:                reattestJitter,
 		clock:                         clk,
+		selectorAssertionByCaller:     config.SelectorAssertionByCaller,
 	}
 }
 
@@ -115,11 +127,17 @@ type ReferenceTypePolicy struct {
 }
 
 func (p ReferenceTypePolicy) AccessFor(typeURL string) (ReferenceTypeAccess, bool) {
-	if p.AllowAny {
+	// An explicit entry always wins, so the wildcard can coexist with an
+	// explicitly granted reference type.
+	if access, ok := p.Types[typeURL]; ok {
+		return access, true
+	}
+	// The wildcard covers only reference types the agent can attest for
+	// itself. Types requiring an explicit grant are never inherited from it.
+	if p.AllowAny && !requiresExplicitGrant(typeURL) {
 		return ReferenceTypeAccess{AllowOverTCP: p.AllowAnyOverTCP}, true
 	}
-	access, ok := p.Types[typeURL]
-	return access, ok
+	return ReferenceTypeAccess{}, false
 }
 
 // Service implements the SPIFFE Broker API server.
@@ -133,11 +151,16 @@ type Service struct {
 	reattestInterval              time.Duration
 	reattestJitter                float64
 	clock                         clock.Clock
+	selectorAssertionByCaller     map[spiffeid.ID]SelectorAssertionPolicy
 }
 
 // authorizeReferenceType applies the per-broker reference type policy. UDS
 // requests only need the type to be allowed. TCP requests additionally need
-// that same allowed type to opt in to TCP use.
+// that same allowed type to opt in to TCP use via allow_over_tcp.
+//
+// Reference types requiring an explicit grant (see requiresExplicitGrant) are
+// never granted by the "*" wildcard, and are denied outright for callers with
+// no policy at all.
 func (s *Service) authorizeReferenceType(ctx context.Context, caller spiffeid.ID, ref *anypb.Any) error {
 	// Reject malformed requests before the allowlist gates so a missing or
 	// empty reference yields InvalidArgument rather than PermissionDenied.
@@ -155,6 +178,13 @@ func (s *Service) authorizeReferenceType(ctx context.Context, caller spiffeid.ID
 			return status.Errorf(codes.PermissionDenied, "reference type %q is not allowed over TCP for broker %q", ref.GetTypeUrl(), caller)
 		}
 		return nil
+	}
+	// The caller has no policy at all. Reference types the agent can attest
+	// stay permitted over UDS for backward compatibility, but types requiring
+	// an explicit grant are denied outright — an unconfigured caller must never
+	// inherit the ability to assert selectors.
+	if requiresExplicitGrant(ref.GetTypeUrl()) {
+		return status.Errorf(codes.PermissionDenied, "broker %q is not allowed to use reference type %q", caller, ref.GetTypeUrl())
 	}
 	if isTCPCaller(ctx) {
 		return status.Errorf(codes.PermissionDenied, "reference type %q is not allowed over TCP for broker %q", ref.GetTypeUrl(), caller)
@@ -210,7 +240,7 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 		return err
 	}
 
-	selectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference)
+	selectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, peer, req.Reference)
 	if err != nil {
 		return err
 	}
@@ -231,7 +261,13 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 	// altogether. Re-attest it periodically and either move the subscription
 	// to the new selectors or terminate the stream.
 	reattest := func() error {
-		newSelectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference)
+		// Asserted selectors have nothing to re-attest: the reference is the
+		// selector set, so it always resolves to the same thing. Skipping also
+		// keeps the audit log and resolution counter at one record per stream.
+		if isSelectorReference(req.GetReference().GetReference().GetTypeUrl()) {
+			return nil
+		}
+		newSelectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, peer, req.Reference)
 		if err != nil {
 			return err
 		}
@@ -307,7 +343,7 @@ func (s *Service) SubscribeToX509Bundles(req *broker.SubscribeToX509BundlesReque
 	// The bundle response is workload-independent, but per the SPIFFE Broker
 	// API spec the request still identifies a workload. Validate the reference
 	// resolves so a caller can't pull bundles for workloads it can't attest.
-	if _, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference); err != nil {
+	if _, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, peer, req.Reference); err != nil {
 		return err
 	}
 
@@ -363,7 +399,7 @@ func (s *Service) FetchJWTSVID(ctx context.Context, req *broker.FetchJWTSVIDRequ
 		return nil, err
 	}
 
-	selectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference)
+	selectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, peer, req.Reference)
 	if err != nil {
 		return nil, err
 	}
@@ -429,7 +465,7 @@ func (s *Service) SubscribeToJWTBundles(req *broker.SubscribeToJWTBundlesRequest
 	// The bundle response is workload-independent, but per the SPIFFE Broker
 	// API spec the request still identifies a workload. Validate the reference
 	// resolves so a caller can't pull bundles for workloads it can't attest.
-	if _, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference); err != nil {
+	if _, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, peer, req.Reference); err != nil {
 		return err
 	}
 
@@ -466,10 +502,24 @@ func (s *Service) SubscribeToJWTBundles(req *broker.SubscribeToJWTBundlesRequest
 	}
 }
 
-func (s *Service) constructValidSelectorsFromReference(ctx context.Context, log logrus.FieldLogger, ref *broker.WorkloadReference) ([]*common.Selector, error) {
+func (s *Service) constructValidSelectorsFromReference(ctx context.Context, log logrus.FieldLogger, caller spiffeid.ID, ref *broker.WorkloadReference) ([]*common.Selector, error) {
 	if ref == nil {
 		log.Error("No workload reference provided")
 		return nil, status.Error(codes.InvalidArgument, "workload reference must be provided")
+	}
+
+	// Reference types that carry selectors are resolved here rather than by the
+	// attestor catalog. A workload attestor plugin cannot express them: the
+	// plugin facade stamps its own name as the type of every selector it
+	// returns (see workloadattestor.V1.selectorsFrom), so a plugin can never
+	// round-trip an asserted set spanning arbitrary selector types.
+	if isSelectorReference(ref.GetReference().GetTypeUrl()) {
+		selectors, err := s.selectorsFromSelectorReference(ctx, log, caller, ref.Reference)
+		if err != nil {
+			return nil, err
+		}
+		brokertelemetry.IncrReferenceResolutionCounter(s.metrics, SelectorReferenceTypeURL, telemetry.ResolutionModeAsserted)
+		return selectors, nil
 	}
 
 	selectors, err := s.peerAttestor.AttestReference(ctx, ref.Reference)
@@ -484,6 +534,7 @@ func (s *Service) constructValidSelectorsFromReference(ctx context.Context, log 
 		return nil, status.Errorf(codes.Unauthenticated, "workload attestation failed: %v", err)
 	}
 
+	brokertelemetry.IncrReferenceResolutionCounter(s.metrics, ref.GetReference().GetTypeUrl(), telemetry.ResolutionModeAttested)
 	return selectors, nil
 }
 
