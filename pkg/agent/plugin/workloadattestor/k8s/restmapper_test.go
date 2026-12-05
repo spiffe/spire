@@ -1,6 +1,9 @@
 package k8s
 
 import (
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +62,109 @@ func TestRefreshableRESTMapperRateLimitsRefresh(t *testing.T) {
 	require.NoError(t, mapper.refreshAfterMiss())
 	require.Equal(t, 2, refreshes, "refresh should be allowed after the cooldown")
 	require.NotEqual(t, generation, mapper.generation())
+}
+
+func TestRefreshableRESTMapperSerializesMissRefreshes(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Widget"}
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var refreshes atomic.Int32
+	mapper := newRefreshableRESTMapper(meta.NewDefaultRESTMapper(nil), func() (meta.RESTMapper, error) {
+		refreshes.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return testRESTMapperFor(gvk), nil
+	})
+
+	const concurrentLookups = 8
+	errs := make(chan error, concurrentLookups)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrentLookups; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- mapper.refreshAfterMiss()
+		}()
+	}
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("miss-triggered refresh did not start")
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, int32(1), refreshes.Load(), "concurrent misses should trigger a single discovery")
+	require.Equal(t, uint64(1), mapper.generation())
+}
+
+func TestRefreshableRESTMapperRefreshKeepsOldMapperOnFailure(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Widget"}
+	gvr := schema.GroupVersionResource{Group: gvk.Group, Version: gvk.Version, Resource: "widgets"}
+
+	fail := true
+	mapper := newRefreshableRESTMapper(testRESTMapperFor(gvk), func() (meta.RESTMapper, error) {
+		if fail {
+			return nil, errors.New("discovery unavailable")
+		}
+		return testRESTMapperFor(gvk), nil
+	})
+
+	require.Error(t, mapper.refresh())
+	require.Equal(t, uint64(0), mapper.generation())
+
+	// The previous mapper is still usable while the API server is unavailable.
+	_, err := mapper.KindFor(gvr)
+	require.NoError(t, err)
+
+	fail = false
+	require.NoError(t, mapper.refresh())
+	require.Equal(t, uint64(1), mapper.generation())
+}
+
+func TestRefreshableRESTMapperRefreshDoesNotBlockLookups(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Widget"}
+	gvr := schema.GroupVersionResource{Group: gvk.Group, Version: gvk.Version, Resource: "widgets"}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	mapper := newRefreshableRESTMapper(testRESTMapperFor(gvk), func() (meta.RESTMapper, error) {
+		close(started)
+		<-release
+		return testRESTMapperFor(gvk), nil
+	})
+
+	refreshDone := make(chan error, 1)
+	go func() {
+		refreshDone <- mapper.refresh()
+	}()
+	<-started
+
+	lookupDone := make(chan error, 1)
+	go func() {
+		_, err := mapper.KindFor(gvr)
+		lookupDone <- err
+	}()
+
+	select {
+	case err := <-lookupDone:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("lookup blocked while the mapper was refreshing")
+	}
+
+	close(release)
+	require.NoError(t, <-refreshDone)
+	require.Equal(t, uint64(1), mapper.generation())
 }
 
 func testRESTMapperFor(gvk schema.GroupVersionKind) meta.RESTMapper {
