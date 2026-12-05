@@ -1413,8 +1413,8 @@ func TestNewServerConfig(t *testing.T) {
 			input: func(c *Config) {
 			},
 			test: func(t *testing.T, c *server.Config) {
-				require.Equal(t, keymanager.ECP256, c.CAKeyType)
-				require.Equal(t, keymanager.ECP256, c.JWTKeyType)
+				require.Equal(t, keymanager.ECP384, c.CAKeyType)
+				require.Equal(t, keymanager.ECP384, c.JWTKeyType)
 			},
 		},
 		{
@@ -1494,7 +1494,7 @@ func TestNewServerConfig(t *testing.T) {
 				c.Server.JWTKeyType = "rsa-2048"
 			},
 			test: func(t *testing.T, c *server.Config) {
-				require.Equal(t, keymanager.ECP256, c.CAKeyType)
+				require.Equal(t, keymanager.ECP384, c.CAKeyType)
 				require.Equal(t, keymanager.RSA2048, c.JWTKeyType)
 			},
 		},
@@ -1504,7 +1504,7 @@ func TestNewServerConfig(t *testing.T) {
 				c.Server.JWTKeyType = "rsa-4096"
 			},
 			test: func(t *testing.T, c *server.Config) {
-				require.Equal(t, keymanager.ECP256, c.CAKeyType)
+				require.Equal(t, keymanager.ECP384, c.CAKeyType)
 				require.Equal(t, keymanager.RSA4096, c.JWTKeyType)
 			},
 		},
@@ -1514,7 +1514,7 @@ func TestNewServerConfig(t *testing.T) {
 				c.Server.JWTKeyType = "ec-p256"
 			},
 			test: func(t *testing.T, c *server.Config) {
-				require.Equal(t, keymanager.ECP256, c.CAKeyType)
+				require.Equal(t, keymanager.ECP384, c.CAKeyType)
 				require.Equal(t, keymanager.ECP256, c.JWTKeyType)
 			},
 		},
@@ -1524,7 +1524,7 @@ func TestNewServerConfig(t *testing.T) {
 				c.Server.JWTKeyType = "ec-p384"
 			},
 			test: func(t *testing.T, c *server.Config) {
-				require.Equal(t, keymanager.ECP256, c.CAKeyType)
+				require.Equal(t, keymanager.ECP384, c.CAKeyType)
 				require.Equal(t, keymanager.ECP384, c.JWTKeyType)
 			},
 		},

@@ -35,7 +35,7 @@ func NewMintCommand() cli.Command {
 func newMintCommand(env *commoncli.Env, generateKey generateKeyFunc) cli.Command {
 	if generateKey == nil {
 		generateKey = func() (crypto.Signer, error) {
-			return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		}
 	}
 	return serverutil.AdaptCommand(env, &mintCommand{
