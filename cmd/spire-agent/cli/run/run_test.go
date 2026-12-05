@@ -18,6 +18,7 @@ import (
 	agentbroker "github.com/spiffe/spire/pkg/agent/broker"
 	"github.com/spiffe/spire/pkg/agent/client"
 	"github.com/spiffe/spire/pkg/agent/manager"
+	"github.com/spiffe/spire/pkg/agent/plugin/keymanager"
 	"github.com/spiffe/spire/pkg/agent/workloadkey"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/log"
@@ -1091,6 +1092,33 @@ func TestNewAgentConfig(t *testing.T) {
 				c.Agent.TrustBundleURL = "http://localhost/trustbundle?spire-test=foo"
 				c.Agent.TrustBundleUnixSocket = "foo.bar"
 				c.Agent.InsecureBootstrap = false
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "agent_svid_key_type is not set",
+			input: func(c *Config) {
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, keymanager.ECP256, c.SVIDKeyType)
+			},
+		},
+		{
+			msg: "agent_svid_key_type is set",
+			input: func(c *Config) {
+				c.Agent.AgentSVIDKeyType = "rsa-4096"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, keymanager.RSA4096, c.SVIDKeyType)
+			},
+		},
+		{
+			msg:         "agent_svid_key_type invalid value",
+			expectError: true,
+			input: func(c *Config) {
+				c.Agent.AgentSVIDKeyType = "not a key"
 			},
 			test: func(t *testing.T, c *agent.Config) {
 				require.Nil(t, c)
