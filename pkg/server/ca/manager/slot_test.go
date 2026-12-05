@@ -60,6 +60,24 @@ func TestX509CASlotShouldPrepareNext(t *testing.T) {
 	require.True(t, slot.ShouldPrepareNext(now.Add(31*time.Second)))
 }
 
+func TestX509CASlotShouldPrepareNextWithCustomWindow(t *testing.T) {
+	now := time.Now()
+	expiration := now.Add(120 * 24 * time.Hour)
+	window := 45 * 24 * time.Hour
+	slot := &x509CASlot{
+		preparationWindow: window,
+
+		issuedAt: now,
+		notAfter: expiration,
+		x509CA:   &ca.X509CA{Certificate: &x509.Certificate{NotAfter: expiration.Add(time.Hour)}},
+	}
+
+	threshold := expiration.Add(-window)
+	require.False(t, slot.ShouldPrepareNext(threshold))
+	require.True(t, slot.ShouldPrepareNext(threshold.Add(time.Second)))
+	require.False(t, slot.ShouldActivateNext(threshold.Add(time.Second)))
+}
+
 func TestX509CASlotShouldActivateNext(t *testing.T) {
 	clock := clock.NewMock()
 	now := clock.Now()

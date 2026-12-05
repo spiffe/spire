@@ -180,6 +180,12 @@ Consider all sources of requested SVID lifetimes:
 2. `agent_ttl`.
 3. TTL overrides in registration entries and TTLs requested through the SVID minting APIs.
 
+Set `x509_ca_preparation_window` to a positive Go duration less than `ca_ttl`
+to override when the server prepares its next X.509 CA. For example, `1080h`
+starts preparation when the current CA chain has less than 45 days remaining.
+By default, preparation starts when half of the current CA's usable lifetime
+remains, capped at 30 days. This setting controls X.509 CA preparation only.
+
 When an UpstreamAuthority plugin is configured, `ca_ttl` is the _requested_ X.509 CA lifetime. The _usable_ lifetime depends on how the upstream authority manages certificate lifetimes and rotation; so ensure that it can issue CAs for the requested lifetime on each renewal.
 
 For nested SPIRE deployments, apply the rotation relationship at each hop as described in [the UpstreamAuthority "spire" documentation](/doc/plugin_server_upstreamauthority_spire.md#ca-lifetimes).
