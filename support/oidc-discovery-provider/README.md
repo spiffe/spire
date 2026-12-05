@@ -10,6 +10,7 @@ It provides the following endpoints:
 |-------|-------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
 | `GET` | `/.well-known/openid-configuration` | Returns the OIDC discovery document                                                                                     |
 | `GET` | `/keys`                             | Returns the JWKS for JWT validation                                                                                     |
+| `GET` | `/spiffe/bundle`                    | Returns the full trust bundle in the SPIFFE bundle format. (disabled by default)                                        |
 | `GET` | `/ready`                            | Returns http.OK (200) as soon as requests can be served. (disabled by default)                                          |
 | `GET` | `/live`                             | Returns http.OK (200) as soon as a keyset is available, otherwise http.InternalServerError (500). (disabled by default) |
 
@@ -18,6 +19,42 @@ the OIDC discovery document served at `/instance/1/.well-known/openid-configurat
 
 The provider by default relies on ACME to obtain TLS certificates that it uses to
 serve the documents securely.
+
+## The `/spiffe/bundle` endpoint
+
+The endpoint is disabled by default. It is enabled by setting the
+`enable_spiffe_bundle_endpoint` option to `true`.
+
+Where `/keys` returns a plain JWKS containing only the JWT authorities, `/spiffe/bundle`
+returns the complete trust bundle in the [SPIFFE bundle format](https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE_Trust_Domain_and_Bundle.md#4-spiffe-bundle-format):
+both the X.509 and the JWT authorities, each tagged with its SPIFFE `use`, along with
+`spiffe_refresh_hint` and `spiffe_sequence`. This is the same document a SPIRE Server
+serves from its own federation bundle endpoint, so the endpoint can be used directly
+as a `bundle_endpoint_url` by a SPIRE Server federating with this trust domain:
+
+```hcl
+federation {
+    federates_with "domain.test" {
+        bundle_endpoint_url = "https://mypublicdomain.test/spiffe/bundle"
+        bundle_endpoint_profile "https_web" {}
+    }
+}
+```
+
+When enabled, the endpoint honors `server_path_prefix` like the others. The
+`set_key_use` option does not apply to it, since the `use` parameter carries SPIFFE
+meaning here. When it is not enabled, requests for it are answered with
+http.NotFound (404), and the configured source only retrieves the JWT authorities,
+as it does for the `/keys` endpoint.
+
+The refresh hint served is the one provided by the configured source, if any. The
+`server_api` and `file` sources convey a refresh hint and a sequence number; the
+`workload_api` source conveys neither, in which case the refresh hint is derived from
+the lifetime of the X.509 authorities.
+
+The endpoint returns http.NotImplemented (501) when the trust bundle contains no
+authorities at all, and http.InternalServerError (500) when the source has not yet
+made a trust bundle available.
 
 ## Configuration
 
@@ -34,30 +71,31 @@ The provider has the following command line flags:
 The configuration file is **required** by the provider. It contains
 [HCL](https://github.com/hashicorp/hcl) encoded configurables.
 
-| Key                     | Type    | Required?          | Description                                                                                    | Default  |
-| ----------------------- | ------- | ------------------ | ---------------------------------------------------------------------------------------------- | -------- |
-| `serving_cert_source`   | section | required\[1\]      | Provides the [serving certificate source](#serving-certificate-source-section) configuration.  |          |
-| `acme`                  | section | required[1]        | Provides the ACME configuration. Deprecated, use `serving_cert_source "acme"` instead.         |          |
-| `serving_cert_file`     | section | required\[1\]\[4\] | Serving certificate configuration. Deprecated, use `serving_cert_source "cert_file"` instead.  |          |
-| `allow_insecure_scheme` | bool    | optional\[3\]      | Serves OIDC configuration response with HTTP url. A warning is logged at startup when enabled. | `false`  |
-| `domains`               | strings | required           | One or more domains the provider is being served from.                                         |          |
-| `experimental`          | section | optional           | The experimental options that are subject to change or removal.                                |          |
-| `insecure_addr`         | string  | optional\[3\]      | Exposes the service on http.                                                                   |          |
-| `set_key_use`           | bool    | optional           | If true, the `use` parameter on JWKs will be set to `sig`.                                     | `false`  |
-| `listen_socket_path`    | string  | required\[1\]\[3\] | Path on disk to listen with a Unix Domain Socket. Unix platforms only.                         |          |
-| `log_format`            | string  | optional           | Format of the logs (either `"TEXT"` or `"JSON"`)                                               | `""`     |
-| `log_level`             | string  | required           | Log level (one of `"error"`,`"warn"`,`"info"`,`"debug"`)                                       | `"info"` |
-| `log_path`              | string  | optional           | Path on disk to write the log.                                                                 |          |
-| `log_file_rotation`     | section | optional           | Rotates `log_path` in process. Requires `log_path`. Disabled unless configured.                |          |
-| `log_requests`          | bool    | optional           | If true, all HTTP requests are logged at the debug level                                       | `false`  |
-| `server_api`            | section | required\[2\]      | Provides SPIRE Server API details.                                                             |          |
-| `workload_api`          | section | required\[2\]      | Provides Workload API details.                                                                 |          |
-| `file`                  | section | required\[2\]      | Provides File details.                                                                         |          |
-| `health_checks`         | section | optional           | Enable and configure health check endpoints                                                    |          |
-| `jwt_issuer`            | string  | optional           | Specifies the issuer for the OIDC provider configuration request                               |          |
-| `jwks_uri`              | string  | optional           | Specifies the JWKS URI returned in the discovery document                                      |          |
-| `server_path_prefix`    | string  | optional           | If specified, all endpoints listened to will be prefixed by this value                         | `"/"`    |
-| `tls_config`            | section | optional           | TLS config for terminating HTTPS listeners (disk certificate, ACME and Workload API modes).    |          |
+| Key                             | Type    | Required?          | Description                                                                                    | Default  |
+| ------------------------------- | ------- | ------------------ | ---------------------------------------------------------------------------------------------- | -------- |
+| `serving_cert_source`           | section | required\[1\]      | Provides the [serving certificate source](#serving-certificate-source-section) configuration.  |          |
+| `acme`                          | section | required[1]        | Provides the ACME configuration. Deprecated, use `serving_cert_source "acme"` instead.         |          |
+| `serving_cert_file`             | section | required\[1\]\[4\] | Serving certificate configuration. Deprecated, use `serving_cert_source "cert_file"` instead.  |          |
+| `allow_insecure_scheme`         | bool    | optional\[3\]      | Serves OIDC configuration response with HTTP url. A warning is logged at startup when enabled. | `false`  |
+| `domains`                       | strings | required           | One or more domains the provider is being served from.                                         |          |
+| `enable_spiffe_bundle_endpoint` | bool    | optional           | If true, the full trust bundle is served in the SPIFFE bundle format at `/spiffe/bundle`.      | `false`  |
+| `experimental`                  | section | optional           | The experimental options that are subject to change or removal.                                |          |
+| `insecure_addr`                 | string  | optional\[3\]      | Exposes the service on http.                                                                   |          |
+| `set_key_use`                   | bool    | optional           | If true, the `use` parameter on JWKs will be set to `sig`.                                     | `false`  |
+| `listen_socket_path`            | string  | required\[1\]\[3\] | Path on disk to listen with a Unix Domain Socket. Unix platforms only.                         |          |
+| `log_format`                    | string  | optional           | Format of the logs (either `"TEXT"` or `"JSON"`)                                               | `""`     |
+| `log_level`                     | string  | required           | Log level (one of `"error"`,`"warn"`,`"info"`,`"debug"`)                                       | `"info"` |
+| `log_path`                      | string  | optional           | Path on disk to write the log.                                                                 |          |
+| `log_file_rotation`             | section | optional           | Rotates `log_path` in process. Requires `log_path`. Disabled unless configured.                |          |
+| `log_requests`                  | bool    | optional           | If true, all HTTP requests are logged at the debug level                                       | `false`  |
+| `server_api`                    | section | required\[2\]      | Provides SPIRE Server API details.                                                             |          |
+| `workload_api`                  | section | required\[2\]      | Provides Workload API details.                                                                 |          |
+| `file`                          | section | required\[2\]      | Provides File details.                                                                         |          |
+| `health_checks`                 | section | optional           | Enable and configure health check endpoints                                                    |          |
+| `jwt_issuer`                    | string  | optional           | Specifies the issuer for the OIDC provider configuration request                               |          |
+| `jwks_uri`                      | string  | optional           | Specifies the JWKS URI returned in the discovery document                                      |          |
+| `server_path_prefix`            | string  | optional           | If specified, all endpoints listened to will be prefixed by this value                         | `"/"`    |
+| `tls_config`                    | section | optional           | TLS config for terminating HTTPS listeners (disk certificate, ACME and Workload API modes).    |          |
 
 | experimental             | Type   | Required?          | Description                                          | Default |
 |--------------------------|--------|--------------------|------------------------------------------------------|---------|

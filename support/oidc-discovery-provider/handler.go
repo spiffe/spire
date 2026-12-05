@@ -11,6 +11,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/gorilla/handlers"
 	"github.com/sirupsen/logrus"
+	"github.com/spiffe/spire/pkg/common/bundleutil"
 	"github.com/spiffe/spire/pkg/common/cryptoutil"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 )
@@ -28,11 +29,12 @@ type Handler struct {
 	jwtIssuer           *url.URL
 	jwksURI             *url.URL
 	serverPathPrefix    string
+	spiffeBundleEnabled bool
 
 	http.Handler
 }
 
-func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSource, allowInsecureScheme, setKeyUse bool, jwtIssuer, jwksURI *url.URL, serverPathPrefix string) (*Handler, error) {
+func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSource, allowInsecureScheme, setKeyUse bool, jwtIssuer, jwksURI *url.URL, serverPathPrefix string, spiffeBundleEnabled bool) (*Handler, error) {
 	if serverPathPrefix == "" {
 		serverPathPrefix = "/"
 	}
@@ -45,6 +47,7 @@ func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSo
 		jwtIssuer:           jwtIssuer,
 		jwksURI:             jwksURI,
 		serverPathPrefix:    serverPathPrefix,
+		spiffeBundleEnabled: spiffeBundleEnabled,
 	}
 
 	mux := http.NewServeMux()
@@ -59,6 +62,16 @@ func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSo
 
 	mux.Handle(wkPath, handlers.ProxyHeaders(http.HandlerFunc(h.serveWellKnown)))
 	mux.Handle(jwksPath, http.HandlerFunc(h.serveKeys))
+
+	// The SPIFFE bundle endpoint is opt-in. When it is not enabled the path
+	// is not registered at all, so requests for it are answered with a 404.
+	if spiffeBundleEnabled {
+		spiffeBundlePath, err := url.JoinPath(serverPathPrefix, "/spiffe/bundle")
+		if err != nil {
+			return nil, err
+		}
+		mux.Handle(spiffeBundlePath, http.HandlerFunc(h.serveSPIFFEBundle))
+	}
 
 	h.Handler = mux
 	return h, nil
@@ -188,6 +201,45 @@ func (h *Handler) serveKeys(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	http.ServeContent(w, r, "keys", modTime, bytes.NewReader(jwksBytes))
+}
+
+// serveSPIFFEBundle serves the full trust bundle in the SPIFFE bundle format,
+// i.e. both the X.509 and JWT authorities, tagged with their SPIFFE use.
+// Unlike the keys endpoint, the document is suitable for consumption by a
+// SPIRE Server configured to federate with this trust domain.
+func (h *Handler) serveSPIFFEBundle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	bundle, modTime, ok := h.source.FetchBundle()
+	if !ok {
+		http.Error(w, "document not available", http.StatusInternalServerError)
+		return
+	}
+
+	if bundle.Empty() {
+		http.Error(w, "no keys available in this service", http.StatusNotImplemented)
+		return
+	}
+
+	// The refresh hint conveyed by the source is used when it provides one,
+	// otherwise it is derived from the lifetime of the X.509 authorities.
+	bundleBytes, err := bundleutil.Marshal(bundle, bundleutil.OverrideRefreshHint(bundleutil.CalculateRefreshHint(bundle)))
+	if err != nil {
+		http.Error(w, "failed to marshal bundle", http.StatusInternalServerError)
+		return
+	}
+
+	// Disable caching
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+
+	w.Header().Set("Content-Type", "application/json")
+	http.ServeContent(w, r, "bundle", modTime, bytes.NewReader(bundleBytes))
 }
 
 func (h *Handler) verifyHost(host string) error {
