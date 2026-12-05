@@ -1,0 +1,38 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-workload
+  namespace: spire
+  labels:
+    app: example-workload
+spec:
+  selector:
+    matchLabels:
+      app: example-workload
+  template:
+    metadata:
+      namespace: spire
+      labels:
+        app: example-workload
+        spire-workload: example-workload
+    spec:
+      runtimeClassName: gvisor
+      # A non-root workload: the gofer that connects on its behalf runs as root
+      # on the host, so the caller's UID differs from the /proc owner.
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: example-workload
+          image: spire-agent:latest-local
+          command: ["/opt/spire/bin/spire-agent", "api", "watch"]
+          args: ["-socketPath", "/tmp/spire-agent/public/api.sock"]
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /tmp/spire-agent/public
+              readOnly: true
+      volumes:
+        - name: spire-agent-socket
+          hostPath:
+            path: /run/spire/agent-sockets
+            type: Directory
