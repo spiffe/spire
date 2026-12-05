@@ -62,6 +62,7 @@ type Rotator struct {
 	x509CARenewalFor        time.Time
 	x509CARenewalRetryDelay time.Duration
 	x509CARenewalRetryAt    time.Time
+	x509CAFallbackFor       time.Time
 
 	// For keeping track of number of failed rotations since the last fully
 	// successful rotation cycle.
@@ -83,7 +84,21 @@ func NewRotator(c Config) *Rotator {
 }
 
 func (r *Rotator) Initialize(ctx context.Context) error {
-	return r.rotate(ctx)
+	x509CAErr, jwtKeyErr, witKeyErr := r.rotate(ctx)
+
+	// Failures are logged by rotate and Run() will keep retrying. Only fail
+	// startup for an authority that failed and has no usable current value to
+	// serve with. Disabled JWT and WIT profiles never return an error.
+	x509CA := r.c.Manager.GetCurrentX509CASlot()
+	switch {
+	case x509CAErr != nil && (x509CA.IsEmpty() || !x509CA.NotAfter().After(r.c.Clock.Now())):
+		return x509CAErr
+	case jwtKeyErr != nil && r.c.Manager.GetCurrentJWTKeySlot().IsEmpty():
+		return jwtKeyErr
+	case witKeyErr != nil && r.c.Manager.GetCurrentWITKeySlot().IsEmpty():
+		return witKeyErr
+	}
+	return nil
 }
 
 func (r *Rotator) Run(ctx context.Context) error {
@@ -125,18 +140,17 @@ func (r *Rotator) rotateEvery(ctx context.Context, interval time.Duration) error
 		select {
 		case <-ticker.C:
 			// rotate() errors are logged by rotate() and shouldn't cause the
-			// manager run task to bail so ignore them here. The error returned
-			// by rotate is used by the unit tests, so we need to keep it for
-			// now.
-			_ = r.rotate(ctx)
+			// manager run task to bail so ignore them here. The errors
+			// returned by rotate are used by Initialize and the unit tests.
+			_, _, _ = r.rotate(ctx)
 		case <-ctx.Done():
 			return nil
 		}
 	}
 }
 
-func (r *Rotator) rotate(ctx context.Context) error {
-	x509CAErr := r.rotateX509CA(ctx)
+func (r *Rotator) rotate(ctx context.Context) (x509CAErr, jwtKeyErr, witKeyErr error) {
+	x509CAErr = r.rotateX509CA(ctx)
 	if x509CAErr != nil {
 		atomic.AddUint64(&r.failedRotationNum, 1)
 		r.c.Log.WithError(x509CAErr).Error("Unable to rotate X509 CA")
@@ -144,30 +158,29 @@ func (r *Rotator) rotate(ctx context.Context) error {
 			// Preparation of the X509 CA failed, and there is no active X509
 			// authority. We will be unable to store the JWT authority, so we
 			// don't try to rotate the JWT key in this case.
-			return x509CAErr
+			return x509CAErr, nil, nil
 		}
 	}
 
-	jwtKeyErr := r.rotateJWTKey(ctx)
+	jwtKeyErr = r.rotateJWTKey(ctx)
 	if jwtKeyErr != nil {
 		atomic.AddUint64(&r.failedRotationNum, 1)
 		r.c.Log.WithError(jwtKeyErr).Error("Unable to rotate JWT key")
 	}
 
-	witKeyErr := r.rotateWITKey(ctx)
+	witKeyErr = r.rotateWITKey(ctx)
 	if witKeyErr != nil {
 		atomic.AddUint64(&r.failedRotationNum, 1)
 		r.c.Log.WithError(witKeyErr).Error("Unable to rotate WIT key")
 	}
 
-	err := errors.Join(x509CAErr, jwtKeyErr, witKeyErr)
-	if err == nil {
+	if x509CAErr == nil && jwtKeyErr == nil && witKeyErr == nil {
 		// All keys are rotated at this time, so we can reset any failed
 		// rotation count.
 		atomic.StoreUint64(&r.failedRotationNum, 0)
 	}
 
-	return err
+	return x509CAErr, jwtKeyErr, witKeyErr
 }
 
 func (r *Rotator) rotateJWTKey(ctx context.Context) error {
@@ -244,7 +257,7 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 	// if there is no next keypair set and the current is within the
 	// preparation threshold, generate one.
 	if r.c.Manager.GetNextX509CASlot().IsEmpty() && currentX509CA.ShouldPrepareNext(now) {
-		if err := r.c.Manager.PrepareX509CA(ctx); err != nil {
+		if err := r.prepareNextX509CA(ctx, currentX509CA); err != nil {
 			return err
 		}
 	}
@@ -262,7 +275,7 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 			return nil
 		}
 
-		if err := r.c.Manager.PrepareX509CA(ctx); err != nil {
+		if err := r.prepareNextX509CA(ctx, currentX509CA); err != nil {
 			return err
 		}
 		nextX509CA = r.c.Manager.GetNextX509CASlot()
@@ -273,6 +286,10 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 			return r.c.Manager.RotateX509CA(ctx)
 		}
 
+		// The prepared CA does not extend the current one, so the current CA
+		// keeps serving.
+		r.activateCurrentX509CA(ctx, currentX509CA)
+
 		if r.x509CARenewalRetryDelay == 0 {
 			r.x509CARenewalRetryDelay = x509CARenewalRetryDelay(now, currentX509CA.NotAfter())
 		}
@@ -280,6 +297,28 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (r *Rotator) prepareNextX509CA(ctx context.Context, current manager.Slot) error {
+	err := r.c.Manager.PrepareX509CA(ctx)
+	if err != nil {
+		r.activateCurrentX509CA(ctx, current)
+	}
+	return err
+}
+
+// activateCurrentX509CA activates the current CA (once per CA expiry) when it
+// is inside its activation window and no next CA is taking over. The manager
+// does not activate a CA loaded from the journal in that window, since it
+// expects the next CA to take over, so without this the server could not issue
+// while the current CA is still valid.
+func (r *Rotator) activateCurrentX509CA(ctx context.Context, current manager.Slot) {
+	now := r.c.Clock.Now()
+	if current.ShouldActivateNext(now) && current.NotAfter().After(now) &&
+		!r.x509CAFallbackFor.Equal(current.NotAfter()) {
+		r.x509CAFallbackFor = current.NotAfter()
+		r.c.Manager.ActivateX509CA(ctx)
+	}
 }
 
 func x509CARenewalRetryDelay(now, expiration time.Time) time.Duration {

@@ -91,13 +91,13 @@ func TestHealthCheckRecoversAfterSuccessfulRotation(t *testing.T) {
 	// succeeding, which must not clear the failure count.
 	test.fakeCAManager.prepareJWTKeyErr = errors.New("oh no")
 	for range failedRotationThreshold + 1 {
-		require.EqualError(t, test.rotator.rotate(ctx), "oh no")
+		require.EqualError(t, errors.Join(test.rotator.rotate(ctx)), "oh no")
 	}
 	require.Equal(t, uint64(failedRotationThreshold+1), test.rotator.failedRotationResult())
 	require.Equal(t, unhealthy, test.healthChecker.RunChecks())
 
 	test.fakeCAManager.prepareJWTKeyErr = nil
-	require.NoError(t, test.rotator.rotate(ctx))
+	require.NoError(t, errors.Join(test.rotator.rotate(ctx)))
 
 	require.Zero(t, test.rotator.failedRotationResult())
 	require.Equal(t, healthy, test.healthChecker.RunChecks())
@@ -154,27 +154,6 @@ func TestInitialize(t *testing.T) {
 			expectCurrentX509CAID: "x509-a",
 			expectCurrentWITKeyID: "wit-a",
 			moveToPrepare:         true,
-		},
-		{
-			name:             "failed to prepare next X509CA",
-			hasCurrent:       true,
-			expectError:      "oh no",
-			prepareX509CAErr: errors.New("oh no"),
-			moveToPrepare:    true,
-		},
-		{
-			name:             "failed to prepare next JWT Key",
-			hasCurrent:       true,
-			expectError:      "oh no",
-			prepareJWTKeyErr: errors.New("oh no"),
-			moveToPrepare:    true,
-		},
-		{
-			name:             "failed to prepare next WIT Key",
-			hasCurrent:       true,
-			expectError:      "oh no",
-			prepareWITKeyErr: errors.New("oh no"),
-			moveToPrepare:    true,
 		},
 		{
 			name:                  "activate next",
@@ -238,6 +217,97 @@ func TestInitialize(t *testing.T) {
 				require.True(t, test.fakeCAManager.nextJWTKeySlot.IsEmpty())
 				require.True(t, test.fakeCAManager.nextWITKeySlot.IsEmpty())
 			}
+		})
+	}
+}
+
+func TestInitializeWithFailedNextPreparation(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		prepareJWTKeyErr error
+		prepareX509CAErr error
+		prepareWITKeyErr error
+		disableJWTSVIDs  bool
+		disableWITSVIDs  bool
+		sameExpiry       bool
+		advance          time.Duration
+		expectError      string
+		expectX509Active bool
+	}{
+		{
+			name:             "next X509CA in preparation window",
+			prepareX509CAErr: errors.New("oh no"),
+			advance:          time.Minute + time.Second,
+		},
+		{
+			name:             "next X509CA in activation window activates current CA",
+			prepareX509CAErr: errors.New("oh no"),
+			advance:          2*time.Minute + time.Second,
+			expectX509Active: true,
+		},
+		{
+			name:             "next X509CA does not extend current CA",
+			sameExpiry:       true,
+			advance:          2*time.Minute + time.Second,
+			expectX509Active: true,
+		},
+		{
+			name:             "current X509CA expired",
+			prepareX509CAErr: errors.New("oh no"),
+			advance:          3*time.Minute + time.Second,
+			expectError:      "oh no",
+		},
+		{
+			name:             "next X509CA with JWT-SVIDs disabled",
+			prepareX509CAErr: errors.New("oh no"),
+			disableJWTSVIDs:  true,
+			advance:          time.Minute + time.Second,
+		},
+		{
+			name:             "next X509CA with WIT-SVIDs disabled",
+			prepareX509CAErr: errors.New("oh no"),
+			disableWITSVIDs:  true,
+			advance:          time.Minute + time.Second,
+		},
+		{
+			name:             "next JWT key",
+			prepareJWTKeyErr: errors.New("oh no"),
+			advance:          time.Minute + time.Second,
+		},
+		{
+			name:             "next WIT key",
+			prepareWITKeyErr: errors.New("oh no"),
+			advance:          time.Minute + time.Second,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			test := setupTest(t)
+			// Simulate a current CA loaded from the journal that the manager
+			// did not activate.
+			test.fakeCAManager.currentX509CASlot.isActive = false
+			test.fakeCAManager.prepareJWTKeyErr = tt.prepareJWTKeyErr
+			test.fakeCAManager.prepareX509CAErr = tt.prepareX509CAErr
+			test.fakeCAManager.prepareWITKeyErr = tt.prepareWITKeyErr
+			if tt.disableJWTSVIDs {
+				test.fakeCAManager.disableJWTSVIDs = true
+				test.fakeCAManager.currentJWTKeySlot = createSlot("jwt-a", test.clock.Now(), false)
+			}
+			if tt.disableWITSVIDs {
+				test.fakeCAManager.disableWITSVIDs = true
+				test.fakeCAManager.currentWITKeySlot = createSlot("wit-a", test.clock.Now(), false)
+			}
+			if tt.sameExpiry {
+				test.fakeCAManager.prepareX509CANotAfter = test.fakeCAManager.currentX509CASlot.notAfter
+			}
+			test.clock.Add(tt.advance)
+
+			err := test.rotator.Initialize(context.Background())
+			if tt.expectError != "" {
+				require.EqualError(t, err, tt.expectError)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.expectX509Active, test.fakeCAManager.currentX509CASlot.isActive)
 		})
 	}
 }
@@ -591,6 +661,7 @@ type fakeCAManager struct {
 	nextJWTKeySlot    *fakeSlot
 	prepareJWTKeyErr  error
 
+	disableWITSVIDs   bool
 	currentWITKeySlot *fakeSlot
 	nextWITKeySlot    *fakeSlot
 	prepareWITKeyErr  error
@@ -682,6 +753,9 @@ func (f *fakeCAManager) GetNextJWTKeySlot() manager.Slot {
 }
 
 func (f *fakeCAManager) PrepareJWTKey(context.Context) error {
+	if f.disableJWTSVIDs {
+		return nil
+	}
 	f.cleanJWTKeyCh()
 	if f.prepareJWTKeyErr != nil {
 		return f.prepareJWTKeyErr
@@ -700,12 +774,18 @@ func (f *fakeCAManager) PrepareJWTKey(context.Context) error {
 }
 
 func (f *fakeCAManager) ActivateJWTKey(context.Context) {
+	if f.disableJWTSVIDs {
+		return
+	}
 	f.cleanJWTKeyCh()
 	f.currentJWTKeySlot.isActive = true
 	f.jwtKeyCh <- struct{}{}
 }
 
 func (f *fakeCAManager) RotateJWTKey(context.Context) {
+	if f.disableJWTSVIDs {
+		return
+	}
 	f.cleanJWTKeyCh()
 	currentID := f.currentJWTKeySlot.keyID
 
@@ -725,6 +805,9 @@ func (f *fakeCAManager) GetNextWITKeySlot() manager.Slot {
 }
 
 func (f *fakeCAManager) PrepareWITKey(context.Context) error {
+	if f.disableWITSVIDs {
+		return nil
+	}
 	f.cleanWITKeyCh()
 	if f.prepareWITKeyErr != nil {
 		return f.prepareWITKeyErr
@@ -743,12 +826,18 @@ func (f *fakeCAManager) PrepareWITKey(context.Context) error {
 }
 
 func (f *fakeCAManager) ActivateWITKey(context.Context) {
+	if f.disableWITSVIDs {
+		return
+	}
 	f.cleanWITKeyCh()
 	f.currentWITKeySlot.isActive = true
 	f.witKeyCh <- struct{}{}
 }
 
 func (f *fakeCAManager) RotateWITKey(context.Context) {
+	if f.disableWITSVIDs {
+		return
+	}
 	f.cleanWITKeyCh()
 	currentID := f.currentWITKeySlot.keyID
 
