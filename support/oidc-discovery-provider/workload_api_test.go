@@ -78,6 +78,12 @@ func TestWorkloadAPISource(t *testing.T) {
 	require.Equal(t, "KID", keySet1.Keys[0].KeyID)
 	require.Equal(t, ec256Pubkey, keySet1.Keys[0].Key)
 
+	// Unless asked to fetch the full trust bundle, the source never fetches
+	// the X.509 authorities and never makes a trust bundle available.
+	require.Zero(t, api.GetFetchX509BundlesCount())
+	_, _, ok = source.FetchBundle()
+	require.False(t, ok, "The trust bundle was not asked for but we have one somehow")
+
 	// Wait another poll interval, ensure the bundle was re-fetched and that the
 	// source reports no changes since nothing changed.
 	clock.Add(pollInterval)
@@ -130,6 +136,7 @@ func TestWorkloadAPISourceBundle(t *testing.T) {
 		TrustDomain:  td.Name(),
 		PollInterval: pollInterval,
 		Clock:        clock,
+		FetchBundle:  true,
 	})
 	require.NoError(t, err)
 	defer source.Close()

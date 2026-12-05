@@ -27,12 +27,20 @@ type ServerAPISourceConfig struct {
 	GRPCTarget   string
 	PollInterval time.Duration
 	Clock        clock.Clock
+
+	// FetchBundle, if true, has the source also fetch the X.509 authorities,
+	// refresh hint and sequence number, so that the full trust bundle is
+	// available through FetchBundle. Otherwise only the JWT authorities are
+	// fetched and FetchBundle never returns a bundle.
+	FetchBundle bool
 }
 
 type ServerAPISource struct {
 	log    logrus.FieldLogger
 	clock  clock.Clock
 	cancel context.CancelFunc
+
+	fetchBundle bool
 
 	mu           sync.RWMutex
 	wg           sync.WaitGroup
@@ -61,6 +69,8 @@ func NewServerAPISource(config ServerAPISourceConfig) (*ServerAPISource, error) 
 		log:    config.Log,
 		clock:  config.Clock,
 		cancel: cancel,
+
+		fetchBundle: config.FetchBundle,
 	}
 
 	s.wg.Go(func() {
@@ -120,13 +130,17 @@ func (s *ServerAPISource) pollOnce(ctx context.Context, client bundlev1.BundleCl
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	outputMask := &types.BundleMask{
+		JwtAuthorities: true,
+	}
+	if s.fetchBundle {
+		outputMask.X509Authorities = true
+		outputMask.RefreshHint = true
+		outputMask.SequenceNumber = true
+	}
+
 	bundle, err := client.GetBundle(ctx, &bundlev1.GetBundleRequest{
-		OutputMask: &types.BundleMask{
-			X509Authorities: true,
-			JwtAuthorities:  true,
-			RefreshHint:     true,
-			SequenceNumber:  true,
-		},
+		OutputMask: outputMask,
 	})
 	if err != nil {
 		s.log.WithError(err).Warn("Failed to fetch bundle")
@@ -162,12 +176,16 @@ func (s *ServerAPISource) parseBundle(bundle *types.Bundle) {
 		})
 	}
 
-	// Convert the bundle into the SPIFFE representation served by the
-	// all-keys endpoint. If the conversion fails, hold on to the previously
+	// Convert the bundle into the SPIFFE representation served by the SPIFFE
+	// bundle endpoint. If the conversion fails, hold on to the previously
 	// converted bundle rather than serving a partial one.
-	spiffeBundle, err := spiffeBundleFromAPIBundle(bundle)
-	if err != nil {
-		s.log.WithError(err).Warn("Failed to convert bundle into SPIFFE trust bundle")
+	var spiffeBundle *spiffebundle.Bundle
+	if s.fetchBundle {
+		var err error
+		spiffeBundle, err = spiffeBundleFromAPIBundle(bundle)
+		if err != nil {
+			s.log.WithError(err).Warn("Failed to convert bundle into SPIFFE trust bundle")
+		}
 	}
 
 	s.mu.Lock()

@@ -185,7 +185,7 @@ func TestHandlerHTTPS(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, false, testCase.setKeyUse, nil, nil, "")
+			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, false, testCase.setKeyUse, nil, nil, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -301,7 +301,7 @@ func TestHandlerHTTPInsecure(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, true, false, nil, nil, "")
+			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, true, false, nil, nil, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -484,7 +484,7 @@ func TestHandlerHTTP(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test", "xn--n38h.test"), source, false, false, nil, nil, "")
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test", "xn--n38h.test"), source, false, false, nil, nil, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -599,7 +599,7 @@ func TestHandlerProxied(t *testing.T) {
 			r.Header.Add("X-Forwarded-Scheme", "https")
 			r.Header.Add("X-Forwarded-Host", "domain.test")
 			w := httptest.NewRecorder()
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "")
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 			t.Logf("HEADERS: %q", w.Header())
@@ -765,7 +765,7 @@ func TestHandlerJWTIssuer(t *testing.T) {
 			w := httptest.NewRecorder()
 
 			u, _ := url.Parse(testCase.jwtIssuer)
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, nil, "")
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, nil, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -831,7 +831,7 @@ func TestHandlerJWTIssuerAndJWKSURI(t *testing.T) {
 
 			u, _ := url.Parse(testCase.jwtIssuer)
 			j, _ := url.Parse(testCase.jwksURI)
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, j, "")
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, j, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -998,7 +998,7 @@ func TestHandlerAdvertisedURL(t *testing.T) {
 			w := httptest.NewRecorder()
 
 			u, _ := url.Parse(testCase.jwksURI)
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, u, "")
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, u, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -1138,7 +1138,7 @@ func TestHandlerPrefix(t *testing.T) {
 			r.Header.Add("X-Forwarded-Host", "domain.test")
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, testCase.serverPathPrefix)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, testCase.serverPathPrefix, false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -1205,7 +1205,7 @@ func TestHandlerResponseHeaders(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "")
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "", false)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -1276,7 +1276,7 @@ func TestHandlerKeysDoesNotModifySourceKeySet(t *testing.T) {
 			source := new(FakeKeySetSource)
 			source.SetKeySet(jwks, time.Time{}, time.Time{})
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, testCase.setKeyUse, nil, nil, "")
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, testCase.setKeyUse, nil, nil, "", false)
 			require.NoError(t, err)
 
 			// The source hands out the same key set on every call, so
@@ -1300,7 +1300,7 @@ func TestHandlerKeysDoesNotModifySourceKeySet(t *testing.T) {
 	}
 }
 
-func TestHandlerAllKeys(t *testing.T) {
+func TestHandlerSPIFFEBundle(t *testing.T) {
 	log, _ := test.NewNullLogger()
 	log.Level = logrus.DebugLevel
 
@@ -1328,6 +1328,7 @@ func TestHandlerAllKeys(t *testing.T) {
 		method           string
 		path             string
 		serverPathPrefix string
+		disabled         bool
 		bundle           *spiffebundle.Bundle
 		setKeyUse        bool
 		code             int
@@ -1340,7 +1341,7 @@ func TestHandlerAllKeys(t *testing.T) {
 		{
 			name:   "POST not allowed",
 			method: "POST",
-			path:   "/all-keys",
+			path:   "/spiffe/bundle",
 			bundle: fullBundle,
 			code:   http.StatusMethodNotAllowed,
 			body:   "method not allowed\n",
@@ -1348,14 +1349,14 @@ func TestHandlerAllKeys(t *testing.T) {
 		{
 			name:   "no bundle available",
 			method: "GET",
-			path:   "/all-keys",
+			path:   "/spiffe/bundle",
 			code:   http.StatusInternalServerError,
 			body:   "document not available\n",
 		},
 		{
 			name:   "empty bundle",
 			method: "GET",
-			path:   "/all-keys",
+			path:   "/spiffe/bundle",
 			bundle: spiffebundle.New(td),
 			code:   http.StatusNotImplemented,
 			body:   "no keys available in this service\n",
@@ -1363,7 +1364,7 @@ func TestHandlerAllKeys(t *testing.T) {
 		{
 			name:            "X.509 and JWT authorities",
 			method:          "GET",
-			path:            "/all-keys",
+			path:            "/spiffe/bundle",
 			bundle:          fullBundle,
 			code:            http.StatusOK,
 			x509Authorities: ca.X509Authorities(),
@@ -1374,7 +1375,7 @@ func TestHandlerAllKeys(t *testing.T) {
 		{
 			name:            "X.509 authorities only, refresh hint derived",
 			method:          "GET",
-			path:            "/all-keys",
+			path:            "/spiffe/bundle",
 			bundle:          x509OnlyBundle,
 			code:            http.StatusOK,
 			x509Authorities: ca.X509Authorities(),
@@ -1384,7 +1385,7 @@ func TestHandlerAllKeys(t *testing.T) {
 		{
 			name:            "JWT authorities only, refresh hint floored",
 			method:          "GET",
-			path:            "/all-keys",
+			path:            "/spiffe/bundle",
 			bundle:          jwtOnlyBundle,
 			code:            http.StatusOK,
 			x509Authorities: []*x509.Certificate{},
@@ -1396,7 +1397,7 @@ func TestHandlerAllKeys(t *testing.T) {
 			// use here would render the document unparseable.
 			name:            "set_key_use does not affect the SPIFFE use",
 			method:          "GET",
-			path:            "/all-keys",
+			path:            "/spiffe/bundle",
 			bundle:          fullBundle,
 			setKeyUse:       true,
 			code:            http.StatusOK,
@@ -1408,7 +1409,7 @@ func TestHandlerAllKeys(t *testing.T) {
 		{
 			name:             "honors the server path prefix",
 			method:           "GET",
-			path:             "/some/issuer/path/issuer1/all-keys",
+			path:             "/some/issuer/path/issuer1/spiffe/bundle",
 			serverPathPrefix: "/some/issuer/path/issuer1",
 			bundle:           fullBundle,
 			code:             http.StatusOK,
@@ -1420,8 +1421,27 @@ func TestHandlerAllKeys(t *testing.T) {
 		{
 			name:             "not served off the prefix once one is set",
 			method:           "GET",
-			path:             "/all-keys",
+			path:             "/spiffe/bundle",
 			serverPathPrefix: "/some/issuer/path/issuer1",
+			bundle:           fullBundle,
+			code:             http.StatusNotFound,
+			body:             "404 page not found\n",
+		},
+		{
+			name:     "not served unless enabled",
+			method:   "GET",
+			path:     "/spiffe/bundle",
+			disabled: true,
+			bundle:   fullBundle,
+			code:     http.StatusNotFound,
+			body:     "404 page not found\n",
+		},
+		{
+			name:             "not served under the prefix unless enabled",
+			method:           "GET",
+			path:             "/some/issuer/path/issuer1/spiffe/bundle",
+			serverPathPrefix: "/some/issuer/path/issuer1",
+			disabled:         true,
 			bundle:           fullBundle,
 			code:             http.StatusNotFound,
 			body:             "404 page not found\n",
@@ -1436,11 +1456,14 @@ func TestHandlerAllKeys(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, testCase.setKeyUse, nil, nil, testCase.serverPathPrefix)
+			h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, testCase.setKeyUse, nil, nil, testCase.serverPathPrefix, !testCase.disabled)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
 			require.Equal(t, testCase.code, w.Code)
+			if testCase.code == http.StatusMethodNotAllowed {
+				assert.Equal(t, http.MethodGet, w.Header().Get("Allow"))
+			}
 			if testCase.code != http.StatusOK {
 				assert.Equal(t, testCase.body, w.Body.String())
 				return
@@ -1484,7 +1507,7 @@ func TestHandlerMethodNotAllowedSetsAllowHeader(t *testing.T) {
 	source := new(FakeKeySetSource)
 	now := time.Now()
 	source.SetKeySet(&jose.JSONWebKeySet{}, now, now)
-	h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, false, nil, nil, "")
+	h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, false, nil, nil, "", false)
 	require.NoError(t, err)
 
 	for _, path := range []string{"/.well-known/openid-configuration", "/keys"} {

@@ -30,6 +30,12 @@ type WorkloadAPISourceConfig struct {
 	TrustDomain  string
 	PollInterval time.Duration
 	Clock        clock.Clock
+
+	// FetchBundle, if true, has the source also fetch the X.509 authorities,
+	// so that the full trust bundle is available through FetchBundle.
+	// Otherwise only the JWT authorities are fetched and FetchBundle never
+	// returns a bundle.
+	FetchBundle bool
 }
 
 type WorkloadAPISource struct {
@@ -37,6 +43,7 @@ type WorkloadAPISource struct {
 	clock       clock.Clock
 	trustDomain spiffeid.TrustDomain
 	cancel      context.CancelFunc
+	fetchBundle bool
 
 	mu           sync.RWMutex
 	wg           sync.WaitGroup
@@ -79,6 +86,7 @@ func NewWorkloadAPISource(config WorkloadAPISourceConfig) (*WorkloadAPISource, e
 		clock:       config.Clock,
 		cancel:      cancel,
 		trustDomain: trustDomain,
+		fetchBundle: config.FetchBundle,
 	}
 
 	s.wg.Go(func() {
@@ -152,7 +160,11 @@ func (s *WorkloadAPISource) pollOnce(ctx context.Context, client *workloadapi.Cl
 		s.mu.Unlock()
 	}
 
-	// The X.509 authorities are only needed by the all-keys endpoint, so
+	if !s.fetchBundle {
+		return
+	}
+
+	// The X.509 authorities are only needed by the SPIFFE bundle endpoint, so
 	// failing to fetch them must not impact the JWKS served by the keys
 	// endpoint. Keep serving the previously fetched trust bundle instead.
 	x509Bundles, err := client.FetchX509Bundles(ctx)
@@ -171,7 +183,7 @@ func (s *WorkloadAPISource) pollOnce(ctx context.Context, client *workloadapi.Cl
 }
 
 // setBundle combines the JWT and X.509 authorities fetched from the Workload
-// API into the SPIFFE trust bundle served by the all-keys endpoint. The
+// API into the SPIFFE trust bundle served by the SPIFFE bundle endpoint. The
 // Workload API conveys neither a refresh hint nor a sequence number, so both
 // are left unset and the refresh hint is derived when the bundle is served.
 func (s *WorkloadAPISource) setBundle(jwtBundle *jwtbundle.Bundle, x509Bundle *x509bundle.Bundle) {
