@@ -3018,3 +3018,80 @@ func TestNewSynchronizeBackoffJitter(t *testing.T) {
 	clk.Add(5 * time.Second)
 	require.Equal(t, 7500*time.Millisecond, b.NextBackOff())
 }
+
+func TestSynchronizationSkipsMismatchedX509SVID(t *testing.T) {
+	dir := spiretest.TempDir(t)
+	km := fakeagentkeymanager.New(t, dir)
+
+	clk := clock.NewMock(t)
+	oldEntry := &common.RegistrationEntry{
+		EntryId:        "entry-1",
+		SpiffeId:       "spiffe://example.org/old",
+		Selectors:      []*common.Selector{{Type: "unix", Value: "uid:1000"}},
+		RevisionNumber: 1,
+	}
+	newEntry := &common.RegistrationEntry{
+		EntryId:        "entry-1",
+		SpiffeId:       "spiffe://example.org/new",
+		Selectors:      []*common.Selector{{Type: "unix", Value: "uid:1000"}},
+		RevisionNumber: 2,
+	}
+
+	var batchCalls int
+	api := newMockAPI(t, &mockAPIConfig{
+		km: km,
+		getAuthorizedEntries: func(h *mockAPI, _ int32, _ *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
+			id := spiffeid.RequireFromString(newEntry.SpiffeId)
+			return &entryv1.GetAuthorizedEntriesResponse{
+				Entries: []*types.Entry{{
+					Id:             newEntry.EntryId,
+					SpiffeId:       api.ProtoFromID(id),
+					Selectors:      api.ProtoFromSelectors(newEntry.Selectors),
+					RevisionNumber: newEntry.RevisionNumber,
+				}},
+			}, nil
+		},
+		batchNewX509SVIDEntries: func(*mockAPI, int32) []*common.RegistrationEntry {
+			batchCalls++
+			if batchCalls == 1 {
+				// Simulate another SPIRE server instance that has not synced the update yet.
+				return []*common.RegistrationEntry{oldEntry}
+			}
+			return []*common.RegistrationEntry{newEntry}
+		},
+		svidTTL: 3,
+		clk:     clk,
+	})
+
+	baseSVID, baseSVIDKey := api.newSVID(joinTokenID, 1*time.Hour)
+	cat := fakeagentcatalog.New()
+	cat.SetKeyManager(km)
+
+	c := &Config{
+		ServerAddr:       api.addr,
+		SVID:             baseSVID,
+		SVIDKey:          baseSVIDKey,
+		Log:              testLogger,
+		TrustDomain:      trustDomain,
+		Storage:          openStorage(t, dir),
+		Bundle:           api.bundle,
+		Metrics:          &telemetry.Blackhole{},
+		Clk:              clk,
+		Catalog:          cat,
+		WorkloadKeyType:  workloadkey.ECP256,
+		SVIDStoreCache:   storecache.New(&storecache.Config{TrustDomain: trustDomain, Log: testLogger}),
+		RotationStrategy: rotationutil.NewRotationStrategy(0),
+	}
+
+	m := newManager(c)
+	require.NoError(t, m.Initialize(context.Background()))
+
+	// Because the returned SVID had the old SPIFFE ID, it must not be cached and the entry remains stale.
+	stale := m.x509Cache.GetStaleEntries()
+	require.Len(t, stale, 1)
+	require.Equal(t, newEntry.EntryId, stale[0].Entry.EntryId)
+
+	// Next synchronization hits a server that has converged and signs the matching SVID.
+	require.NoError(t, m.synchronize(context.Background()))
+	require.Empty(t, m.x509Cache.GetStaleEntries())
+}
