@@ -43,7 +43,9 @@ type WorkloadAPISource struct {
 	clock       clock.Clock
 	trustDomain spiffeid.TrustDomain
 	cancel      context.CancelFunc
-	fetchBundle bool
+
+	pollInterval time.Duration
+	fetchBundle  bool
 
 	mu           sync.RWMutex
 	wg           sync.WaitGroup
@@ -86,7 +88,9 @@ func NewWorkloadAPISource(config WorkloadAPISourceConfig) (*WorkloadAPISource, e
 		clock:       config.Clock,
 		cancel:      cancel,
 		trustDomain: trustDomain,
-		fetchBundle: config.FetchBundle,
+
+		pollInterval: config.PollInterval,
+		fetchBundle:  config.FetchBundle,
 	}
 
 	s.wg.Go(func() {
@@ -167,7 +171,15 @@ func (s *WorkloadAPISource) pollOnce(ctx context.Context, client *workloadapi.Cl
 	// The X.509 authorities are only needed by the SPIFFE bundle endpoint, so
 	// failing to fetch them must not impact the JWKS served by the keys
 	// endpoint. Keep serving the previously fetched trust bundle instead.
-	x509Bundles, err := client.FetchX509Bundles(ctx)
+	//
+	// The Workload API client waits for the first response on the stream
+	// without a deadline of its own. Bound the wait by the poll interval, so
+	// that a Workload API that never answers cannot hold up the polling of
+	// the JWT authorities.
+	fetchCtx, cancel := context.WithTimeout(ctx, s.pollInterval)
+	defer cancel()
+
+	x509Bundles, err := client.FetchX509Bundles(fetchCtx)
 	if err != nil {
 		s.log.WithError(err).Warn("Failed to fetch X.509 authorities from the Workload API")
 		return

@@ -203,6 +203,67 @@ func TestWorkloadAPISourceBundle(t *testing.T) {
 	require.NotZero(t, api.GetFetchX509BundlesCount())
 }
 
+func TestWorkloadAPISourceStalledX509BundleFetch(t *testing.T) {
+	// The poll interval also bounds how long a poll waits for the X.509
+	// authorities, in real time, so keep it short.
+	const pollInterval = 50 * time.Millisecond
+
+	api := &fakeWorkloadAPIServer{}
+	api.StallX509Bundles()
+
+	addr := spiretest.StartWorkloadAPI(t, api)
+	log, _ := test.NewNullLogger()
+	clock := clock.NewMock(t)
+
+	source, err := NewWorkloadAPISource(WorkloadAPISourceConfig{
+		Log:          log,
+		Addr:         addr,
+		TrustDomain:  "domain.test",
+		PollInterval: pollInterval,
+		Clock:        clock,
+		FetchBundle:  true,
+	})
+	require.NoError(t, err)
+	defer source.Close()
+
+	setJWTBundle := func(keyID string) {
+		api.SetJWTBundles(map[string][]byte{
+			"spiffe://domain.test": makeJWKS(t, &jose.JSONWebKeySet{
+				Keys: []jose.JSONWebKey{
+					{
+						KeyID: keyID,
+						Key:   ec256Pubkey,
+					},
+				},
+			}),
+		})
+	}
+
+	// The Workload API never answers the request for the X.509 authorities.
+	// The poll must give up on it rather than wait forever, so the key set
+	// keeps being refreshed on every poll.
+	setJWTBundle("KID")
+	clock.WaitForAfter(time.Minute, "failed to wait for the poll timer")
+	keySet1, _, ok := source.FetchKeySet()
+	require.True(t, ok)
+	require.Len(t, keySet1.Keys, 1)
+	require.Equal(t, "KID", keySet1.Keys[0].KeyID)
+	require.Equal(t, 1, api.GetFetchX509BundlesCount())
+
+	setJWTBundle("KID2")
+	clock.Add(pollInterval)
+	clock.WaitForAfter(time.Minute, "failed to wait for the poll timer")
+	keySet2, _, ok := source.FetchKeySet()
+	require.True(t, ok)
+	require.Len(t, keySet2.Keys, 1)
+	require.Equal(t, "KID2", keySet2.Keys[0].KeyID)
+	require.Equal(t, 2, api.GetFetchX509BundlesCount())
+
+	// No trust bundle is made available, since it could not be completed.
+	_, _, ok = source.FetchBundle()
+	require.False(t, ok, "The X.509 authorities were never returned but we have a trust bundle somehow")
+}
+
 func marshalX509Authorities(authorities []*x509.Certificate) []byte {
 	var der []byte
 	for _, authority := range authorities {
@@ -217,6 +278,7 @@ type fakeWorkloadAPIServer struct {
 	mu                    sync.Mutex
 	bundles               map[string][]byte
 	x509Bundles           map[string][]byte
+	stallX509Bundles      bool
 	fetchJWTBundlesCount  int
 	fetchX509BundlesCount int
 }
@@ -247,10 +309,29 @@ func (s *fakeWorkloadAPIServer) GetFetchX509BundlesCount() int {
 	return count
 }
 
+// StallX509Bundles has the server accept FetchX509Bundles requests without
+// ever answering them.
+func (s *fakeWorkloadAPIServer) StallX509Bundles() {
+	s.mu.Lock()
+	s.stallX509Bundles = true
+	s.mu.Unlock()
+}
+
 func (s *fakeWorkloadAPIServer) FetchX509Bundles(_ *workload.X509BundlesRequest, stream workload.SpiffeWorkloadAPI_FetchX509BundlesServer) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.fetchX509BundlesCount++
+	stall := s.stallX509Bundles
+	s.mu.Unlock()
+
+	if stall {
+		// Hold the stream open, without sending anything, until the client
+		// gives up.
+		<-stream.Context().Done()
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if s.x509Bundles == nil {
 		return status.Error(codes.NotFound, "no bundle")
