@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -28,7 +27,6 @@ import (
 type csrRequest struct {
 	EntryID              string
 	SpiffeID             string
-	DNSNames             []string
 	CurrentSVIDExpiresAt time.Time
 }
 
@@ -212,7 +210,6 @@ func (m *manager) updateX509SVIDs(ctx context.Context, log logrus.FieldLogger, c
 			csrs = append(csrs, csrRequest{
 				EntryID:              entry.Entry.EntryId,
 				SpiffeID:             entry.Entry.SpiffeId,
-				DNSNames:             entry.Entry.DnsNames,
 				CurrentSVIDExpiresAt: entry.SVIDExpiresAt,
 			})
 		}
@@ -415,14 +412,14 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 		}
 		// Another server instance may not have synced the latest entry update yet
 		// when signing the SVID; reject mismatched SVIDs so we do not cache an SVID
-		// signed for a stale entry under the updated entry record.
-		if len(chain[0].URIs) != 1 || signedSPIFFEID != expected.SpiffeID || !slices.Equal(chain[0].DNSNames, expected.DNSNames) {
+		// signed for a stale entry under the updated entry record. Only the
+		// SPIFFE ID is compared: DNS names may be altered by credential
+		// composer plugins, so they cannot be validated against the entry here.
+		if len(chain[0].URIs) != 1 || signedSPIFFEID != expected.SpiffeID {
 			m.c.Log.WithFields(logrus.Fields{
 				telemetry.RegistrationID: entryID,
 				telemetry.SPIFFEID:       expected.SpiffeID,
 				"signed_spiffe_id":       signedSPIFFEID,
-				"expected_dns_names":     expected.DNSNames,
-				"signed_dns_names":       chain[0].DNSNames,
 			}).Warn("Signed X509-SVID does not match expected registration entry; skipping cache update")
 			continue
 		}
