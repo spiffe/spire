@@ -1,12 +1,17 @@
 package api
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/spiffe/go-spiffe/v2/exp/proto/spiffe/broker"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
+	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/proto/spire/common"
+	"github.com/spiffe/spire/test/fakes/fakemetrics"
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,7 +26,7 @@ func TestReferenceMessageName(t *testing.T) {
 	// A bare message name with no prefix is returned unchanged.
 	assert.Equal(t, "spire.api.types.SelectorReference", referenceMessageName("spire.api.types.SelectorReference"))
 	assert.Equal(t, "spiffe.broker.WorkloadPIDReference", referenceMessageName("type.googleapis.com/spiffe.broker.WorkloadPIDReference"))
-	assert.Equal(t, "", referenceMessageName(""))
+	assert.Empty(t, referenceMessageName(""))
 }
 
 func TestIsSelectorReference(t *testing.T) {
@@ -36,10 +41,10 @@ func TestIsSelectorReference(t *testing.T) {
 }
 
 func TestRequiresExplicitGrant(t *testing.T) {
-	assert.True(t, requiresExplicitGrant(SelectorReferenceTypeURL))
-	assert.True(t, requiresExplicitGrant(nonCanonicalSelectorType))
-	assert.False(t, requiresExplicitGrant(k8sType))
-	assert.False(t, requiresExplicitGrant(pidType))
+	assert.True(t, RequiresExplicitGrant(SelectorReferenceTypeURL))
+	assert.True(t, RequiresExplicitGrant(nonCanonicalSelectorType))
+	assert.False(t, RequiresExplicitGrant(k8sType))
+	assert.False(t, RequiresExplicitGrant(pidType))
 }
 
 // selectorRef packs selectors into an Any as a SelectorReference.
@@ -216,4 +221,121 @@ func TestSelectorsFromSelectorReferenceDefaultsMaxSelectors(t *testing.T) {
 func TestCallerTransport(t *testing.T) {
 	assert.Equal(t, "uds", callerTransport(udsContext()))
 	assert.Equal(t, "tcp", callerTransport(tcpContext()))
+}
+
+// TestConstructValidSelectorsFromSelectorReference covers the short-circuit in
+// constructValidSelectorsFromReference: a SelectorReference is resolved by the
+// service itself and must never reach the workload attestor.
+func TestConstructValidSelectorsFromSelectorReference(t *testing.T) {
+	caller := spiffeid.RequireFromString("spiffe://example.org/broker")
+	policy := map[spiffeid.ID]SelectorAssertionPolicy{caller: {
+		AllowedSelectorTypes: map[string]struct{}{"k8s_psat": {}},
+	}}
+
+	// withTypeURL re-labels a packed SelectorReference with another type URL.
+	withTypeURL := func(ref *anypb.Any, typeURL string) *anypb.Any {
+		ref.TypeUrl = typeURL
+		return ref
+	}
+
+	// Label values are sanitized by the metrics layer.
+	assertedMetric := fakemetrics.MetricItem{
+		Type: fakemetrics.IncrCounterWithLabelsType,
+		Key:  []string{telemetry.BrokerAPI, telemetry.ReferenceResolution},
+		Val:  1,
+		Labels: []telemetry.Label{
+			{Name: telemetry.ReferenceType, Value: strings.NewReplacer(".", "_", "/", "_").Replace(SelectorReferenceTypeURL)},
+			{Name: telemetry.ResolutionMode, Value: telemetry.ResolutionModeAsserted},
+		},
+	}
+
+	for _, tt := range []struct {
+		name            string
+		policy          map[spiffeid.ID]SelectorAssertionPolicy
+		ref             *anypb.Any
+		expectCode      codes.Code
+		expectSelectors []*common.Selector
+	}{
+		{
+			name:       "canonical type URL resolves the asserted selectors",
+			policy:     policy,
+			ref:        selectorRef(t, sel("k8s_psat", "ns:default"), sel("k8s_psat", "pod-name:foo")),
+			expectCode: codes.OK,
+			expectSelectors: []*common.Selector{
+				{Type: "k8s_psat", Value: "ns:default"},
+				{Type: "k8s_psat", Value: "pod-name:foo"},
+			},
+		},
+		{
+			// anypb resolves on the message name, so a non-canonical prefix
+			// must take the same path rather than falling through to the
+			// attestor.
+			name:            "non-canonical type URL resolves the asserted selectors",
+			policy:          policy,
+			ref:             withTypeURL(selectorRef(t, sel("k8s_psat", "ns:default")), nonCanonicalSelectorType),
+			expectCode:      codes.OK,
+			expectSelectors: []*common.Selector{{Type: "k8s_psat", Value: "ns:default"}},
+		},
+		{
+			name:       "caller without a selector assertion policy is denied",
+			ref:        selectorRef(t, sel("k8s_psat", "ns:default")),
+			expectCode: codes.PermissionDenied,
+		},
+		{
+			name:       "disallowed selector type is denied",
+			policy:     policy,
+			ref:        selectorRef(t, sel("unix", "uid:0")),
+			expectCode: codes.PermissionDenied,
+		},
+		{
+			name:       "empty selector set is rejected",
+			policy:     policy,
+			ref:        selectorRef(t),
+			expectCode: codes.InvalidArgument,
+		},
+		{
+			name:       "malformed payload is rejected",
+			policy:     policy,
+			ref:        &anypb.Any{TypeUrl: SelectorReferenceTypeURL, Value: []byte{0xff, 0xff}},
+			expectCode: codes.InvalidArgument,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The attestor would hand back different selectors, or fail the
+			// test's call count, if the reference ever reached it.
+			attestor := &countingAttestor{selectors: []*common.Selector{{Type: "unix", Value: "uid:0"}}}
+			metrics := fakemetrics.New()
+			s := New(Config{
+				Attestor:                  attestor,
+				Metrics:                   metrics,
+				SelectorAssertionByCaller: tt.policy,
+			})
+			log, hook := test.NewNullLogger()
+
+			selectors, err := s.constructValidSelectorsFromReference(udsContext(), log, caller, &broker.WorkloadReference{Reference: tt.ref})
+
+			assert.Zero(t, attestor.AttestReferenceCalls(), "selector reference must not reach the workload attestor")
+
+			if tt.expectCode != codes.OK {
+				spiretest.RequireGRPCStatusHasPrefix(t, err, tt.expectCode, "")
+				assert.Nil(t, selectors)
+				assert.Empty(t, metrics.AllMetrics(), "a rejected assertion must not be counted as resolved")
+				return
+			}
+			require.NoError(t, err)
+			spiretest.RequireProtoListEqual(t, tt.expectSelectors, selectors)
+
+			// The metric label stays the canonical constant to bound
+			// cardinality; the audit log records the type URL as sent.
+			assert.Equal(t, []fakemetrics.MetricItem{assertedMetric}, metrics.AllMetrics())
+
+			entry := hook.LastEntry()
+			require.NotNil(t, entry)
+			assert.Equal(t, logrus.InfoLevel, entry.Level)
+			assert.Equal(t, "Broker asserted selectors without attestation", entry.Message)
+			assert.Equal(t, tt.ref.GetTypeUrl(), entry.Data[telemetry.ReferenceType])
+			assert.Equal(t, len(tt.expectSelectors), entry.Data["selector_count"])
+			assert.Equal(t, "uds", entry.Data["transport"])
+		})
+	}
 }

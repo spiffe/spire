@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/exp/proto/spiffe/broker"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -282,13 +283,29 @@ func TestAuthorizeReferenceType(t *testing.T) {
 				AllowedReferenceTypesByCaller: tt.byCaller,
 				SelectorAssertionByCaller:     tt.selByCaller,
 			})
-			err := s.authorizeReferenceType(tt.ctx, tt.caller, tt.ref)
+			log, hook := test.NewNullLogger()
+			err := s.authorizeReferenceType(tt.ctx, log, tt.caller, tt.ref)
 			if tt.expectCode == codes.OK {
 				require.NoError(t, err)
+				assert.Empty(t, hook.AllEntries())
 				return
 			}
 			require.Error(t, err)
 			assert.Equal(t, tt.expectCode, status.Code(err))
+
+			// The status only reaches the broker. Every denial must also leave
+			// a record for the agent operator, naming what was refused and over
+			// which transport.
+			if tt.expectCode != codes.PermissionDenied {
+				assert.Empty(t, hook.AllEntries())
+				return
+			}
+			entries := hook.AllEntries()
+			require.Len(t, entries, 1)
+			assert.Equal(t, logrus.ErrorLevel, entries[0].Level)
+			assert.Contains(t, entries[0].Message, "Permission denied")
+			assert.Equal(t, tt.ref.GetTypeUrl(), entries[0].Data[telemetry.ReferenceType])
+			assert.Equal(t, callerTransport(tt.ctx), entries[0].Data["transport"])
 		})
 	}
 }
@@ -1277,4 +1294,164 @@ func (s *fakeJWTBundlesStream) Context() context.Context { return s.ctx }
 func (s *fakeJWTBundlesStream) Send(resp *broker.SubscribeToJWTBundlesResponse) error {
 	s.sentCh <- resp
 	return nil
+}
+
+// TestAuthorizeReferenceTypeDenialLogs pins the message for each of the four
+// denial paths, so an operator can tell them apart in the agent log.
+func TestAuthorizeReferenceTypeDenialLogs(t *testing.T) {
+	caller := spiffeid.RequireFromString("spiffe://example.org/broker")
+
+	for _, tt := range []struct {
+		name            string
+		byCaller        map[spiffeid.ID]ReferenceTypePolicy
+		ctx             context.Context
+		typeURL         string
+		expectMessage   string
+		expectTransport string
+	}{
+		{
+			name: "configured caller, reference type not allowed",
+			byCaller: map[spiffeid.ID]ReferenceTypePolicy{caller: {
+				Types: map[string]ReferenceTypeAccess{k8sType: {}},
+			}},
+			ctx:             udsContext(),
+			typeURL:         SelectorReferenceTypeURL,
+			expectMessage:   "Permission denied; broker is not allowed to use this reference type",
+			expectTransport: "uds",
+		},
+		{
+			name: "configured caller, reference type not allowed over TCP",
+			byCaller: map[spiffeid.ID]ReferenceTypePolicy{caller: {
+				Types: map[string]ReferenceTypeAccess{SelectorReferenceTypeURL: {}},
+			}},
+			ctx:             tcpContext(),
+			typeURL:         SelectorReferenceTypeURL,
+			expectMessage:   "Permission denied; reference type is not allowed over TCP for this broker",
+			expectTransport: "tcp",
+		},
+		{
+			name:            "unconfigured caller attempting selector assertion",
+			ctx:             udsContext(),
+			typeURL:         nonCanonicalSelectorType,
+			expectMessage:   "Permission denied; broker has no reference type policy and this reference type requires an explicit grant",
+			expectTransport: "uds",
+		},
+		{
+			name:            "unconfigured caller over TCP",
+			ctx:             tcpContext(),
+			typeURL:         k8sType,
+			expectMessage:   "Permission denied; broker has no reference type policy and is not allowed over TCP",
+			expectTransport: "tcp",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New(Config{AllowedReferenceTypesByCaller: tt.byCaller})
+			log, hook := test.NewNullLogger()
+
+			err := s.authorizeReferenceType(tt.ctx, log, caller, ref(tt.typeURL))
+			require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+			entries := hook.AllEntries()
+			require.Len(t, entries, 1)
+			assert.Equal(t, logrus.ErrorLevel, entries[0].Level)
+			assert.Equal(t, tt.expectMessage, entries[0].Message)
+			assert.Equal(t, logrus.Fields{
+				telemetry.ReferenceType: tt.typeURL,
+				"transport":             tt.expectTransport,
+			}, entries[0].Data)
+		})
+	}
+}
+
+// TestSubscribeToX509SVIDDoesNotReattestSelectorReference checks that the
+// periodic re-attestation leaves an asserted selector stream alone: there is
+// nothing to re-attest, and re-resolving would repeat the audit log and the
+// resolution counter on every interval.
+func TestSubscribeToX509SVIDDoesNotReattestSelectorReference(t *testing.T) {
+	caller := spiffeid.RequireFromString("spiffe://example.org/broker")
+
+	trustDomain := spiffeid.RequireTrustDomainFromString("example.org")
+	ca := testca.New(t, trustDomain)
+	workloadID := spiffeid.RequireFromPath(trustDomain, "/workload")
+	workloadSVID := ca.CreateX509SVID(workloadID)
+	update := &cache.X509WorkloadUpdate{
+		Bundle: ca.Bundle(),
+		Identities: []cache.X509Identity{
+			{Entry: &common.RegistrationEntry{SpiffeId: workloadID.String()}, SVID: workloadSVID.Certificates, PrivateKey: workloadSVID.PrivateKey},
+		},
+	}
+
+	sub := &fakeCacheSubscriber{ch: make(chan *cache.X509WorkloadUpdate)}
+	mgr := &fakeManager{cacheSubscriber: sub}
+	attestor := &countingAttestor{}
+	metrics := fakemetrics.New()
+	clk := testclock.NewMock(t)
+	s := New(Config{
+		Attestor:         attestor,
+		Manager:          mgr,
+		Metrics:          metrics,
+		Clock:            clk,
+		ReattestInterval: time.Minute,
+		AllowedReferenceTypesByCaller: map[spiffeid.ID]ReferenceTypePolicy{caller: {
+			Types: map[string]ReferenceTypeAccess{SelectorReferenceTypeURL: {}},
+		}},
+		SelectorAssertionByCaller: map[spiffeid.ID]SelectorAssertionPolicy{caller: {
+			AllowedSelectorTypes: map[string]struct{}{"k8s_psat": {}},
+		}},
+	})
+
+	log, hook := test.NewNullLogger()
+	ctx, cancel := context.WithCancel(rpccontext.WithLogger(brokerCallerContext(caller), log))
+	defer cancel()
+	stream := &fakeX509SVIDStream{ctx: ctx, sentCh: make(chan *broker.SubscribeToX509SVIDResponse, 1)}
+
+	reference := selectorRef(t, sel("k8s_psat", "ns:default"))
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.SubscribeToX509SVID(&broker.SubscribeToX509SVIDRequest{
+			Reference: &broker.WorkloadReference{Reference: reference},
+		}, stream)
+	}()
+
+	// Let the re-attestation timer fire, then push an update through the
+	// stream. The stream loop handles one event at a time, so the update
+	// coming out the other side shows the loop survived the timer.
+	clk.WaitForTimer(time.Second, "waiting for re-attestation timer")
+	clk.Add(2 * time.Minute)
+
+	select {
+	case sub.ch <- update:
+	case err := <-errCh:
+		require.FailNow(t, "stream ended on re-attestation", "%v", err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "timed out feeding the stream an update")
+	}
+	select {
+	case resp := <-stream.sentCh:
+		require.Len(t, resp.Svids, 1)
+	case <-time.After(time.Second):
+		require.FailNow(t, "timed out waiting for the stream to send the update")
+	}
+
+	cancel()
+	require.NoError(t, <-errCh)
+
+	assert.Zero(t, attestor.AttestReferenceCalls())
+	assert.Len(t, mgr.subscribedSelectorsSnapshot(), 1, "stream must not resubscribe")
+
+	var resolutions int
+	for _, m := range metrics.AllMetrics() {
+		if len(m.Key) == 2 && m.Key[1] == telemetry.ReferenceResolution {
+			resolutions++
+		}
+	}
+	assert.Equal(t, 1, resolutions, "asserted resolution must be counted once per stream")
+
+	var audits int
+	for _, entry := range hook.AllEntries() {
+		if entry.Message == "Broker asserted selectors without attestation" {
+			audits++
+		}
+	}
+	assert.Equal(t, 1, audits, "asserted selectors must be audited once per stream")
 }

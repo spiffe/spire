@@ -63,7 +63,7 @@ type Config struct {
 	// each type is also allowed over TCP. A caller missing from the map has
 	// no restriction over UDS for reference types the agent can attest, but
 	// remains denied over TCP, and is always denied reference types that
-	// require an explicit grant (see requiresExplicitGrant).
+	// require an explicit grant (see RequiresExplicitGrant).
 	AllowedReferenceTypesByCaller map[spiffeid.ID]ReferenceTypePolicy
 
 	// ReattestInterval is how often workload references are re-attested while
@@ -134,7 +134,7 @@ func (p ReferenceTypePolicy) AccessFor(typeURL string) (ReferenceTypeAccess, boo
 	}
 	// The wildcard covers only reference types the agent can attest for
 	// itself. Types requiring an explicit grant are never inherited from it.
-	if p.AllowAny && !requiresExplicitGrant(typeURL) {
+	if p.AllowAny && !RequiresExplicitGrant(typeURL) {
 		return ReferenceTypeAccess{AllowOverTCP: p.AllowAnyOverTCP}, true
 	}
 	return ReferenceTypeAccess{}, false
@@ -158,23 +158,34 @@ type Service struct {
 // requests only need the type to be allowed. TCP requests additionally need
 // that same allowed type to opt in to TCP use via allow_over_tcp.
 //
-// Reference types requiring an explicit grant (see requiresExplicitGrant) are
+// Reference types requiring an explicit grant (see RequiresExplicitGrant) are
 // never granted by the "*" wildcard, and are denied outright for callers with
 // no policy at all.
-func (s *Service) authorizeReferenceType(ctx context.Context, caller spiffeid.ID, ref *anypb.Any) error {
+//
+// Every denial is logged. The gRPC status only reaches the calling broker, so
+// without this the agent operator has no record that a broker was refused a
+// reference type, in particular an attempt to assert selectors.
+func (s *Service) authorizeReferenceType(ctx context.Context, log logrus.FieldLogger, caller spiffeid.ID, ref *anypb.Any) error {
 	// Reject malformed requests before the allowlist gates so a missing or
 	// empty reference yields InvalidArgument rather than PermissionDenied.
 	if ref.GetTypeUrl() == "" {
 		return status.Error(codes.InvalidArgument, "workload reference must be provided")
 	}
 
+	log = log.WithFields(logrus.Fields{
+		telemetry.ReferenceType: ref.GetTypeUrl(),
+		"transport":             callerTransport(ctx),
+	})
+
 	policy, ok := s.allowedReferenceTypesByCaller[caller]
 	if ok {
 		access, ok := policy.AccessFor(ref.GetTypeUrl())
 		if !ok {
+			log.Error("Permission denied; broker is not allowed to use this reference type")
 			return status.Errorf(codes.PermissionDenied, "broker %q is not allowed to use reference type %q", caller, ref.GetTypeUrl())
 		}
 		if isTCPCaller(ctx) && !access.AllowOverTCP {
+			log.Error("Permission denied; reference type is not allowed over TCP for this broker")
 			return status.Errorf(codes.PermissionDenied, "reference type %q is not allowed over TCP for broker %q", ref.GetTypeUrl(), caller)
 		}
 		return nil
@@ -183,10 +194,12 @@ func (s *Service) authorizeReferenceType(ctx context.Context, caller spiffeid.ID
 	// stay permitted over UDS for backward compatibility, but types requiring
 	// an explicit grant are denied outright — an unconfigured caller must never
 	// inherit the ability to assert selectors.
-	if requiresExplicitGrant(ref.GetTypeUrl()) {
+	if RequiresExplicitGrant(ref.GetTypeUrl()) {
+		log.Error("Permission denied; broker has no reference type policy and this reference type requires an explicit grant")
 		return status.Errorf(codes.PermissionDenied, "broker %q is not allowed to use reference type %q", caller, ref.GetTypeUrl())
 	}
 	if isTCPCaller(ctx) {
+		log.Error("Permission denied; broker has no reference type policy and is not allowed over TCP")
 		return status.Errorf(codes.PermissionDenied, "reference type %q is not allowed over TCP for broker %q", ref.GetTypeUrl(), caller)
 	}
 	return nil
@@ -236,7 +249,7 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 	}
 	log = log.WithField("broker_peer", peer.String())
 
-	if err := s.authorizeReferenceType(ctx, peer, req.GetReference().GetReference()); err != nil {
+	if err := s.authorizeReferenceType(ctx, log, peer, req.GetReference().GetReference()); err != nil {
 		return err
 	}
 
@@ -336,7 +349,7 @@ func (s *Service) SubscribeToX509Bundles(req *broker.SubscribeToX509BundlesReque
 	}
 	log = log.WithField("broker_peer", peer.String())
 
-	if err := s.authorizeReferenceType(ctx, peer, req.GetReference().GetReference()); err != nil {
+	if err := s.authorizeReferenceType(ctx, log, peer, req.GetReference().GetReference()); err != nil {
 		return err
 	}
 
@@ -395,7 +408,7 @@ func (s *Service) FetchJWTSVID(ctx context.Context, req *broker.FetchJWTSVIDRequ
 	}
 	log = log.WithField("broker_peer", peer.String())
 
-	if err := s.authorizeReferenceType(ctx, peer, req.GetReference().GetReference()); err != nil {
+	if err := s.authorizeReferenceType(ctx, log, peer, req.GetReference().GetReference()); err != nil {
 		return nil, err
 	}
 
@@ -458,7 +471,7 @@ func (s *Service) SubscribeToJWTBundles(req *broker.SubscribeToJWTBundlesRequest
 	}
 	log = log.WithField("broker_peer", peer.String())
 
-	if err := s.authorizeReferenceType(ctx, peer, req.GetReference().GetReference()); err != nil {
+	if err := s.authorizeReferenceType(ctx, log, peer, req.GetReference().GetReference()); err != nil {
 		return err
 	}
 

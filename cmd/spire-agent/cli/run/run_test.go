@@ -1887,6 +1887,156 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
+			// The runtime matches SelectorReference on the protobuf message name,
+			// not the verbatim type URL, so config validation must too. A
+			// non-canonical prefix is still an explicit-grant type.
+			msg: "broker wildcard may be combined with a non-canonical selector reference",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress: "127.0.0.1:8443",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "*"},
+								{TypeURL: "example.com/spire.api.types.SelectorReference"},
+							},
+							SelectorAssertion: &brokerSelectorAssertionHCLConfig{
+								AllowedSelectorTypes: []string{"k8s_psat"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, []agentbroker.AllowedReferenceType{
+					{TypeURL: "*"},
+					{TypeURL: "example.com/spire.api.types.SelectorReference"},
+				}, c.Broker.Brokers[0].AllowedReferenceTypes)
+				require.Equal(t, &agentbroker.SelectorAssertion{
+					AllowedSelectorTypes: []string{"k8s_psat"},
+				}, c.Broker.Brokers[0].SelectorAssertion)
+			},
+		},
+		{
+			// Without this the agent would start cleanly and then deny every
+			// request from the broker at runtime.
+			msg:                "broker non-canonical selector reference requires a selector_assertion block",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.brokers[spiffe://example.org/broker]: reference type \"example.com/spire.api.types.SelectorReference\" requires a selector_assertion block",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress: "127.0.0.1:8443",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "example.com/spire.api.types.SelectorReference"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "broker non-canonical selector reference satisfies selector_assertion",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress: "127.0.0.1:8443",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "example.com/spire.api.types.SelectorReference"},
+							},
+							SelectorAssertion: &brokerSelectorAssertionHCLConfig{
+								AllowedSelectorTypes: []string{"k8s_psat"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, &agentbroker.SelectorAssertion{
+					AllowedSelectorTypes: []string{"k8s_psat"},
+				}, c.Broker.Brokers[0].SelectorAssertion)
+			},
+		},
+		{
+			// Entries are keyed by type URL, so a repeat would otherwise let the
+			// last one silently win, here flipping allow_over_tcp on.
+			msg:                "broker rejects a duplicate reference type",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.brokers[spiffe://example.org/broker].allowed_reference_types[1].type_url: duplicate reference type \"type.googleapis.com/spiffe.broker.KubernetesObjectReference\"",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress: "127.0.0.1:8443",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "type.googleapis.com/spiffe.broker.KubernetesObjectReference"},
+								{TypeURL: "type.googleapis.com/spiffe.broker.KubernetesObjectReference", AllowOverTCP: true},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "broker rejects a duplicate wildcard reference type",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.brokers[spiffe://example.org/broker].allowed_reference_types[1].type_url: duplicate reference type \"*\"",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress: "127.0.0.1:8443",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "*"},
+								{TypeURL: "*", AllowOverTCP: true},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "broker rejects a duplicate selector reference type",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.brokers[spiffe://example.org/broker].allowed_reference_types[1].type_url: duplicate reference type \"type.googleapis.com/spire.api.types.SelectorReference\"",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress: "127.0.0.1:8443",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: agentbroker.SelectorReferenceTypeURL},
+								{TypeURL: agentbroker.SelectorReferenceTypeURL, AllowOverTCP: true},
+							},
+							SelectorAssertion: &brokerSelectorAssertionHCLConfig{
+								AllowedSelectorTypes: []string{"k8s_psat"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg: "broker selector_assertion round-trips",
 			input: func(c *Config) {
 				c.Agent.Experimental.Broker = &brokerHCLConfig{

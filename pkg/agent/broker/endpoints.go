@@ -36,6 +36,14 @@ import (
 // configuration without importing the api package directly.
 const SelectorReferenceTypeURL = brokerapi.SelectorReferenceTypeURL
 
+// RequiresExplicitGrant reports whether a reference type is excluded from the
+// `"*"` wildcard and so must be named verbatim in allowed_reference_types. It
+// is the runtime's own check, re-exported so config validation cannot disagree
+// with request-time enforcement.
+func RequiresExplicitGrant(typeURL string) bool {
+	return brokerapi.RequiresExplicitGrant(typeURL)
+}
+
 type Config struct {
 	// BindAddrs are the addresses the endpoint listens on. Each may be a
 	// `*net.UnixAddr` or a `*net.TCPAddr`; the same gRPC server (and same

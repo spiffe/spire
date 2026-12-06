@@ -832,7 +832,10 @@ the other reference types:
   `SelectorReference`. This keeps an agent upgrade from silently handing the
   capability to an existing wildcard broker. The wildcard and an explicit
   `SelectorReference` entry may appear together in the same
-  `allowed_reference_types` list.
+  `allowed_reference_types` list. The agent recognizes the reference type by
+  its protobuf message name, the part of the type URL after the last `/`, in
+  both config validation and request handling, so a type URL with a
+  non-canonical prefix is held to these same rules.
 * **TCP requires an opt-in, and deserves more thought here than elsewhere.** As
   for every other reference type, TCP use is enabled by `allow_over_tcp` on the
   entry, which defaults to false, so asserted selectors are UDS-only unless you
@@ -855,7 +858,10 @@ Every accepted assertion is logged at `INFO` with the broker's SPIFFE ID, the
 transport, and the asserted selectors, and counted under the
 `broker_api.reference_resolution` metric with `resolution_mode=asserted`. The
 asserted path does not run the workload attestor, so it does not appear in the
-attestation metrics — this log and counter are how you audit it.
+attestation metrics — this log and counter are how you audit it. Because an
+asserted selector set always resolves to itself, an X.509-SVID subscription
+using it is not periodically re-attested, so the log and counter record each
+stream once.
 
 ### Transport and authentication
 
@@ -892,7 +898,8 @@ may use. The `allowed_reference_types` list is required and must contain
 at least one object. Each object requires `type_url`, the verbatim
 protobuf type URL. Set `allow_over_tcp = true` on an entry only when that
 reference type is safe over the network; it defaults to false, so UDS is
-allowed but TCP is denied. Use `type_url = "*"` to allow any reference type
+allowed but TCP is denied. A `type_url` may appear only once per broker;
+duplicates are a config error. Use `type_url = "*"` to allow any reference type
 the agent's attestor stack understands. The wildcard may only be combined
 with reference types it does not itself grant — currently just
 `SelectorReference` (see [Asserted selectors](#asserted-selectors)).
@@ -965,7 +972,9 @@ agent {
 Brokers whose ID isn't in this list are rejected at the TLS layer.
 Brokers in the list but using a reference type outside their
 `allowed_reference_types` are rejected with `PermissionDenied` at the
-gRPC layer.
+gRPC layer. Each such denial, including a reference type used over TCP
+without `allow_over_tcp`, is logged by the agent at `ERROR` with the
+broker's SPIFFE ID, the reference type, and the transport.
 
 ## Envoy SDS Support
 

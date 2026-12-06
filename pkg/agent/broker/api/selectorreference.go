@@ -45,8 +45,8 @@ var selectorReferenceMessageName = string((&types.SelectorReference{}).ProtoRefl
 // in the k8s workload attestor: that dispatch only selects behavior, whereas
 // this feeds an authorization decision.
 func referenceMessageName(typeURL string) string {
-	if i := strings.LastIndex(typeURL, "/"); i >= 0 {
-		return typeURL[i+1:]
+	if _, name, ok := strings.CutLast(typeURL, "/"); ok {
+		return name
 	}
 	return typeURL
 }
@@ -57,7 +57,7 @@ func isSelectorReference(typeURL string) bool {
 	return referenceMessageName(typeURL) == selectorReferenceMessageName
 }
 
-// requiresExplicitGrant reports whether a reference type must be named verbatim
+// RequiresExplicitGrant reports whether a reference type must be named verbatim
 // in a broker's allowed_reference_types, i.e. whether it is excluded from the
 // "*" wildcard.
 //
@@ -65,7 +65,10 @@ func isSelectorReference(typeURL string) bool {
 // SelectorReference is resolved by nothing, so inheriting it from a wildcard
 // would silently hand existing wildcard brokers a new and much stronger
 // capability on agent upgrade.
-func requiresExplicitGrant(typeURL string) bool {
+//
+// It is exported so agent config validation applies exactly the rule enforced
+// at request time, rather than a copy that can drift from it.
+func RequiresExplicitGrant(typeURL string) bool {
 	return isSelectorReference(typeURL)
 }
 
@@ -144,7 +147,7 @@ func (s *Service) selectorsFromSelectorReference(ctx context.Context, log logrus
 	// issued on the broker's word rather than on the agent's attestation, and
 	// the workload attestor metrics do not cover this path.
 	log.WithFields(logrus.Fields{
-		telemetry.ReferenceType: SelectorReferenceTypeURL,
+		telemetry.ReferenceType: ref.GetTypeUrl(),
 		telemetry.Selectors:     selectors,
 		"selector_count":        len(selectors),
 		"transport":             callerTransport(ctx),

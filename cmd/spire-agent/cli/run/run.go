@@ -299,22 +299,23 @@ func brokerReattestJitterFromHCL(in *float64) (*float64, error) {
 	return &jitter, nil
 }
 
-// brokerReferenceTypeRequiresExplicitGrant reports whether a reference type URL
-// is excluded from the `"*"` wildcard and so must be named verbatim. Kept in
-// sync with the api package's requiresExplicitGrant.
-func brokerReferenceTypeRequiresExplicitGrant(typeURL string) bool {
-	return typeURL == broker.SelectorReferenceTypeURL
-}
-
 func brokerAllowedReferenceTypesFromHCL(brokerID string, in []brokerAllowedReferenceTypeHCLEntry) ([]broker.AllowedReferenceType, error) {
 	if len(in) == 0 {
 		return nil, fmt.Errorf("experimental.broker.brokers[%s].allowed_reference_types: must list at least one reference type URL", brokerID)
 	}
 	out := make([]broker.AllowedReferenceType, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
 	for i, allowed := range in {
 		if allowed.TypeURL == "" {
 			return nil, fmt.Errorf("experimental.broker.brokers[%s].allowed_reference_types[%d].type_url: must be specified", brokerID, i)
 		}
+		// Entries are keyed by type URL downstream, so a repeated type URL
+		// would silently let the last entry win (including its
+		// allow_over_tcp). Reject it instead.
+		if _, ok := seen[allowed.TypeURL]; ok {
+			return nil, fmt.Errorf("experimental.broker.brokers[%s].allowed_reference_types[%d].type_url: duplicate reference type %q", brokerID, i, allowed.TypeURL)
+		}
+		seen[allowed.TypeURL] = struct{}{}
 		// The wildcard may only be combined with reference types it does not
 		// grant, i.e. those requiring an explicit grant.
 		if allowed.TypeURL == "*" {
@@ -322,7 +323,7 @@ func brokerAllowedReferenceTypesFromHCL(brokerID string, in []brokerAllowedRefer
 				if j == i || other.TypeURL == "*" {
 					continue
 				}
-				if !brokerReferenceTypeRequiresExplicitGrant(other.TypeURL) {
+				if !broker.RequiresExplicitGrant(other.TypeURL) {
 					return nil, fmt.Errorf("experimental.broker.brokers[%s].allowed_reference_types: wildcard \"*\" may only be combined with reference types that require an explicit grant", brokerID)
 				}
 			}
@@ -339,17 +340,21 @@ func brokerAllowedReferenceTypesFromHCL(brokerID string, in []brokerAllowedRefer
 // the broker's reference type list. The block and a selector-bearing reference
 // type are required together: one without the other is always a mistake.
 func brokerSelectorAssertionFromHCL(brokerID string, in *brokerSelectorAssertionHCLConfig, allowed []broker.AllowedReferenceType) (*broker.SelectorAssertion, error) {
-	var namesSelectorReference bool
+	// Match the way the runtime does: on the message name, not the verbatim
+	// type URL. A non-canonical prefix still resolves to a SelectorReference at
+	// request time, so it must require this block here too.
+	var selectorReferenceTypeURL string
 	for _, a := range allowed {
-		if a.TypeURL == broker.SelectorReferenceTypeURL {
-			namesSelectorReference = true
+		if broker.RequiresExplicitGrant(a.TypeURL) {
+			selectorReferenceTypeURL = a.TypeURL
 			break
 		}
 	}
+	namesSelectorReference := selectorReferenceTypeURL != ""
 
 	if in == nil {
 		if namesSelectorReference {
-			return nil, fmt.Errorf("experimental.broker.brokers[%s]: reference type %q requires a selector_assertion block", brokerID, broker.SelectorReferenceTypeURL)
+			return nil, fmt.Errorf("experimental.broker.brokers[%s]: reference type %q requires a selector_assertion block", brokerID, selectorReferenceTypeURL)
 		}
 		return nil, nil
 	}
