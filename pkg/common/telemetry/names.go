@@ -309,6 +309,10 @@ const (
 	// agent could renew it.
 	SVIDExpiredAlertCondition = "svid_expired"
 
+	// SVIDExpiringAlertCondition marks an agent SVID that is due for rotation
+	// but could not be renewed yet. The agent keeps retrying until it expires.
+	SVIDExpiringAlertCondition = "svid_expiring"
+
 	// AgentBannedAlertCondition marks an agent that was banned by the server.
 	AgentBannedAlertCondition = "agent_banned"
 

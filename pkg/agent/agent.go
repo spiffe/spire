@@ -530,7 +530,11 @@ func (a *Agent) newManager(ctx context.Context, sto storage.Storage, cat catalog
 					"time_left": a.c.RebootstrapDelay - seconds,
 				}).Info("Trust Bundle and Server don't agree, ignoring for now")
 			} else {
-				a.c.Log.Info("Trust Bundle and Server don't agree, rebootstrapping")
+				a.c.Log.WithFields(logrus.Fields{
+					telemetry.Alert:          true,
+					telemetry.AlertType:      telemetry.AgentIdentityAlertType,
+					telemetry.AlertCondition: telemetry.RebootstrapAlertCondition,
+				}).Warn("Trust Bundle and Server don't agree, rebootstrapping")
 				err = a.c.TrustBundleSources.SetForceRebootstrap()
 				if err != nil {
 					return nil, err
