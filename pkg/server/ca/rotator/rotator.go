@@ -9,6 +9,7 @@ import (
 	"github.com/andres-erbsen/clock"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/spire/pkg/common/health"
+	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/util"
 	"github.com/spiffe/spire/pkg/server/ca/manager"
 )
@@ -138,8 +139,7 @@ func (r *Rotator) rotateEvery(ctx context.Context, interval time.Duration) error
 func (r *Rotator) rotate(ctx context.Context) error {
 	x509CAErr := r.rotateX509CA(ctx)
 	if x509CAErr != nil {
-		atomic.AddUint64(&r.failedRotationNum, 1)
-		r.c.Log.WithError(x509CAErr).Error("Unable to rotate X509 CA")
+		r.rotationFailureLog(x509CAErr).Error("Unable to rotate X509 CA")
 		if r.c.Manager.GetCurrentX509CASlot().IsEmpty() {
 			// Preparation of the X509 CA failed, and there is no active X509
 			// authority. We will be unable to store the JWT authority, so we
@@ -150,14 +150,12 @@ func (r *Rotator) rotate(ctx context.Context) error {
 
 	jwtKeyErr := r.rotateJWTKey(ctx)
 	if jwtKeyErr != nil {
-		atomic.AddUint64(&r.failedRotationNum, 1)
-		r.c.Log.WithError(jwtKeyErr).Error("Unable to rotate JWT key")
+		r.rotationFailureLog(jwtKeyErr).Error("Unable to rotate JWT key")
 	}
 
 	witKeyErr := r.rotateWITKey(ctx)
 	if witKeyErr != nil {
-		atomic.AddUint64(&r.failedRotationNum, 1)
-		r.c.Log.WithError(witKeyErr).Error("Unable to rotate WIT key")
+		r.rotationFailureLog(witKeyErr).Error("Unable to rotate WIT key")
 	}
 
 	err := errors.Join(x509CAErr, jwtKeyErr, witKeyErr)
@@ -316,6 +314,23 @@ func (r *Rotator) pruneCAJournalsEvery(ctx context.Context, interval time.Durati
 			return nil
 		}
 	}
+}
+
+// rotationFailureLog counts a failed rotation and returns the entry to log it
+// with. Once failures exceed the threshold that makes the rotator unhealthy,
+// the entry is marked as a ca alert so operators can alert on persistent
+// rotation failures without paging on a single one.
+func (r *Rotator) rotationFailureLog(err error) logrus.FieldLogger {
+	failures := atomic.AddUint64(&r.failedRotationNum, 1)
+	log := r.c.Log.WithError(err)
+	if failures > failedRotationThreshold {
+		log = log.WithFields(logrus.Fields{
+			telemetry.Alert:     true,
+			telemetry.AlertType: telemetry.CAAlertType,
+			telemetry.Failures:  failures,
+		})
+	}
+	return log
 }
 
 func (r *Rotator) failedRotationResult() uint64 {
