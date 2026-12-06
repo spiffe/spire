@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/andres-erbsen/clock"
 	"github.com/sirupsen/logrus"
@@ -122,8 +123,14 @@ func (r *rotator) runRotation(ctx context.Context) error {
 			r.c.Log.WithError(err).Errorf("Could not %s", rotationError(state))
 			return err
 		case err != nil:
-			// Just log the error and wait for next rotation
-			r.c.Log.WithError(err).Errorf("Could not %s", rotationError(state))
+			// The SVID is past its rotation point but still valid, so log the
+			// error as an alert and wait for the next rotation.
+			r.c.Log.WithError(err).WithFields(logrus.Fields{
+				telemetry.Alert:          true,
+				telemetry.AlertType:      telemetry.AgentIdentityAlertType,
+				telemetry.AlertCondition: telemetry.SVIDExpiringAlertCondition,
+				telemetry.Expiration:     state.SVID[0].NotAfter.UTC().Format(time.RFC3339),
+			}).Errorf("Could not %s", rotationError(state))
 		default:
 			r.backoff.Reset()
 		}
