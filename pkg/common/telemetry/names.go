@@ -298,6 +298,10 @@ const (
 	// with the server for a while.
 	SynchronizeAlertType = "synchronize"
 
+	// CAAlertType tags alerts about the server failing to rotate its X509 CA,
+	// JWT key or WIT key repeatedly.
+	CAAlertType = "ca"
+
 	// LastSync tags the time of the last successful synchronization.
 	LastSync = "last_sync"
 

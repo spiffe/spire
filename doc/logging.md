@@ -56,6 +56,7 @@ The following alert types are currently emitted:
 | Alert type | Component | Meaning |
 | --- | --- | --- |
 | `agent_identity` | Agent | A condition affecting the agent's own identity. The `alert_condition` field names which one; see [agent identity conditions](#agent-identity-conditions). |
+| `ca` | Server | The server has failed to rotate its X509 CA, JWT key or WIT key more than 10 times since the last fully successful rotation, which is also when the CA rotator health check turns unhealthy. The record includes `failures`, the number of failed rotations so far. Earlier failures are logged without the alert fields. |
 | `deprecated_config` | Server and Agent | A deprecated configuration setting or behavior is in use. See [upgrade guidance](upgrading.md#configuration-and-behavior-compatibility). |
 | `deprecated_service` | Server and Agent | A plugin implements a deprecated service interface. See [plugin interface compatibility](upgrading.md#interface-compatibility). |
 | `federation` | Server | A problem with federation with another trust domain. The `alert_condition` field names which one; see [federation conditions](#federation-conditions). |
