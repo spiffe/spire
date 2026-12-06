@@ -1,0 +1,20 @@
+#!/bin/bash
+
+source ./key-types-helpers
+
+# Each line holds the CA, the agent SVID and the workload X509-SVID key type.
+# The previous steps only ever pair a key type with the baseline one, so these
+# configurations pair key types of different families with each other.
+MIXED_KEY_TYPES=(
+    "rsa-2048 ml-dsa-65 ec-p384"
+    "ml-dsa-44 ec-p384 rsa-4096"
+    "ec-p384 rsa-4096 ml-dsa-87"
+)
+
+for key_types in "${MIXED_KEY_TYPES[@]}"; do
+    read -r ca_key_type agent_svid_key_type workload_x509_svid_key_type <<< "${key_types}"
+
+    start-server "${ca_key_type}"
+    start-agent "${agent_svid_key_type}" "${workload_x509_svid_key_type}"
+    check-key-types "${ca_key_type}" "${agent_svid_key_type}" "${workload_x509_svid_key_type}"
+done

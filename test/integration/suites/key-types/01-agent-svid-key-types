@@ -1,0 +1,10 @@
+#!/bin/bash
+
+source ./key-types-helpers
+
+start-server "${BASELINE_KEY_TYPE}"
+
+for key_type in "${KEY_TYPES[@]}"; do
+    start-agent "${key_type}" "${BASELINE_KEY_TYPE}"
+    check-key-types "${BASELINE_KEY_TYPE}" "${key_type}" "${BASELINE_KEY_TYPE}"
+done

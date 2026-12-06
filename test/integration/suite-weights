@@ -17,6 +17,7 @@ upstream-authority-vault 150
 envoy-sds-v3 120
 envoy-sds-v3-spiffe-auth 120
 upgrade 100
+key-types 85
 agent-cli 85
 force-rotation-self-signed 80
 k8s 80
