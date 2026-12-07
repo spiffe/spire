@@ -430,8 +430,13 @@ func ParseConfig(hclConfig string) (_ *Config, err error) {
 	}
 	if c.JWKSURI != "" {
 		jwksURI, err := url.Parse(c.JWKSURI)
-		if err != nil || jwksURI.Scheme == "" || jwksURI.Host == "" {
-			return nil, fmt.Errorf("the jwks_uri setting could not be parsed: %w", err)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("the jwks_uri url could not be parsed: %w", err)
+		case jwksURI.Scheme == "":
+			return nil, errors.New("the jwks_uri url must contain a scheme")
+		case jwksURI.Host == "":
+			return nil, errors.New("the jwks_uri url must contain a host")
 		}
 	}
 	if c.JWKSURI == "" && c.JWTIssuer != "" {
