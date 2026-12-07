@@ -80,4 +80,4 @@ Records with `alert_type=federation` carry one of these `alert_condition` values
 
 | Alert condition | Meaning |
 | --- | --- |
-| `bundle_refresh_overdue` | The server failed to refresh a federated trust bundle from its bundle endpoint, and no refresh has succeeded for at least one polling interval (a quarter of the bundle's refresh hint, or five minutes when the bundle has none). The record includes `trust_domain` and `last_refresh`, the time of the last successful refresh or of when polling started. Single failures within the polling interval are logged without the alert fields. |
+| `bundle_refresh_overdue` | The server failed to refresh a federated trust bundle from its bundle endpoint, and no refresh has succeeded for at least the bundle's refresh hint (four polling attempts, or five minutes when the bundle has none). The record includes `trust_domain` and `last_refresh`, the time of the last successful refresh or of when polling started. Failures within that window are logged without the alert fields. |

@@ -254,13 +254,18 @@ func TestManagerAlertsWhenBundleRefreshOverdue(t *testing.T) {
 	)
 	mt.WaitForConfigRefresh()
 
-	// The first failure is within the polling interval, so no alert.
+	// Failures within the refresh hint are not alerts.
 	mt.WaitForBundleRefresh(nextRefresh)
 	require.Equal(t, 1, mt.UpdateCount(trustDomain))
 	mt.requireLastUpdateError(false)
+	for range attemptsPerRefreshHint - 1 {
+		mt.AdvanceTime(nextRefresh)
+		mt.WaitForBundleRefresh(nextRefresh)
+		mt.requireLastUpdateError(false)
+	}
 
-	// Once a whole polling interval has passed without a refresh, the failure
-	// is marked as an alert.
+	// Once a whole refresh hint has passed without a refresh, the failure is
+	// marked as an alert.
 	mt.AdvanceTime(nextRefresh)
 	mt.WaitForBundleRefresh(nextRefresh)
 	mt.requireLastUpdateError(true)
@@ -275,6 +280,11 @@ func TestManagerAlertsWhenBundleRefreshOverdue(t *testing.T) {
 	refreshedAt := mt.clock.Now()
 
 	updater.SetError(errors.New("OHNO"))
+	for range attemptsPerRefreshHint - 1 {
+		mt.AdvanceTime(nextRefresh)
+		mt.WaitForBundleRefresh(nextRefresh)
+		mt.requireLastUpdateError(false)
+	}
 	mt.AdvanceTime(nextRefresh)
 	mt.WaitForBundleRefresh(nextRefresh)
 	mt.requireLastUpdateError(true)

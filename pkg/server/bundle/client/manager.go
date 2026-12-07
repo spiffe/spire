@@ -350,13 +350,12 @@ func (m *Manager) runUpdateOnce(ctx context.Context, log *logrus.Entry, trustDom
 }
 
 // refreshOverdue reports whether the bundle has gone without a successful
-// refresh for longer than the interval between polls, meaning the poll that
-// was due has failed too. Without a local bundle the default refresh interval
-// is used.
+// refresh for a whole refresh hint, that is attemptsPerRefreshHint polls in a
+// row have failed. Without a local bundle the default refresh interval is used.
 func (m *Manager) refreshOverdue(localBundle *spiffebundle.Bundle, lastRefresh time.Time) bool {
 	threshold := defaultRefreshInterval
 	if localBundle != nil {
-		threshold = calculateNextUpdate(localBundle)
+		threshold = calculateNextUpdate(localBundle) * attemptsPerRefreshHint
 	}
 	return m.clock.Now().Sub(lastRefresh) >= threshold
 }
