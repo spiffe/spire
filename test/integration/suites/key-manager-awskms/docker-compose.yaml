@@ -37,6 +37,26 @@ services:
       - ./conf/server-tagged:/opt/spire/conf/server
       - emulator-home:/home/emulator:ro
     command: ["-config", "/opt/spire/conf/server/server.conf"]
+  spire-server-multi-region-east:
+    image: spire-server:latest-local
+    network_mode: "service:aws-emulator"
+    environment: *aws-environment
+    volumes:
+      - ./conf/server-multi-region:/opt/spire/conf/server:ro
+      - emulator-home:/home/emulator:ro
+      - multi-region-data:/var/lib/spire/server
+    command: ["-config", "/opt/spire/conf/server/east.conf"]
+  spire-server-multi-region-west:
+    image: spire-server:latest-local
+    network_mode: "service:aws-emulator"
+    environment:
+      <<: *aws-environment
+      AWS_REGION: us-west-2
+    volumes:
+      - ./conf/server-multi-region:/opt/spire/conf/server:ro
+      - emulator-home:/home/emulator:ro
+      - multi-region-data:/var/lib/spire/server
+    command: ["-config", "/opt/spire/conf/server/west.conf"]
   # Only used through "docker compose run", to inspect the emulator state.
   aws-cli:
     image: amazon/aws-cli:2.42.5
@@ -49,4 +69,5 @@ services:
       - emulator-home:/home/emulator:ro
 
 volumes:
+  multi-region-data:
   emulator-home:

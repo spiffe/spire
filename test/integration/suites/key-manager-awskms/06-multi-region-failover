@@ -1,0 +1,72 @@
+#!/bin/bash
+
+source ./awskms-helpers
+
+EAST=spire-server-multi-region-east
+WEST=spire-server-multi-region-west
+PRIMARY_REGION=us-east-1
+STANDBY_REGION=us-west-2
+TRUST_DOMAIN=multi-region.test
+SERVER_ID=upstream-root
+
+alias-target() {
+    aws-cli --region "$1" kms describe-key \
+        --key-id "alias/SPIRE_SERVER/${TRUST_DOMAIN//./_}/${SERVER_ID}/$2" \
+        --query KeyMetadata.KeyId --output text
+}
+
+check-alias-replicated() {
+    local key_id=$1 source_region=$2 destination_region=$3
+    local source_target destination_target
+    source_target=$(alias-target "${source_region}" "${key_id}") || return 1
+    destination_target=$(alias-target "${destination_region}" "${key_id}") || return 1
+    [ -n "${source_target}" ] && [ "${source_target}" = "${destination_target}" ]
+}
+
+check-standby-tags() {
+    local tagged_slots
+    tagged_slots=$(tagged-key-ids "${TRUST_DOMAIN}" "${SERVER_ID}" "${STANDBY_REGION}" | xargs) || return 1
+    [ "${tagged_slots}" = "JWT-Signer-A x509-CA-A" ]
+}
+
+replica-pending-deletion() {
+    local state
+    state=$(aws-cli --region "${STANDBY_REGION}" kms describe-key \
+        --key-id "$1" --query KeyMetadata.KeyState --output text) || return 1
+    [ "${state}" = "PendingDeletion" ]
+}
+
+docker-spire-server-up "${EAST}"
+check-signing "${EAST}" "${TRUST_DOMAIN}"
+
+retry check-alias-replicated JWT-Signer-A "${PRIMARY_REGION}" "${STANDBY_REGION}" \
+    || fail-now "JWT signer alias did not replicate"
+retry check-alias-replicated x509-CA-A "${PRIMARY_REGION}" "${STANDBY_REGION}" \
+    || fail-now "X.509 CA slot A alias did not replicate"
+retry check-standby-tags || fail-now "standby keys are missing their discovery tags"
+OLD_REPLICA=$(alias-target "${STANDBY_REGION}" x509-CA-A)
+
+rotate-x509-authority "${EAST}"
+retry check-alias-replicated x509-CA-B "${PRIMARY_REGION}" "${STANDBY_REGION}" \
+    || fail-now "X.509 CA slot B alias did not replicate"
+rotate-x509-authority "${EAST}"
+retry check-alias-replicated x509-CA-A "${PRIMARY_REGION}" "${STANDBY_REGION}" \
+    || fail-now "rotated X.509 CA replica alias did not move"
+retry replica-pending-deletion "${OLD_REPLICA}" \
+    || fail-now "displaced X.509 CA replica was not scheduled for deletion"
+
+BUNDLE=$(fetch-bundle "${EAST}")
+docker-stop "${EAST}"
+docker-spire-server-up "${WEST}"
+assert-equal "${BUNDLE}" "$(fetch-bundle "${WEST}")" "bundle after failover"
+check-signing "${WEST}" "${TRUST_DOMAIN}"
+
+rotate-x509-authority "${WEST}"
+retry check-alias-replicated x509-CA-B "${STANDBY_REGION}" "${PRIMARY_REGION}" \
+    || fail-now "standby's rotated X.509 CA did not replicate to the original region"
+
+BUNDLE=$(fetch-bundle "${WEST}")
+docker-stop "${WEST}"
+docker-spire-server-restart "${EAST}"
+assert-equal "${BUNDLE}" "$(fetch-bundle "${EAST}")" "bundle after failback"
+check-signing "${EAST}" "${TRUST_DOMAIN}"

@@ -34,8 +34,20 @@ Tag-based discovery (`enable_tag_based_key_discovery = true`) on a new server:
   after a SPIRE server restart
 * The keys of a rotated X509 authority are tagged and recovered after a restart
 
-The two servers use different key types, so that signing is exercised with
-EC P-256, EC P-384 and RSA 2048 keys.
+The legacy and tag-based servers use different key types, so that signing is
+exercised with EC P-256, EC P-384 and RSA 2048 keys.
+
+Multi-Region cold standby:
+
+* The primary creates keys in `us-east-1`, and the aliases and discovery tags
+  appear in `us-west-2`.
+* X.509 CA rotations move the replica alias and schedule the replaced replica
+  for deletion.
+* The standby starts in `us-west-2` with the same datastore and serves the same
+  bundle while signing with its regional keys. It then replicates a newly
+  rotated key back to `us-east-1`.
+* The original region can resume serving the same bundle and sign with the
+  replicated keys.
 
 ## The AWS Emulator
 
