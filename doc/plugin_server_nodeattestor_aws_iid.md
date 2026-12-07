@@ -24,6 +24,7 @@ this plugin resolves the agent's AWS IID-based SPIFFE ID into a set of selectors
 | `partitions`                         | Credentials for each AWS partition, to attest nodes from more than one partition [see below](#attesting-nodes-from-more-than-one-aws-partition)               |                                                       |
 | `verify_organization`                | Verify that nodes belong to a specified AWS Organization [see below](#enabling-aws-node-attestation-organization-validation)                                  |                                                       |
 | `validate_eks_cluster_membership`    | Verify that nodes belong to specified EKS clusters [see below](#enabling-aws-node-attestation-eks-cluster-validation)                                         |                                                       |
+| `agent_path_template`                | A URL path portion format of Agent's SPIFFE ID. Describe in text/template format [see below](#agent-path-template)                                            | See [below](#agent-path-template)                     |
 
 Sample configuration:
 
@@ -49,6 +50,37 @@ In the following configuration,
 ```
 
 assuming AWS IID document sent from the spire agent contains `accountId : 12345678`, the spire server will assume "arn:aws:iam::12345678:role/spire-server-delegate" role before making any AWS call for the node attestation. If `assume_role` is configured, the spire server will always assume the role even if the both the spire-server and the spire agent is deployed in the same account.
+
+## Agent Path Template
+
+Specifying the value of `agent_path_template` provides a way of customizing the format of generated SPIFFE IDs for agents. The default format is:
+
+```text
+/{{ .PluginName }}/{{ .AccountID }}/{{ .Region }}/{{ .InstanceID }}
+```
+
+The following fields are available to the template:
+
+| Field          | Description                                                                                                  |
+|----------------|--------------------------------------------------------------------------------------------------------------|
+| `.PluginName`  | The name of the plugin (`aws_iid`)                                                                           |
+| `.TrustDomain` | The name of the trust domain of the SPIRE server (e.g. `example.org`)                                        |
+| `.AccountID`   | The AWS account ID from the instance identity document                                                       |
+| `.Region`      | The AWS region from the instance identity document                                                           |
+| `.InstanceID`  | The EC2 instance ID from the instance identity document                                                      |
+| `.Tags`        | The tags of the EC2 instance, keyed by tag key (e.g. `{{ .Tags.Hostname }}` or `{{ index .Tags "my-key" }}`) |
+
+Attestation fails if the template references a tag that the instance does not have, or if the rendered path contains empty segments.
+
+For example, the following configuration issues agents a SPIFFE ID like `spiffe://example.org/spire/agent/aws_iid/production/i-0123456789abcdef0`, using the value of the instance's `Environment` tag:
+
+```hcl
+    NodeAttestor "aws_iid" {
+        plugin_data {
+            agent_path_template = "/{{ .PluginName }}/{{ .Tags.Environment }}/{{ .InstanceID }}"
+        }
+    }
+```
 
 ## Attesting nodes from more than one AWS partition
 
