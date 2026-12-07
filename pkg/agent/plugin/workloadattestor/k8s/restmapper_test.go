@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -29,7 +30,7 @@ func TestRefreshableRESTMapperRefresh(t *testing.T) {
 	require.Equal(t, 0, refreshes)
 
 	generation := mapper.generation()
-	require.NoError(t, mapper.refreshAfterMiss())
+	require.NoError(t, mapper.refreshAfterMiss(t.Context()))
 	require.NotEqual(t, generation, mapper.generation())
 	require.Equal(t, 1, refreshes)
 
@@ -50,16 +51,16 @@ func TestRefreshableRESTMapperRateLimitsRefresh(t *testing.T) {
 	mapper.now = func() time.Time { return now }
 	mapper.refreshCooldown = time.Minute
 
-	require.NoError(t, mapper.refreshAfterMiss())
+	require.NoError(t, mapper.refreshAfterMiss(t.Context()))
 	require.Equal(t, 1, refreshes)
 	generation := mapper.generation()
 
-	require.NoError(t, mapper.refreshAfterMiss())
+	require.NoError(t, mapper.refreshAfterMiss(t.Context()))
 	require.Equal(t, 1, refreshes, "refresh should be rate limited")
 	require.Equal(t, generation, mapper.generation())
 
 	now = now.Add(time.Minute)
-	require.NoError(t, mapper.refreshAfterMiss())
+	require.NoError(t, mapper.refreshAfterMiss(t.Context()))
 	require.Equal(t, 2, refreshes, "refresh should be allowed after the cooldown")
 	require.NotEqual(t, generation, mapper.generation())
 }
@@ -87,7 +88,7 @@ func TestRefreshableRESTMapperSerializesMissRefreshes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs <- mapper.refreshAfterMiss()
+			errs <- mapper.refreshAfterMiss(t.Context())
 		}()
 	}
 
@@ -107,6 +108,47 @@ func TestRefreshableRESTMapperSerializesMissRefreshes(t *testing.T) {
 	require.Equal(t, uint64(1), mapper.generation())
 }
 
+func TestRefreshableRESTMapperAbandonsRefreshOnCanceledContext(t *testing.T) {
+	mapper := newRefreshableRESTMapper(meta.NewDefaultRESTMapper(nil), func() (meta.RESTMapper, error) {
+		t.Fatal("refresh should not run with a canceled context")
+		return nil, nil
+	})
+	mapper.refreshCh <- struct{}{}
+	defer func() { <-mapper.refreshCh }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.ErrorIs(t, mapper.refreshAfterMiss(ctx), context.Canceled)
+	require.ErrorIs(t, mapper.refresh(ctx), context.Canceled)
+	require.Equal(t, uint64(0), mapper.generation())
+}
+
+func TestRefreshableRESTMapperRefreshWaitHonorsContext(t *testing.T) {
+	mapper := newRefreshableRESTMapper(meta.NewDefaultRESTMapper(nil), func() (meta.RESTMapper, error) {
+		t.Fatal("refresh should not run with a canceled context")
+		return nil, nil
+	})
+	mapper.refreshCh <- struct{}{}
+	defer func() { <-mapper.refreshCh }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errs := make(chan error, 2)
+	go func() { errs <- mapper.refreshAfterMiss(ctx) }()
+	go func() { errs <- mapper.refresh(ctx) }()
+	cancel()
+
+	for range 2 {
+		select {
+		case err := <-errs:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(10 * time.Second):
+			t.Fatal("refresh did not stop waiting after the context was canceled")
+		}
+	}
+	require.Equal(t, uint64(0), mapper.generation())
+}
+
 func TestRefreshableRESTMapperRefreshKeepsOldMapperOnFailure(t *testing.T) {
 	gvk := schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Widget"}
 	gvr := schema.GroupVersionResource{Group: gvk.Group, Version: gvk.Version, Resource: "widgets"}
@@ -119,7 +161,7 @@ func TestRefreshableRESTMapperRefreshKeepsOldMapperOnFailure(t *testing.T) {
 		return testRESTMapperFor(gvk), nil
 	})
 
-	require.Error(t, mapper.refresh())
+	require.Error(t, mapper.refresh(t.Context()))
 	require.Equal(t, uint64(0), mapper.generation())
 
 	// The previous mapper is still usable while the API server is unavailable.
@@ -127,7 +169,7 @@ func TestRefreshableRESTMapperRefreshKeepsOldMapperOnFailure(t *testing.T) {
 	require.NoError(t, err)
 
 	fail = false
-	require.NoError(t, mapper.refresh())
+	require.NoError(t, mapper.refresh(t.Context()))
 	require.Equal(t, uint64(1), mapper.generation())
 }
 
@@ -145,7 +187,7 @@ func TestRefreshableRESTMapperRefreshDoesNotBlockLookups(t *testing.T) {
 
 	refreshDone := make(chan error, 1)
 	go func() {
-		refreshDone <- mapper.refresh()
+		refreshDone <- mapper.refresh(context.Background())
 	}()
 	<-started
 

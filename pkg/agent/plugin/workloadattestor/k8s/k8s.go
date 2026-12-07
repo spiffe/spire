@@ -1174,9 +1174,13 @@ func (p *Plugin) attestByObjectReference(ctx context.Context, objRef *broker.Kub
 	// API version that no longer serves the resource. Refresh the mapper and
 	// retry only if it was actually replaced, so a CRD that started serving a
 	// new version is picked up without restarting the agent.
-	if refreshErr := refreshRESTMapperAfterMiss(mapper); refreshErr != nil {
+	if refreshErr := refreshRESTMapperAfterMiss(ctx, mapper); refreshErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 		return nil, status.Errorf(codes.Internal, "unable to refresh Kubernetes REST mapper: %v", refreshErr)
 	}
+	p.pruneKubeInformers(ctx, mapper)
 	newGeneration, _ := restMapperGeneration(mapper)
 	if newGeneration == generation {
 		return nil, err
@@ -1304,25 +1308,25 @@ func restMapperGeneration(mapper meta.RESTMapper) (uint64, bool) {
 
 // refreshRESTMapperAfterMiss refreshes a mapper that supports discovery
 // invalidation.
-func refreshRESTMapperAfterMiss(mapper meta.RESTMapper) error {
+func refreshRESTMapperAfterMiss(ctx context.Context, mapper meta.RESTMapper) error {
 	refresher, ok := mapper.(interface {
-		refreshAfterMiss() error
+		refreshAfterMiss(context.Context) error
 	})
 	if !ok {
 		return nil
 	}
-	return refresher.refreshAfterMiss()
+	return refresher.refreshAfterMiss(ctx)
 }
 
 // refreshRESTMapper replaces a mapper that supports discovery invalidation.
-func refreshRESTMapper(mapper meta.RESTMapper) error {
+func refreshRESTMapper(ctx context.Context, mapper meta.RESTMapper) error {
 	refresher, ok := mapper.(interface {
-		refresh() error
+		refresh(context.Context) error
 	})
 	if !ok {
 		return nil
 	}
-	return refresher.refresh()
+	return refresher.refresh(ctx)
 }
 
 // startKubeRESTMapperRefresh starts the background refresher for the cached
@@ -1349,7 +1353,7 @@ func (p *Plugin) runKubeRESTMapperRefresh(ctx context.Context, mapper meta.RESTM
 			timer.Stop()
 			return
 		case <-timer.C:
-			p.refreshKubeRESTMapper(mapper)
+			p.refreshKubeRESTMapper(ctx, mapper)
 		}
 	}
 }
@@ -1362,14 +1366,21 @@ func (p *Plugin) kubeRESTMapperRefreshInterval() time.Duration {
 	return config.APIServerCacheRefreshInterval
 }
 
-func (p *Plugin) refreshKubeRESTMapper(mapper meta.RESTMapper) {
+func (p *Plugin) refreshKubeRESTMapper(ctx context.Context, mapper meta.RESTMapper) {
 	config, _, _, err := p.getConfig()
 	if err != nil || !config.APIServerCacheEnabled {
 		return
 	}
-	if err := refreshRESTMapper(mapper); err != nil && p.log != nil {
-		p.log.Warn("Unable to refresh Kubernetes REST mapper", telemetry.Error, err)
+	if err := refreshRESTMapper(ctx, mapper); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if p.log != nil {
+			p.log.Warn("Unable to refresh Kubernetes REST mapper", telemetry.Error, err)
+		}
+		return
 	}
+	p.pruneKubeInformers(ctx, mapper)
 }
 
 func restMapperGenerationChanged(mapper meta.RESTMapper, generation uint64) bool {
@@ -1443,6 +1454,73 @@ func (p *Plugin) transitionKubeInformer(ctx context.Context, state *kubeInformer
 		delete(state.gvks, tracked)
 	}
 	return true
+}
+
+// pruneKubeInformers removes informers for resources that are no longer
+// present in discovery, for example after a CRD is deleted. Discovery
+// refreshes install a new mapper; informers whose GVK the new mapper no longer
+// resolves can never be used again, and leaving them running keeps watches
+// alive and stale objects cached. The tracking state is kept even when it
+// becomes empty so requests already holding it can record informers created by
+// reads that race with the refresh.
+func (p *Plugin) pruneKubeInformers(ctx context.Context, mapper meta.RESTMapper) {
+	p.kubeMu.RLock()
+	cache := p.kubeCache
+	states := make([]*kubeInformerState, 0, len(p.kubeInformers))
+	for _, state := range p.kubeInformers {
+		states = append(states, state)
+	}
+	p.kubeMu.RUnlock()
+	if cache == nil {
+		return
+	}
+
+	for _, state := range states {
+		p.pruneKubeInformerState(ctx, cache, mapper, state)
+	}
+}
+
+func (p *Plugin) pruneKubeInformerState(ctx context.Context, cache kubeInformerRemover, mapper meta.RESTMapper, state *kubeInformerState) {
+	// Resolve mappings without holding state.mu: a miss can trigger discovery,
+	// which should not block attestations for the resource.
+	state.mu.Lock()
+	gvks := make([]schema.GroupVersionKind, 0, len(state.gvks))
+	for gvk := range state.gvks {
+		gvks = append(gvks, gvk)
+	}
+	state.mu.Unlock()
+
+	var missing []schema.GroupVersionKind
+	for _, gvk := range gvks {
+		if _, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); meta.IsNoMatchError(err) {
+			missing = append(missing, gvk)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	for _, gvk := range missing {
+		if _, ok := state.gvks[gvk]; !ok {
+			continue
+		}
+		obj := &metav1.PartialObjectMetadata{}
+		obj.SetGroupVersionKind(gvk)
+		if err := cache.RemoveInformer(ctx, obj); err != nil {
+			// Keep tracking the informer so a later refresh retries removal.
+			if p.log != nil {
+				p.log.Warn("Unable to remove stale Kubernetes informer",
+					telemetry.Error, err,
+					"kind", gvk.Kind,
+					"version", gvk.Version)
+			}
+			continue
+		}
+		delete(state.gvks, gvk)
+	}
 }
 
 // kubeInformerReadIsStale reports whether the mapper advanced while the object

@@ -2968,6 +2968,77 @@ func (s *Suite) TestTransitionKubeInformerRetriesRemoval() {
 	s.Require().NotContains(state.gvks, oldGVK)
 }
 
+func (s *Suite) TestPruneKubeInformersRemovesResourcesMissingFromDiscovery() {
+	p := s.newPlugin()
+	cache := &recordingInformerRemover{}
+	p.kubeCache = cache
+	p.kubeInformers = make(map[schema.GroupResource]*kubeInformerState)
+
+	gr := schema.GroupResource{Group: "example.org", Resource: "widgets"}
+	presentGVK := schema.GroupVersionKind{Group: gr.Group, Version: "v1", Kind: "Widget"}
+	goneGVK := schema.GroupVersionKind{Group: gr.Group, Version: "v1beta1", Kind: "Widget"}
+
+	state := p.kubeInformerState(gr)
+	state.gvks[presentGVK] = struct{}{}
+	state.gvks[goneGVK] = struct{}{}
+
+	p.pruneKubeInformers(s.T().Context(), testRESTMapperFor(presentGVK))
+
+	s.Require().Equal([]schema.GroupVersionKind{goneGVK}, cache.removed)
+	s.Require().Contains(state.gvks, presentGVK)
+	s.Require().NotContains(state.gvks, goneGVK)
+}
+
+func (s *Suite) TestPruneKubeInformersRetriesRemoval() {
+	p := s.newPlugin()
+	cache := &recordingInformerRemover{failures: 1}
+	p.kubeCache = cache
+	p.kubeInformers = make(map[schema.GroupResource]*kubeInformerState)
+
+	gr := schema.GroupResource{Group: "example.org", Resource: "widgets"}
+	goneGVK := schema.GroupVersionKind{Group: gr.Group, Version: "v1", Kind: "Widget"}
+
+	state := p.kubeInformerState(gr)
+	state.gvks[goneGVK] = struct{}{}
+
+	p.pruneKubeInformers(s.T().Context(), meta.NewDefaultRESTMapper(nil))
+	s.Require().Equal([]schema.GroupVersionKind{goneGVK}, cache.removed)
+	s.Require().Contains(state.gvks, goneGVK, "failed removal should be retried")
+
+	p.pruneKubeInformers(s.T().Context(), meta.NewDefaultRESTMapper(nil))
+	s.Require().Equal([]schema.GroupVersionKind{goneGVK, goneGVK}, cache.removed)
+	s.Require().NotContains(state.gvks, goneGVK)
+}
+
+func (s *Suite) TestKubeRESTMapperRefreshPrunesRemovedResources() {
+	gvk := schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Widget"}
+	mapper := newRefreshableRESTMapper(testRESTMapperFor(gvk), func() (meta.RESTMapper, error) {
+		return meta.NewDefaultRESTMapper(nil), nil
+	})
+
+	p := s.newPlugin()
+	p.SetLogger(hclog.NewNullLogger())
+	p.mu.Lock()
+	p.config = &k8sConfig{
+		APIServerCacheEnabled:         true,
+		APIServerCacheRefreshInterval: time.Minute,
+	}
+	p.mu.Unlock()
+
+	cache := &recordingInformerRemover{}
+	p.kubeCache = cache
+	p.kubeInformers = make(map[schema.GroupResource]*kubeInformerState)
+
+	state := p.kubeInformerState(schema.GroupResource{Group: gvk.Group, Resource: "widgets"})
+	state.gvks[gvk] = struct{}{}
+
+	p.refreshKubeRESTMapper(s.T().Context(), mapper)
+
+	s.Require().Equal(uint64(1), mapper.generation())
+	s.Require().Equal([]schema.GroupVersionKind{gvk}, cache.removed)
+	s.Require().Empty(state.gvks)
+}
+
 func (s *Suite) TestAttestByObjectReferenceRefreshesCachedVersion() {
 	s.startInsecureKubelet()
 
@@ -3026,12 +3097,88 @@ func (s *Suite) TestAttestByObjectReferenceRefreshesCachedVersion() {
 	s.Require().Empty(cache.removed)
 
 	// The background refresher runs independently of attestations.
-	s.Require().NoError(refreshRESTMapper(mapper))
+	s.Require().NoError(refreshRESTMapper(s.T().Context(), mapper))
 	result, err = p.attestByObjectReference(s.T().Context(), ref)
 	s.Require().NoError(err)
 	s.Require().Equal(1, refreshes)
 	s.Require().Contains(result.Response.SelectorValues, "version:v1")
 	s.Require().Equal([]schema.GroupVersionKind{oldGVK}, cache.removed)
+}
+
+func (s *Suite) TestAttestByObjectReferencePrunesInformerWhenResourceDisappears() {
+	s.startInsecureKubelet()
+
+	group := "example.org"
+	gvk := schema.GroupVersionKind{Group: group, Version: "v1", Kind: "Widget"}
+
+	refreshes := 0
+	mapper := newRefreshableRESTMapper(testRESTMapperFor(gvk), func() (meta.RESTMapper, error) {
+		refreshes++
+		return meta.NewDefaultRESTMapper(nil), nil
+	})
+	mapper.refreshCooldown = 0
+
+	obj := &metav1.PartialObjectMetadata{
+		Name:      "widget-a",
+		Namespace: "default",
+		UID:       "widget-uid",
+	}
+	obj.SetGroupVersionKind(gvk)
+
+	gets := 0
+	kubeClient := fakeKubeClientWithSubjectAccessReviewAndRESTMapperAndInterceptors(true, nil, mapper, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			gets++
+			if gets > 1 {
+				return apierrors.NewNotFound(schema.GroupResource{Group: group, Resource: "widgets"}, key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}, obj)
+
+	p := s.loadRawPluginWithKubeClient(fmt.Sprintf(`
+		kubelet_read_only_port = %d
+		max_poll_attempts = 5
+		poll_retry_interval = "1s"
+		experimental {
+			api_server {
+				cache {
+					enabled = true
+					rest_mapper_refresh_interval = "1m"
+				}
+			}
+		}
+	`, s.kubeletPort()), kubeClient)
+
+	cache := &recordingInformerRemover{}
+	p.kubeCache = cache
+	p.kubeInformers = make(map[schema.GroupResource]*kubeInformerState)
+
+	ref := &broker.KubernetesObjectReference{
+		Type: &broker.KubernetesObjectType{
+			Plural: "widgets",
+			Group:  group,
+		},
+		Key: &broker.KubernetesObjectKey{
+			Namespace: "default",
+			Name:      "widget-a",
+		},
+	}
+
+	_, err := p.attestByObjectReference(s.T().Context(), ref)
+	s.Require().NoError(err)
+
+	state := p.kubeInformerState(schema.GroupResource{Group: group, Resource: "widgets"})
+	s.Require().Contains(state.gvks, gvk)
+
+	// The object read now fails with NotFound, the refresh discovers that the
+	// resource is gone, and the informer for it is removed before the retry.
+	_, err = p.attestByObjectReference(s.T().Context(), ref)
+	s.Require().Error(err)
+	s.Require().Equal(codes.InvalidArgument, status.Code(err))
+	s.Require().Equal(1, refreshes)
+	s.Require().Equal([]schema.GroupVersionKind{gvk}, cache.removed)
+	s.Require().Empty(state.gvks)
 }
 
 func (s *Suite) TestKubeRESTMapperRefreshLoop() {
@@ -3099,7 +3246,7 @@ func (s *Suite) TestAttestByObjectReferenceRetriesAfterConcurrentMappingRefresh(
 				// Simulate another request refreshing the mapper after this
 				// request resolved the old mapping but before it reads the
 				// object.
-				s.Require().NoError(mapper.refreshAfterMiss())
+				s.Require().NoError(mapper.refreshAfterMiss(ctx))
 			}
 			return c.Get(ctx, key, obj, opts...)
 		},

@@ -512,10 +512,12 @@ WorkloadAttestor "k8s" {
 When the cache is enabled, the plugin refreshes Kubernetes API discovery in the
 background on a fixed interval. If a resource starts being served at a
 different API version, the plugin moves lookups to the new version and removes
-the informer for the old one. `rest_mapper_refresh_interval` controls how often
-this refresh happens and must be at least one minute. If discovery fails during
-a refresh, the plugin keeps the previous mapper so already-resolved objects
-remain available and retries after the next interval.
+the informer for the old one. If a resource is removed from discovery, for
+example because its CRD was deleted, the plugin removes the informers for that
+resource as well. `rest_mapper_refresh_interval` controls how often this refresh
+happens and must be at least one minute. If discovery fails during a refresh,
+the plugin keeps the previous mapper so already-resolved objects remain
+available and retries after the next interval.
 
 ## Platform support
 
