@@ -43,8 +43,8 @@ const (
 	reasonTag    = "reason"
 	replicaTag   = "replica_region"
 
-	// replicateQueueDepth bounds the per-region replication backlog.
-	replicateQueueDepth = 120
+	replicaPollInterval    = time.Second
+	replicaCreatingTimeout = time.Minute
 
 	// KMS resource tags for key discovery
 	tagKeyServerTD   = "spire-server-td"   // Trust domain (no hashing needed - AWS allows dots and long values)
@@ -67,6 +67,7 @@ const (
 )
 
 var (
+	errReplicaCreating   = errors.New("replica key is still being created")
 	validTagKeyPattern   = regexp.MustCompile(`^[\p{L}\p{N}\s+\-=._:/@]+$`)
 	validTagValuePattern = regexp.MustCompile(`^[\p{L}\p{N}\s+\-=._:/@]*$`)
 )
@@ -126,13 +127,10 @@ type Plugin struct {
 	// useTagBasedDiscovery indicates whether to use tag-based or alias-based key discovery
 	useTagBasedDiscovery bool
 
-	// multiRegion indicates whether new keys are created as multi-Region keys
-	multiRegion bool
-
 	// replicate carries keys awaiting replication, one queue per replica
 	// region. Queues are kept separate so that an unreachable region only
 	// delays its own replication rather than every region's.
-	replicate map[string]chan replicateRequest
+	replicate map[string]*replicationQueue
 }
 
 // replicateRequest holds the desired replica state, including metadata that
@@ -143,8 +141,8 @@ type replicateRequest struct {
 	aliasName         string
 	description       string
 	policy            *string
-	tags              []types.Tag
 	supersededKeyArns []string
+	creatingSince     time.Time
 }
 
 // Config provides configuration context for the plugin
@@ -171,24 +169,6 @@ type Config struct {
 	// permission (from the AWS Resource Groups Tagging API).
 	EnableTagBasedKeyDiscovery bool `hcl:"enable_tag_based_key_discovery" json:"enable_tag_based_key_discovery" yaml:"enable_tag_based_key_discovery"`
 
-	// MultiRegion creates new keys as AWS multi-Region keys, which are
-	// eligible to be replicated to other regions. AWS never replicates a key
-	// on its own; set ReplicaRegions to have the plugin do it, along with the
-	// alias and tags each replica needs to be discoverable in its own region.
-	// With MultiRegion alone the keys are merely eligible.
-	//
-	// A key cannot be converted after creation, so this only affects keys
-	// created from the point it is enabled.
-	//
-	// Default: false
-	MultiRegion bool `hcl:"multi_region" json:"multi_region" yaml:"multi_region"`
-
-	// ReplicaRegions are the regions that each new multi-Region key is
-	// replicated into. Replication is performed asynchronously and retried,
-	// so a temporarily unreachable region does not block key generation.
-	// Requires MultiRegion to be enabled.
-	//
-	// Default: none
 	ReplicaRegions []string `hcl:"replica_regions" json:"replica_regions" yaml:"replica_regions"`
 }
 
@@ -222,10 +202,6 @@ func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.Conf
 
 	if newConfig.KeyIdentifierFile != "" && newConfig.KeyIdentifierValue != "" {
 		status.ReportError("configuration can't have a key identifier file and a key identifier value at the same time")
-	}
-
-	if len(newConfig.ReplicaRegions) > 0 && !newConfig.MultiRegion {
-		status.ReportError("replica_regions requires multi_region to be enabled")
 	}
 
 	seenReplicaRegions := make(map[string]struct{}, len(newConfig.ReplicaRegions))
@@ -324,7 +300,7 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 	// plugin needs to reach each replica region directly to make the replica
 	// discoverable there and to clean it up on rotation.
 	replicaClients := make(map[string]kmsClient, len(newConfig.ReplicaRegions))
-	replicateQueues := make(map[string]chan replicateRequest, len(newConfig.ReplicaRegions))
+	replicateQueues := make(map[string]*replicationQueue, len(newConfig.ReplicaRegions))
 	for _, region := range newConfig.ReplicaRegions {
 		replicaCfg, err := newAWSConfig(ctx, newConfig, region)
 		if err != nil {
@@ -335,7 +311,7 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 			return nil, status.Errorf(codes.Internal, "failed to create KMS client for replica region %q: %v", region, err)
 		}
 		replicaClients[region] = rc
-		replicateQueues[region] = make(chan replicateRequest, replicateQueueDepth)
+		replicateQueues[region] = newReplicationQueue()
 	}
 
 	// Determine which discovery mode to use
@@ -412,7 +388,6 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 	p.trustDomain = req.CoreConfiguration.TrustDomain
 	p.serverID = serverID
 	p.useTagBasedDiscovery = useTagBasedDiscovery
-	p.multiRegion = newConfig.MultiRegion
 	p.replicate = replicateQueues
 	p.keyPolicy = keyPolicy
 
@@ -447,7 +422,7 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 	ctx, p.cancelTasks = context.WithCancel(context.Background())
 	go p.scheduleDeleteTask(ctx)
 	for region, replicaClient := range replicaClients {
-		go p.replicateTask(ctx, region, replicaClient, replicateQueues[region])
+		go p.replicateTask(ctx, region, kc, replicaClient, replicateQueues[region])
 	}
 
 	// Always refresh aliases so a downgrade to a version without
@@ -631,12 +606,13 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 		p.keyPolicy = defaultPolicy
 	}
 
+	multiRegion := len(p.replicate) > 0
 	createKeyInput := &kms.CreateKeyInput{
 		Description: aws.String(description),
 		KeyUsage:    types.KeyUsageTypeSignVerify,
 		KeySpec:     keySpec,
 		Policy:      p.keyPolicy,
-		MultiRegion: aws.Bool(p.multiRegion),
+		MultiRegion: aws.Bool(multiRegion),
 	}
 
 	createKeyInput.Tags = p.tagsForKey(spireKeyID)
@@ -661,7 +637,7 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 	entry := &keyEntry{
 		Arn:         *key.KeyMetadata.Arn,
 		AliasName:   p.aliasFromSpireKeyID(spireKeyID),
-		MultiRegion: p.multiRegion,
+		MultiRegion: multiRegion,
 		PublicKey: &keymanagerv1.PublicKey{
 			Id:          spireKeyID,
 			Type:        keyType,
@@ -669,7 +645,7 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 			Fingerprint: makeFingerprint(pub.PublicKey),
 		},
 	}
-	if p.multiRegion {
+	if multiRegion {
 		entry.MultiRegionKeyType = types.MultiRegionKeyTypePrimary
 	}
 	return entry, nil
@@ -733,19 +709,13 @@ func (p *Plugin) enqueueReplication(spireKeyID string, entry *keyEntry, supersed
 		aliasName:   entry.AliasName,
 		description: p.descriptionFromSpireKeyID(spireKeyID),
 		policy:      p.keyPolicy,
-		tags:        p.tagsForKey(spireKeyID),
 	}
 	if supersededKeyArn != "" {
 		req.supersededKeyArns = []string{supersededKeyArn}
 	}
 
-	for region, queue := range p.replicate {
-		select {
-		case queue <- req:
-			p.log.Debug("Key enqueued for replication", keyArnTag, entry.Arn, replicaTag, region)
-		default:
-			p.log.Error("Failed to enqueue key for replication", keyArnTag, entry.Arn, replicaTag, region, reasonTag, "queue is full")
-		}
+	for _, queue := range p.replicate {
+		queue.add(req)
 	}
 }
 
@@ -762,21 +732,22 @@ func (p *Plugin) isCurrentKey(spireKeyID, keyArn string) bool {
 // replica region, and creates the alias that region needs to make the replica
 // discoverable. There is one of these per region, so a region that is
 // unreachable delays only its own replication and does not hold up the others.
-func (p *Plugin) replicateTask(ctx context.Context, region string, replicaClient kmsClient, queue chan replicateRequest) {
-	backoffMin := 1 * time.Second
-	backoffMax := 60 * time.Second
+func (p *Plugin) replicateTask(ctx context.Context, region string, primaryClient, replicaClient kmsClient, queue *replicationQueue) {
+	const backoffMin, backoffMax = time.Second, time.Minute
 	backoff := backoffMin
+	refresh := p.hooks.clk.Ticker(refreshAliasesFrequency)
+	defer refresh.Stop()
 
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
-		case req := <-queue:
+		case <-refresh.C:
+			p.refreshReplicaMetadata(ctx, region, replicaClient)
+		case <-queue.ready:
+			req := queue.pop()
 			log := p.log.With(keyArnTag, req.keyArn, replicaTag, region)
 
-			// A request retried across a rotation is stale: replicating it now
-			// would repoint the replica alias back at a superseded key. Drop it
-			// and let the request for the current key do the work.
 			if !p.isCurrentKey(req.spireKeyID, req.keyArn) {
 				log.Debug("Discarding replication of superseded key")
 				p.notifyReplicate(nil)
@@ -785,13 +756,15 @@ func (p *Plugin) replicateTask(ctx context.Context, region string, replicaClient
 
 			keyID, ok := parseKeyIDFromArn(req.keyArn)
 			if !ok {
-				// Not retryable, so drop it rather than spinning.
 				log.Error("Unable to determine key id for replication")
 				p.notifyReplicate(nil)
 				continue
 			}
 
-			err := p.replicateKeyToRegion(ctx, &req, keyID, region, replicaClient)
+			err := p.replicateKeyToRegion(ctx, &req, keyID, region, primaryClient, replicaClient)
+			if ctx.Err() != nil {
+				return
+			}
 			if err == nil {
 				log.Debug("Key replicated")
 				backoff = backoffMin
@@ -799,68 +772,131 @@ func (p *Plugin) replicateTask(ctx context.Context, region string, replicaClient
 				continue
 			}
 
-			log.Error("Failed to replicate key", reasonTag, err)
-			select {
-			case queue <- req:
-				log.Debug("Key re-enqueued for replication")
-			default:
-				log.Error("Failed to re-enqueue key for replication")
+			delay := replicaPollInterval
+			if !errors.Is(err, errReplicaCreating) || p.hooks.clk.Now().Sub(req.creatingSince) >= replicaCreatingTimeout {
+				log.Error("Failed to replicate key", reasonTag, err)
+				delay = backoff
+				backoff = min(backoff*2, backoffMax)
 			}
+
+			queue.retry(req)
+			timer := p.hooks.clk.Timer(delay)
 			p.notifyReplicate(err)
-			backoff = min(backoff*2, backoffMax)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-p.hooks.clk.After(backoff):
+			case <-timer.C:
 			}
 		}
 	}
 }
 
-func (p *Plugin) replicateKeyToRegion(ctx context.Context, req *replicateRequest, keyID, region string, replicaClient kmsClient) error {
+func (p *Plugin) refreshReplicaMetadata(ctx context.Context, region string, client kmsClient) {
+	p.mu.RLock()
+	entries := make([]keyEntry, 0, len(p.entries))
+	for _, entry := range p.entries {
+		if entry.MultiRegion {
+			entries = append(entries, entry)
+		}
+	}
+	tagBased := p.useTagBasedDiscovery
+	p.mu.RUnlock()
+
+	for _, entry := range entries {
+		keyID, _ := parseKeyIDFromArn(entry.Arn)
+		targetArn, exists, err := replicaAliasTarget(ctx, client, entry.AliasName)
+		log := p.log.With(replicaTag, region, aliasNameTag, entry.AliasName)
+		if err != nil {
+			log.Error("Failed to look up replica alias for refresh", reasonTag, err)
+			continue
+		}
+		targetID, validTarget := parseKeyIDFromArn(targetArn)
+		if !exists || !validTarget || targetID != keyID || !p.isCurrentKey(entry.PublicKey.Id, entry.Arn) {
+			continue
+		}
+
+		_, err = client.UpdateAlias(ctx, &kms.UpdateAliasInput{
+			AliasName:   aws.String(entry.AliasName),
+			TargetKeyId: aws.String(targetArn),
+		})
+		if err != nil {
+			log.Error("Failed to refresh replica alias", reasonTag, err)
+		}
+		if tagBased {
+			if err := p.updateLastUpdateTag(ctx, client, targetArn); err != nil {
+				log.Error("Failed to update replica last-update tag", reasonTag, err)
+			}
+		}
+	}
+}
+
+func (p *Plugin) replicateKeyToRegion(ctx context.Context, req *replicateRequest, keyID, region string, primaryClient, replicaClient kmsClient) error {
 	log := p.log.With(keyArnTag, req.keyArn, replicaTag, region)
 
-	var replicaMetadata *types.KeyMetadata
-	var replicaAlreadyExists bool
-	replicaResp, err := p.kmsClient.ReplicateKey(ctx, &kms.ReplicateKeyInput{
-		KeyId:         aws.String(req.keyArn),
-		ReplicaRegion: aws.String(region),
-		Description:   aws.String(req.description),
-		Policy:        req.policy,
-		Tags:          req.tags,
-	})
+	p.mu.RLock()
+	tags := p.tagsForKey(req.spireKeyID)
+	p.mu.RUnlock()
 
+	var replicaMetadata *types.KeyMetadata
 	var alreadyExistsErr *types.AlreadyExistsException
-	switch {
-	case err == nil:
-		if replicaResp == nil || replicaResp.ReplicaKeyMetadata == nil {
-			return errors.New("malformed replicate key response: missing replica key metadata")
+	if req.creatingSince.IsZero() {
+		replicaResp, err := primaryClient.ReplicateKey(ctx, &kms.ReplicateKeyInput{
+			KeyId:         aws.String(req.keyArn),
+			ReplicaRegion: aws.String(region),
+			Description:   aws.String(req.description),
+			Policy:        req.policy,
+			Tags:          tags,
+		})
+		switch {
+		case err == nil:
+			if replicaResp == nil || replicaResp.ReplicaKeyMetadata == nil {
+				return errors.New("malformed replicate key response: missing replica key metadata")
+			}
+			replicaMetadata = replicaResp.ReplicaKeyMetadata
+			log.Debug("Replica key created")
+		case !errors.As(err, &alreadyExistsErr):
+			return fmt.Errorf("replicating key: %w", err)
 		}
-		replicaMetadata = replicaResp.ReplicaKeyMetadata
-		log.Debug("Replica key created")
-	case errors.As(err, &alreadyExistsErr):
-		replicaAlreadyExists = true
-		describeResp, describeErr := replicaClient.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: aws.String(keyID)})
-		if describeErr != nil {
-			return fmt.Errorf("describing existing replica: %w", describeErr)
+	}
+
+	replicaAlreadyExists := replicaMetadata == nil
+	if replicaAlreadyExists {
+		describeResp, err := replicaClient.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: aws.String(keyID)})
+		if err != nil {
+			var notFoundErr *types.NotFoundException
+			if !req.creatingSince.IsZero() && errors.As(err, &notFoundErr) {
+				if p.hooks.clk.Now().Sub(req.creatingSince) < replicaCreatingTimeout {
+					return errReplicaCreating
+				}
+				req.creatingSince = time.Time{}
+			}
+			return fmt.Errorf("describing existing replica: %w", err)
 		}
 		if describeResp == nil || describeResp.KeyMetadata == nil {
 			return errors.New("malformed describe key response: missing replica key metadata")
 		}
 		replicaMetadata = describeResp.KeyMetadata
-	default:
-		return fmt.Errorf("replicating key: %w", err)
 	}
 
+	if replicaMetadata.KeyState == types.KeyStateCreating {
+		if req.creatingSince.IsZero() {
+			req.creatingSince = p.hooks.clk.Now()
+		}
+		return errReplicaCreating
+	}
 	replicaArn, err := enabledReplicaArn(replicaMetadata)
 	if err != nil {
 		return err
 	}
+	if !p.isCurrentKey(req.spireKeyID, req.keyArn) {
+		return nil
+	}
 
-	if replicaAlreadyExists && len(req.tags) > 0 {
+	if replicaAlreadyExists && len(tags) > 0 {
 		_, err = replicaClient.TagResource(ctx, &kms.TagResourceInput{
 			KeyId: aws.String(replicaArn),
-			Tags:  req.tags,
+			Tags:  tags,
 		})
 		if err != nil {
 			return fmt.Errorf("tagging existing replica: %w", err)
@@ -972,11 +1008,20 @@ func (p *Plugin) deleteSupersededReplica(ctx context.Context, keyArn, keyID, reg
 		// Never replicated into this region, or already gone.
 		return nil
 	case errors.As(err, &invalidStateErr):
-		// Already pending deletion.
-		return nil
-	default:
-		return fmt.Errorf("scheduling superseded replica for deletion: %w", err)
+		out, describeErr := replicaClient.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: aws.String(keyID)})
+		switch {
+		case errors.As(describeErr, &notFoundErr):
+			return nil
+		case describeErr != nil:
+			return fmt.Errorf("describing superseded replica: %w", describeErr)
+		case out != nil && out.KeyMetadata != nil:
+			switch out.KeyMetadata.KeyState {
+			case types.KeyStatePendingDeletion, types.KeyStatePendingReplicaDeletion:
+				return nil
+			}
+		}
 	}
+	return fmt.Errorf("scheduling superseded replica for deletion: %w", err)
 }
 
 // parseKeyIDFromArn extracts the key id from a KMS key ARN. Related multi-Region
@@ -1676,19 +1721,10 @@ func (p *Plugin) keepActiveKeys(ctx context.Context) error {
 	}
 	p.mu.RUnlock()
 
-	now := strconv.FormatInt(p.hooks.clk.Now().Unix(), 10)
 	var errs []string
 
 	for _, entry := range entries {
-		_, err := p.kmsClient.TagResource(ctx, &kms.TagResourceInput{
-			KeyId: &entry.Arn,
-			Tags: []types.Tag{
-				{
-					TagKey:   aws.String(tagKeyLastUpdate),
-					TagValue: aws.String(now),
-				},
-			},
-		})
+		err := p.updateLastUpdateTag(ctx, p.kmsClient, entry.Arn)
 		if err != nil {
 			p.log.Error("Failed to update last-update tag", keyArnTag, entry.Arn, reasonTag, err)
 			errs = append(errs, err.Error())
@@ -1699,6 +1735,17 @@ func (p *Plugin) keepActiveKeys(ctx context.Context) error {
 		return errors.New(strings.Join(errs, ": "))
 	}
 	return nil
+}
+
+func (p *Plugin) updateLastUpdateTag(ctx context.Context, client kmsClient, arn string) error {
+	_, err := client.TagResource(ctx, &kms.TagResourceInput{
+		KeyId: aws.String(arn),
+		Tags: []types.Tag{{
+			TagKey:   aws.String(tagKeyLastUpdate),
+			TagValue: aws.String(strconv.FormatInt(p.hooks.clk.Now().Unix(), 10)),
+		}},
+	})
+	return err
 }
 
 // disposeKeysViaTagsTask finds and disposes of stale keys using tag-based filtering.

@@ -15,8 +15,7 @@ The plugin accepts the following configuration options:
 | key_identifier_value             | string  | Required if key_identifier_file is not set  | A static identifier for the SPIRE server instance (used instead of `key_identifier_file`)                                 |                                                         |
 | key_policy_file                  | string  | no                                          | A file path location to a custom key policy in JSON format                                                                | ""                                                      |
 | enable_tag_based_key_discovery   | boolean | no                                          | Enable tag-based key discovery (recommended). See [Tag-based Key Discovery](#tag-based-key-discovery).                    | false                                                   |
-| multi_region                     | boolean | no                                          | Create new keys as [multi-Region keys](#multi-region-keys).                                                               | false                                                   |
-| replica_regions                  | list    | no                                          | Regions that each new key is replicated into. Requires `multi_region`. See [Multi-Region Keys](#multi-region-keys).       | []                                                      |
+| replica_regions                  | list    | no                                          | Create multi-Region keys and replicate them into these regions. See [Multi-Region Keys](#multi-region-keys).       | []                                                      |
 
 ### Server Instance Identification
 
@@ -101,28 +100,25 @@ the configuration are not removed from existing replicas.
 
 ### Multi-Region Keys
 
-Setting `multi_region` to `true` causes the plugin to create new keys as AWS
-[multi-Region keys](https://docs.aws.amazon.com/kms/latest/developerguide/multi-region-keys-overview.html).
-Such a key is a multi-Region _primary_ key that is eligible to be replicated
-into other regions, where the resulting replica shares its key ID and key
-material and can therefore produce interchangeable signatures.
+Set `replica_regions` to create new keys as AWS
+[multi-Region primary keys](https://docs.aws.amazon.com/kms/latest/developerguide/multi-region-keys-overview.html).
+The plugin replicates those keys to each listed region. Each replica shares the
+primary's key ID and key material and can produce interchangeable signatures.
+AWS treats a key's description, policy, aliases, and tags as regional properties,
+so the plugin sets them on each replica.
 
-`multi_region` on its own only makes keys eligible; AWS never replicates a key
-by itself. Listing regions in `replica_regions` additionally makes the plugin
-replicate each current and newly-created multi-Region primary key into those
-regions, then apply the description, policy, alias, and tags that the replica
-needs. These properties are _independent_ properties of multi-Region keys, so
-AWS does not copy or synchronize them between regions.
+The plugin creates and retries replicas in the background. Each region has its
+own queue, which keeps the latest request for each SPIRE key ID. Key generation
+and replication to healthy regions continue during a regional outage. At startup
+and reconfiguration the plugin also queues existing multi-Region primary keys,
+including when a replica region is added. A replica inherited during failover
+can sign locally. Replication to the original region uses the new primary keys
+created by the active server during subsequent rotations.
 
-Replication happens asynchronously on a retrying queue per replica region. Key
-generation is on the CA rotation path, so it never blocks on a replica region: a
-region that is temporarily unreachable is retried with a backoff while the SPIRE
-server continues to operate normally, and because each region has its own queue,
-one unreachable region does not delay replication into the others. The plugin
-also queues existing multi-Region primary keys during configuration, so a
-restart, reconfiguration, or newly-added replica region does not need to wait
-for the next key rotation. Existing single-Region keys and keys that are already
-replicas are not queued.
+The active server refreshes the alias and, with tag-based discovery, the
+`spire-last-update` tag in each configured region every six hours. If you remove
+a region from the configuration, those resources stop being refreshed and can
+be reclaimed as stale by another server in that region in the same trust domain.
 
 AWS initially creates a replica in the `Creating` state, during which KMS allows
 its alias to be assigned even though the key cannot sign. The plugin waits for
@@ -133,30 +129,22 @@ deletion.
 
 #### Limitations
 
-This supports promote-then-start disaster recovery with a **cold standby**. It
-is not active-active, and the following constraints apply.
+This supports promote-then-start disaster recovery with a **cold standby**.
 
-- **Do not run a SPIRE server in a replica region while the primary is
-  running.** A failover server must reuse the primary's `key_identifier_value`
-  in order to find the replicated aliases, which means both servers would
-  discover the same keys and resolve to the same CA journal record, and would
-  then rotate against each other. Note that this conflicts with the guidance
-  under [Server Instance Identification](#server-instance-identification) that
-  the identifier is unique per server; a primary and its standby are the
-  exception, and only one of them may run at a time.
-- **The datastore in the failover region must be writable before the server
-  starts.** SPIRE server startup writes, so a read-only replica database cannot
-  host a running server.
-- **Replication is not a precondition for use of a key.** The plugin has no way
-  to tell the SPIRE server that a key has not yet reached a replica region, so
-  a CA may be prepared and activated while replication is still outstanding or
-  failing. Sustained replication failures are logged but do not otherwise
-  surface.
-- **A key's multi-Region property cannot be changed after creation.** Enabling
-  `multi_region` affects only keys created from that point on, and keys created
-  earlier are never replicated. The server replaces them as it rotates, so a
-  deployment converges within roughly a day, during which the replica regions
-  have partial coverage.
+- **Run only one server in a primary/standby pair at a time.** Both use the
+  same `key_identifier_value` to discover the same keys and CA journal.
+  SPIRE depends on the operator to stop the active server before starting its
+  standby.
+- **Make the datastore writable in the destination region before starting the
+  standby.** The standby needs the current CA journal.
+- **Replication is best effort.** SPIRE can activate a CA before its key reaches
+  the standby. If the active key is missing when the standby starts, it can start
+  with a new CA. For a server without an UpstreamAuthority, this means a new
+  root CA. Check the relevant replica keys and watch the active server logs for
+  sustained replication failures before a planned switch.
+- **A key's multi-Region property is set at creation.** Existing single-Region
+  keys are replaced by multi-Region keys as their SPIRE slots rotate. Until then,
+  the replica regions can have partial key coverage.
 - **Key policy changes are not synchronized after creation.** The plugin supplies
   the policy configured by `key_policy_file`, or its generated default policy,
   when it creates each replica. However, AWS still treats each replica policy as
@@ -187,14 +175,14 @@ The following additional permissions are required depending on the configuration
 | `kms:ListKeys`                | Using alias-based key discovery (current default)                           |
 | `kms:TagResource`             | Using tag-based key discovery or `key_tags`                                 |
 | `tag:GetResources`            | Using tag-based key discovery (`enable_tag_based_key_discovery = true`)     |
-| `iam:CreateServiceLinkedRole` | Creating multi-Region keys (`multi_region = true`)                          |
+| `iam:CreateServiceLinkedRole` | Creating multi-Region keys (`replica_regions` is configured)                          |
 | `kms:ReplicateKey`            | Replicating keys (`replica_regions`); on the primary key, in its key policy |
 
 `tag:GetResources` belongs to the Resource Groups Tagging API, not to KMS. It is an identity-based permission and must be granted in the IAM identity's policy. It cannot be granted through the KMS key policy (including the default policy generated by the plugin).
 
 When `replica_regions` is configured, the identity also needs permissions in each replica region, because the plugin creates and maintains resources there directly: `kms:CreateKey` (which `ReplicateKey` requires in the destination region), `kms:CreateAlias`, `kms:UpdateAlias`, `kms:DescribeKey`, and `kms:ScheduleKeyDeletion` to remove replicas displaced by rotation. Add `kms:TagResource` there as well when tag-based discovery or `key_tags` is in use.
 
-`iam:CreateServiceLinkedRole` is likewise an identity-based permission and cannot be granted through a key policy. AWS KMS requires it from any principal creating a multi-Region primary key, so that it can create the `AWSServiceRoleForKeyManagementServiceMultiRegionKeys` role used to synchronize shared properties between related keys. Without it, `CreateKey` fails when `multi_region` is enabled.
+`iam:CreateServiceLinkedRole` is likewise an identity-based permission and cannot be granted through a key policy. AWS KMS requires it from any principal creating a multi-Region primary key, so that it can create the `AWSServiceRoleForKeyManagementServiceMultiRegionKeys` role used to synchronize shared properties between related keys. Without it, `CreateKey` fails when `replica_regions` is configured.
 
 ### Key policy
 
@@ -284,6 +272,46 @@ KeyManager "aws_kms" {
     }
 }
 ```
+
+### Multi-Region primary and cold standby
+
+Both servers use the same trust domain, discovery mode, and key identifier.
+Each server lists the other region so keys generated after a failover replicate
+back to the original region.
+
+Primary in `us-east-1`:
+
+```hcl
+KeyManager "aws_kms" {
+    plugin_data {
+        region                         = "us-east-1"
+        key_identifier_value           = "upstream-root"
+        enable_tag_based_key_discovery = true
+        replica_regions                = ["us-west-2"]
+    }
+}
+```
+
+Cold standby in `us-west-2`:
+
+```hcl
+KeyManager "aws_kms" {
+    plugin_data {
+        region                         = "us-west-2"
+        key_identifier_value           = "upstream-root"
+        enable_tag_based_key_discovery = true
+        replica_regions                = ["us-east-1"]
+    }
+}
+```
+
+To fail over, ensure that the original server is stopped, promote the datastore
+in the standby region, then start the standby server. Before a planned
+failback, verify that the original region has enabled copies of the current
+keys, including any generated since failover, and a current copy of the
+datastore. Stop the active server, make the datastore writable in the original
+region, then start the original server. Verify the trust bundle and signing
+after either transition.
 
 ## Supported Key Types and TTL
 

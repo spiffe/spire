@@ -304,6 +304,14 @@ func (k *kmsClientFake) ScheduleKeyDeletion(_ context.Context, input *kms.Schedu
 	}
 
 	k.scheduleKeyDeletionCalls = append(k.scheduleKeyDeletionCalls, *input.KeyId)
+	entry, err := k.store.FetchKeyEntry(*input.KeyId)
+	if err != nil {
+		return nil, &types.NotFoundException{}
+	}
+	switch entry.KeyState {
+	case types.KeyStateCreating, types.KeyStatePendingDeletion, types.KeyStatePendingReplicaDeletion:
+		return nil, &types.KMSInvalidStateException{}
+	}
 	k.store.DeleteKeyEntry(*input.KeyId)
 
 	return &kms.ScheduleKeyDeletionOutput{}, nil

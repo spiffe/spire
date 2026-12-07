@@ -2589,19 +2589,6 @@ func configureTagBasedRequest(t *testing.T) *configv1.ConfigureRequest {
 	}
 }
 
-func configureRequestWithMultiRegion(t *testing.T, multiRegion bool) *configv1.ConfigureRequest {
-	return &configv1.ConfigureRequest{
-		CoreConfiguration: &configv1.CoreConfiguration{TrustDomain: "test.example.org"},
-		HclConfiguration: fmt.Sprintf(`{
-			"access_key_id": %q,
-			"secret_access_key": %q,
-			"region": %q,
-			"key_identifier_file": %q,
-			"multi_region": %t
-		}`, validAccessKeyID, validSecretAccessKey, validRegion, getKeyIdentifierFile(t), multiRegion),
-	}
-}
-
 // makeTaggedResource builds a ResourceTagMapping representing a KMS key that
 // is actively managed by the given server, with spire-key-id set.
 func makeTaggedResource(keyArn, spireKeyID, serverID, trustDomain string) rgtatypes.ResourceTagMapping {
@@ -2795,35 +2782,16 @@ func TestGenerateKeyTagBased(t *testing.T) {
 	require.Equal(t, strconv.FormatInt(ts.clockHook.Now().Unix(), 10), tags[tagKeyLastUpdate])
 }
 
-// TestGenerateKeyMultiRegion verifies that the multi_region setting reaches
-// CreateKey. AWS only honors the multi-Region property at creation time, so
-// this is the only point at which it can take effect.
 func TestGenerateKeyMultiRegion(t *testing.T) {
-	for _, tt := range []struct {
-		name                string
-		configureRequest    *configv1.ConfigureRequest
-		expectedMultiRegion bool
-	}{
-		{
-			name:                "enabled",
-			configureRequest:    configureRequestWithMultiRegion(t, true),
-			expectedMultiRegion: true,
-		},
-		{
-			name:                "explicitly disabled",
-			configureRequest:    configureRequestWithMultiRegion(t, false),
-			expectedMultiRegion: false,
-		},
-		{
-			name:                "omitted defaults to disabled",
-			configureRequest:    configureRequestWithDefaults(t),
-			expectedMultiRegion: false,
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ts := setupTest(t)
-
-			_, err := ts.plugin.Configure(ctx, tt.configureRequest)
+	const replicaRegion = "ap-northeast-1"
+	for _, regions := range [][]string{{}, {replicaRegion}} {
+		t.Run(fmt.Sprintf("replica_regions=%v", regions), func(t *testing.T) {
+			ts, _ := setupReplicaTest(t, regions...)
+			req := configureRequestWithDefaults(t)
+			if len(regions) > 0 {
+				req = configureReplicaRequest(t, regions...)
+			}
+			_, err := ts.plugin.Configure(ctx, req)
 			require.NoError(t, err)
 
 			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
@@ -2833,12 +2801,9 @@ func TestGenerateKeyMultiRegion(t *testing.T) {
 			require.NoError(t, err)
 
 			ts.fakeKMSClient.mu.RLock()
-			createCalls := ts.fakeKMSClient.createKeyCalls
-			ts.fakeKMSClient.mu.RUnlock()
-			require.Len(t, createCalls, 1)
-
-			require.NotNil(t, createCalls[0].MultiRegion)
-			require.Equal(t, tt.expectedMultiRegion, *createCalls[0].MultiRegion)
+			defer ts.fakeKMSClient.mu.RUnlock()
+			require.Len(t, ts.fakeKMSClient.createKeyCalls, 1)
+			require.Equal(t, len(regions) > 0, aws.ToBool(ts.fakeKMSClient.createKeyCalls[0].MultiRegion))
 		})
 	}
 }
@@ -2887,26 +2852,6 @@ func setupReplicaTest(t *testing.T, replicaRegions ...string) (*pluginTest, map[
 	}, replicas
 }
 
-// advanceUntilSignal advances the mock clock until the task signals. Advancing
-// once would race the worker reaching its Sleep call, which with a mock clock
-// leaves it blocked indefinitely.
-func advanceUntilSignal(t *testing.T, c *clock.Mock, ch chan error) error {
-	t.Helper()
-	deadline := time.After(testTimeout)
-	for {
-		select {
-		case err := <-ch:
-			return err
-		case <-deadline:
-			t.Fatal("timed out waiting for replication signal")
-			return nil
-		default:
-			c.Add(time.Second)
-			time.Sleep(time.Millisecond)
-		}
-	}
-}
-
 func configureReplicaRequest(t *testing.T, replicaRegions ...string) *configv1.ConfigureRequest {
 	return configureReplicaRequestWithKeyPolicy(t, "", replicaRegions...)
 }
@@ -2924,7 +2869,6 @@ func configureReplicaRequestWithKeyPolicy(t *testing.T, keyPolicyFile string, re
 			"key_identifier_file": %q,
 			"key_policy_file": %q,
 			"enable_tag_based_key_discovery": true,
-			"multi_region": true,
 			"replica_regions": %s
 		}`, validAccessKeyID, validSecretAccessKey, validRegion, getKeyIdentifierFile(t), keyPolicyFile, regions),
 	}
@@ -3006,6 +2950,25 @@ func TestReplicateKeyDeletesSupersededReplica(t *testing.T) {
 	require.NotEqual(t, deletions[0], *replicaAliases[0].KeyEntry.KeyID)
 }
 
+func TestDeleteSupersededReplicaRetriesWhileCreating(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	const replicaKeyArn = fakeKeyArnPrefix + keyID
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+	replica := replicas[replicaRegion]
+	replica.store.SaveKeyEntry(&fakeKeyEntry{
+		KeyID:    aws.String(keyID),
+		KeyState: types.KeyStateCreating,
+	})
+
+	err := ts.plugin.deleteSupersededReplica(ctx, replicaKeyArn, keyID, replicaRegion, replica)
+	var invalidState *types.KMSInvalidStateException
+	require.ErrorAs(t, err, &invalidState)
+
+	replica.setKeyState(keyID, types.KeyStateEnabled)
+	require.NoError(t, ts.plugin.deleteSupersededReplica(ctx, replicaKeyArn, keyID, replicaRegion, replica))
+	require.NoError(t, ts.plugin.deleteSupersededReplica(ctx, replicaKeyArn, keyID, replicaRegion, replica))
+}
+
 func TestReplicateKeyDeletesReplicaSkippedByRotation(t *testing.T) {
 	const replicaRegion = "ap-northeast-1"
 	ts, replicas := setupReplicaTest(t, replicaRegion)
@@ -3037,7 +3000,7 @@ func TestReplicateKeyDeletesReplicaSkippedByRotation(t *testing.T) {
 
 	thirdKeyID := generate()
 	ts.fakeKMSClient.setReplicateKeyErr(nil)
-	require.NoError(t, advanceUntilSignal(t, ts.clockHook, ts.plugin.hooks.replicateSignal))
+	ts.clockHook.Add(time.Second)
 	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
 
 	replicaAliases := replicas[replicaRegion].store.ListAliases()
@@ -3051,27 +3014,96 @@ func TestReplicateKeyDeletesReplicaSkippedByRotation(t *testing.T) {
 }
 
 func TestConfigureReconcilesExistingMultiRegionKeys(t *testing.T) {
-	const replicaRegion = "ap-northeast-1"
-	ts, replicas := setupReplicaTest(t, replicaRegion)
+	const firstRegion, newRegion = "ap-northeast-1", "eu-west-1"
+	ts, replicas := setupReplicaTest(t, firstRegion, newRegion)
 
-	_, err := ts.plugin.Configure(ctx, configureRequestWithMultiRegion(t, true))
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, firstRegion))
 	require.NoError(t, err)
 	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
 		KeyId:   spireKeyID,
 		KeyType: keymanagerv1.KeyType_EC_P256,
 	})
 	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+	replicas[firstRegion].store.DeleteAlias(aliasName)
 
-	_, err = ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	_, err = ts.plugin.Configure(ctx, configureReplicaRequest(t, firstRegion, newRegion))
 	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+	}
+	require.Len(t, replicas[firstRegion].store.ListAliases(), 1)
+	require.Len(t, replicas[newRegion].store.ListAliases(), 1)
+}
 
-	require.Eventually(t, func() bool {
-		return len(replicas[replicaRegion].store.ListAliases()) == 1
-	}, time.Second, time.Millisecond)
-	ts.fakeKMSClient.mu.RLock()
-	replicateCallCount := len(ts.fakeKMSClient.replicateKeyCalls)
-	ts.fakeKMSClient.mu.RUnlock()
-	require.Equal(t, 1, replicateCallCount)
+func TestRefreshReplicaMetadata(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+
+	for _, tagBased := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tag-based=%v", tagBased), func(t *testing.T) {
+			ts, replicas := setupReplicaTest(t, replicaRegion)
+			req := configureReplicaRequest(t, replicaRegion)
+			if !tagBased {
+				req.HclConfiguration = strings.Replace(req.HclConfiguration, `"enable_tag_based_key_discovery": true`, `"enable_tag_based_key_discovery": false`, 1)
+			}
+			_, err := ts.plugin.Configure(ctx, req)
+			require.NoError(t, err)
+			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_EC_P256,
+			})
+			require.NoError(t, err)
+			require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+			replica := replicas[replicaRegion]
+			ts.clockHook.Add(time.Hour)
+			ts.plugin.refreshReplicaMetadata(ctx, replicaRegion, replica)
+			aliases := replica.store.ListAliases()
+			require.Len(t, aliases, 1)
+			require.Equal(t, ts.clockHook.Now(), *aliases[0].KeyEntry.AliasLastUpdatedDate)
+
+			replica.mu.RLock()
+			calls := append([]kms.TagResourceInput(nil), replica.tagResourceCalls...)
+			replica.mu.RUnlock()
+			if tagBased {
+				require.Len(t, calls, 1)
+				require.Equal(t, aliases[0].KeyEntry.Arn, calls[0].KeyId)
+				require.Equal(t, []types.Tag{{
+					TagKey:   aws.String(tagKeyLastUpdate),
+					TagValue: aws.String(strconv.FormatInt(ts.clockHook.Now().Unix(), 10)),
+				}}, calls[0].Tags)
+			} else {
+				require.Empty(t, calls)
+			}
+		})
+	}
+}
+
+func TestRefreshReplicaMetadataSkipsAliasPointingAtAnotherKey(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	replica := replicas[replicaRegion]
+	const otherKeyID = "another-key"
+	replica.store.SaveKeyEntry(&fakeKeyEntry{KeyID: aws.String(otherKeyID)})
+	require.NoError(t, replica.store.SaveAlias(otherKeyID, aliasName))
+	before := ts.clockHook.Now()
+	ts.clockHook.Add(time.Hour)
+	ts.plugin.refreshReplicaMetadata(ctx, replicaRegion, replica)
+
+	aliases := replica.store.ListAliases()
+	require.Len(t, aliases, 1)
+	require.Equal(t, otherKeyID, *aliases[0].KeyEntry.KeyID)
+	require.Equal(t, before, *aliases[0].KeyEntry.AliasLastUpdatedDate)
+	require.Empty(t, replica.tagResourceCalls)
 }
 
 func TestConfigureDoesNotReconcileSingleRegionKeys(t *testing.T) {
@@ -3196,7 +3228,10 @@ func TestReplicateKeyWaitsUntilReplicaIsEnabled(t *testing.T) {
 		KeyType: keymanagerv1.KeyType_EC_P256,
 	})
 	require.NoError(t, err)
-	require.Error(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+	require.ErrorIs(t, waitForSignal(t, ts.plugin.hooks.replicateSignal), errReplicaCreating)
+	for _, entry := range ts.logHook.AllEntries() {
+		require.NotEqual(t, logrus.ErrorLevel, entry.Level, entry.Message)
+	}
 
 	ts.plugin.mu.RLock()
 	secondKeyArn := ts.plugin.entries[spireKeyID].Arn
@@ -3210,7 +3245,12 @@ func TestReplicateKeyWaitsUntilReplicaIsEnabled(t *testing.T) {
 	require.Empty(t, replicas[replicaRegion].scheduleKeyDeletionCalls)
 
 	replicas[replicaRegion].setKeyState(secondKeyID, types.KeyStateEnabled)
-	require.NoError(t, advanceUntilSignal(t, ts.clockHook, ts.plugin.hooks.replicateSignal))
+	ts.clockHook.Add(time.Second)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	ts.fakeKMSClient.mu.RLock()
+	require.Len(t, ts.fakeKMSClient.replicateKeyCalls, 2, "polling must use DescribeKey")
+	ts.fakeKMSClient.mu.RUnlock()
 
 	enabledAliases := replicas[replicaRegion].store.ListAliases()
 	require.Len(t, enabledAliases, 1)
@@ -3241,7 +3281,8 @@ func TestReplicateKeyRetries(t *testing.T) {
 
 	// Recover, then let the retry through.
 	ts.fakeKMSClient.setReplicateKeyErr(nil)
-	require.NoError(t, advanceUntilSignal(t, ts.clockHook, ts.plugin.hooks.replicateSignal))
+	ts.clockHook.Add(time.Second)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
 
 	require.Len(t, replicas[replicaRegion].store.ListAliases(), 1)
 }
@@ -3284,11 +3325,11 @@ func TestReplicateKeyDiscardsSupersededRequest(t *testing.T) {
 	currentTarget := *currentAliases[0].KeyEntry.KeyID
 
 	// Replay the request belonging to the superseded key.
-	ts.plugin.replicate[replicaRegion] <- replicateRequest{
+	ts.plugin.replicate[replicaRegion].add(replicateRequest{
 		spireKeyID: spireKeyID,
 		keyArn:     supersededArn,
 		aliasName:  aliasName,
-	}
+	})
 	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
 
 	ts.fakeKMSClient.mu.RLock()
@@ -3348,42 +3389,31 @@ func TestReplicateKeyIsolatesFailingRegion(t *testing.T) {
 // TestConfigureReplicaRegions covers validation of the replica region list.
 func TestConfigureReplicaRegions(t *testing.T) {
 	for _, tt := range []struct {
-		name       string
-		multiRegon bool
-		regions    []string
-		err        string
+		name    string
+		regions []string
+		err     string
 	}{
 		{
-			name:       "valid",
-			multiRegon: true,
-			regions:    []string{"ap-northeast-1", "eu-west-1"},
+			name:    "valid",
+			regions: []string{"ap-northeast-1", "eu-west-1"},
 		},
 		{
-			name:       "none configured",
-			multiRegon: true,
+			name: "none configured",
 		},
 		{
-			name:    "requires multi_region",
-			regions: []string{"ap-northeast-1"},
-			err:     "replica_regions requires multi_region to be enabled",
+			name:    "duplicated region",
+			regions: []string{"ap-northeast-1", "ap-northeast-1"},
+			err:     `replica region "ap-northeast-1" is duplicated`,
 		},
 		{
-			name:       "duplicated region",
-			multiRegon: true,
-			regions:    []string{"ap-northeast-1", "ap-northeast-1"},
-			err:        `replica region "ap-northeast-1" is duplicated`,
+			name:    "same as primary region",
+			regions: []string{validRegion},
+			err:     fmt.Sprintf("replica region %q must be different from the configured region", validRegion),
 		},
 		{
-			name:       "same as primary region",
-			multiRegon: true,
-			regions:    []string{validRegion},
-			err:        fmt.Sprintf("replica region %q must be different from the configured region", validRegion),
-		},
-		{
-			name:       "empty region",
-			multiRegon: true,
-			regions:    []string{""},
-			err:        "replica_regions must not contain an empty region",
+			name:    "empty region",
+			regions: []string{""},
+			err:     "replica_regions must not contain an empty region",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3401,9 +3431,8 @@ func TestConfigureReplicaRegions(t *testing.T) {
 				"secret_access_key": %q,
 				"region": %q,
 				"key_identifier_file": %q,
-				"multi_region": %t,
 				"replica_regions": %s
-			}`, validAccessKeyID, validSecretAccessKey, validRegion, getKeyIdentifierFile(t), tt.multiRegon, regions)))
+			}`, validAccessKeyID, validSecretAccessKey, validRegion, getKeyIdentifierFile(t), regions)))
 
 			if tt.err != "" {
 				spiretest.RequireGRPCStatusContains(t, err, codes.InvalidArgument, tt.err)
@@ -3412,6 +3441,19 @@ func TestConfigureReplicaRegions(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestConfigureReplicaRegionsInYAML(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, _ := setupReplicaTest(t, replicaRegion)
+	_, err := ts.plugin.Configure(ctx, &configv1.ConfigureRequest{
+		CoreConfiguration: &configv1.CoreConfiguration{TrustDomain: "test.example.org"},
+		ConfigFormat:      configv1.ConfigFormat_CONFIG_FORMAT_YAML,
+		Configuration: fmt.Sprintf("region: %s\nkey_identifier_value: %s\nreplica_regions:\n  - %s\n",
+			validRegion, validServerID, replicaRegion),
+	})
+	require.NoError(t, err)
+	require.Contains(t, ts.plugin.replicate, replicaRegion)
 }
 
 // TestFetchKeyEntryDetailsFromArn covers the defensive error branches of
@@ -3704,6 +3746,9 @@ func TestDisposeKeysViaTags(t *testing.T) {
 				}
 			}
 
+			ts.fakeKMSClient.setEntries([]fakeKeyEntry{{
+				KeyID: aws.String("other-server-key"),
+			}})
 			ts.fakeTaggingClient.setResources(taggedResources)
 
 			// Block dispose-aliases task so it does not interfere
