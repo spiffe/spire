@@ -28,3 +28,18 @@ func GetTokenExpiry(token string) (time.Time, time.Time, error) {
 	expiresAt := claims.Expiry.Time().UTC()
 	return issuedAt, expiresAt, nil
 }
+
+// GetTokenSubject returns the subject claim from a JWT-SVID. The token
+// signature is not verified.
+func GetTokenSubject(token string) (string, error) {
+	tok, err := jwt.ParseSigned(token, AllowedSignatureAlgorithms)
+	if err != nil {
+		return "", err
+	}
+
+	claims := jwt.Claims{}
+	if err := tok.UnsafeClaimsWithoutVerification(&claims); err != nil {
+		return "", err
+	}
+	return claims.Subject, nil
+}

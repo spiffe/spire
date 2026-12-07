@@ -20,6 +20,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/svid"
 	"github.com/spiffe/spire/pkg/common/backoff"
 	"github.com/spiffe/spire/pkg/common/errorutil"
+	"github.com/spiffe/spire/pkg/common/jwtsvid"
 	"github.com/spiffe/spire/pkg/common/nodeutil"
 	"github.com/spiffe/spire/pkg/common/observer"
 	"github.com/spiffe/spire/pkg/common/rotationutil"
@@ -371,6 +372,15 @@ func (m *manager) FetchJWTSVID(ctx context.Context, entry *common.RegistrationEn
 	isCacheHit := ok && !rotationutil.JWTSVIDExpired(cachedSVID, now)
 
 	newSVID, svidSPIFFEID, err := m.client.NewJWTSVID(ctx, entry.EntryId, audience, isCacheHit)
+	// The server that issued the SVID may have a different view of the
+	// registration entry than the server the entry was synced from (e.g. when
+	// an entry update has not propagated to all servers yet). In that case the
+	// server can sign a JWT-SVID for a SPIFFE ID other than the one the
+	// workload is authorized for, so validate it before returning or caching
+	// it. See the equivalent X.509-SVID validation in fetchX509SVIDs.
+	if err == nil {
+		err = validateJWTSVIDForEntry(newSVID, svidSPIFFEID, spiffeID)
+	}
 	switch {
 	case err == nil:
 	case cachedSVID == nil:
@@ -383,9 +393,27 @@ func (m *manager) FetchJWTSVID(ctx context.Context, entry *common.RegistrationEn
 	}
 
 	if !bypassCache {
-		m.jwtCache.SetJWTSVID(svidSPIFFEID, audience, newSVID)
+		m.jwtCache.SetJWTSVID(spiffeID, audience, newSVID)
 	}
 	return newSVID, nil
+}
+
+// validateJWTSVIDForEntry ensures that a JWT-SVID returned by the server was
+// issued for the expected SPIFFE ID. It checks both the SPIFFE ID the server
+// reports in the response and the subject claim in the signed token.
+func validateJWTSVIDForEntry(svid *client.JWTSVID, reportedID, expectedID spiffeid.ID) error {
+	if reportedID.String() != expectedID.String() {
+		return fmt.Errorf("JWT-SVID issued for unexpected SPIFFE ID %q; expected %q", reportedID, expectedID)
+	}
+
+	subject, err := jwtsvid.GetTokenSubject(svid.Token)
+	if err != nil {
+		return fmt.Errorf("failed to parse JWT-SVID: %w", err)
+	}
+	if subject != expectedID.String() {
+		return fmt.Errorf("JWT-SVID subject %q does not match expected SPIFFE ID %q", subject, expectedID)
+	}
+	return nil
 }
 
 func (m *manager) runSynchronizer(ctx context.Context) error {
