@@ -33,15 +33,17 @@ import (
 	common_cli "github.com/spiffe/spire/pkg/common/cli"
 	"github.com/spiffe/spire/pkg/common/config"
 	"github.com/spiffe/spire/pkg/common/diskcertmanager"
+	"github.com/spiffe/spire/pkg/common/errorutil"
 	"github.com/spiffe/spire/pkg/common/fflag"
 	"github.com/spiffe/spire/pkg/common/health"
 	"github.com/spiffe/spire/pkg/common/log"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
+	"github.com/spiffe/spire/pkg/common/yamlconfig"
 	"github.com/spiffe/spire/pkg/server"
 	"github.com/spiffe/spire/pkg/server/authpolicy"
 	bundleClient "github.com/spiffe/spire/pkg/server/bundle/client"
-	"github.com/spiffe/spire/pkg/server/ca/manager"
+	"github.com/spiffe/spire/pkg/server/ca"
 	"github.com/spiffe/spire/pkg/server/credtemplate"
 	"github.com/spiffe/spire/pkg/server/endpoints/bundle"
 	"github.com/spiffe/spire/pkg/server/plugin/keymanager"
@@ -58,150 +60,163 @@ var defaultRateLimit = true
 
 // Config contains all available configurables, arranged by section
 type Config struct {
-	Server             *serverConfig          `hcl:"server"`
-	Plugins            ast.Node               `hcl:"plugins"`
-	Telemetry          telemetry.FileConfig   `hcl:"telemetry"`
-	HealthChecks       health.Config          `hcl:"health_checks"`
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	Server             *serverConfig          `hcl:"server"        yaml:"server"`
+	Plugins            ast.Node               `hcl:"plugins"       yaml:"-"`
+	PluginsRaw         *yamlconfig.Raw        `hcl:"-" yaml:"plugins"`
+	YAMLUnknownKeys    []string               `hcl:"-" yaml:"-"`
+	ConfigFormat       catalog.ConfigFormat   `hcl:"-" yaml:"-"`
+	Telemetry          telemetry.FileConfig   `hcl:"telemetry"     yaml:"telemetry"`
+	HealthChecks       health.Config          `hcl:"health_checks" yaml:"health_checks"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type serverConfig struct {
-	AdminIDs                     []string             `hcl:"admin_ids"`
-	AgentTTL                     string               `hcl:"agent_ttl"`
-	AuditLogEnabled              bool                 `hcl:"audit_log_enabled"`
-	BindAddress                  string               `hcl:"bind_address"`
-	BindPort                     int                  `hcl:"bind_port"`
-	CAKeyType                    string               `hcl:"ca_key_type"`
-	CASubject                    *caSubjectConfig     `hcl:"ca_subject"`
-	CATTL                        string               `hcl:"ca_ttl"`
-	DataDir                      string               `hcl:"data_dir"`
-	DefaultX509SVIDTTL           string               `hcl:"default_x509_svid_ttl"`
-	DefaultJWTSVIDTTL            string               `hcl:"default_jwt_svid_ttl"`
-	Experimental                 experimentalConfig   `hcl:"experimental"`
-	Federation                   *federationConfig    `hcl:"federation"`
-	DisableJWTSVIDs              bool                 `hcl:"disable_jwt_svids"`
-	JWTIssuer                    string               `hcl:"jwt_issuer"`
-	JWTKeyType                   string               `hcl:"jwt_key_type"`
-	LogFile                      string               `hcl:"log_file"`
-	LogLevel                     string               `hcl:"log_level"`
-	LogFormat                    string               `hcl:"log_format"`
-	LogSourceLocation            bool                 `hcl:"log_source_location"`
-	PruneAttestedNodesExpiredFor string               `hcl:"prune_attested_nodes_expired_for"`
-	PruneAttestedNodesBatchSize  int                  `hcl:"prune_attested_nodes_batch_size"`
-	PruneNonReattestableNodes    bool                 `hcl:"prune_tofu_nodes"`
-	ProxyProtocolTrustedCIDRs    []string             `hcl:"proxy_protocol_trusted_cidrs"`
-	RateLimit                    rateLimitConfig      `hcl:"ratelimit"`
-	SocketPath                   string               `hcl:"socket_path"`
-	TrustDomain                  string               `hcl:"trust_domain"`
-	MaxAttestedNodeInfoStaleness *string              `hcl:"max_attested_node_info_staleness"`
-	TLSConfig                    *tlspolicy.TLSConfig `hcl:"tls_config"`
-	ConfigPath                   string
-	ExpandEnv                    bool
+	AdminIDs                     []string             `hcl:"admin_ids" yaml:"admin_ids"`
+	AgentTTL                     string               `hcl:"agent_ttl" yaml:"agent_ttl"`
+	AuditLogEnabled              bool                 `hcl:"audit_log_enabled" yaml:"audit_log_enabled"`
+	AuditLogExcludeAgentSync     bool                 `hcl:"audit_log_exclude_agent_sync" yaml:"audit_log_exclude_agent_sync"`
+	BindAddress                  string               `hcl:"bind_address" yaml:"bind_address"`
+	BindPort                     int                  `hcl:"bind_port" yaml:"bind_port"`
+	CAKeyType                    string               `hcl:"ca_key_type" yaml:"ca_key_type"`
+	CASubject                    *caSubjectConfig     `hcl:"ca_subject" yaml:"ca_subject"`
+	CATTL                        string               `hcl:"ca_ttl" yaml:"ca_ttl"`
+	DataDir                      string               `hcl:"data_dir" yaml:"data_dir"`
+	DefaultX509SVIDTTL           string               `hcl:"default_x509_svid_ttl" yaml:"default_x509_svid_ttl"`
+	DefaultJWTSVIDTTL            string               `hcl:"default_jwt_svid_ttl" yaml:"default_jwt_svid_ttl"`
+	Experimental                 experimentalConfig   `hcl:"experimental" yaml:"experimental"`
+	Federation                   *federationConfig    `hcl:"federation" yaml:"federation"`
+	DisableJWTSVIDs              bool                 `hcl:"disable_jwt_svids" yaml:"disable_jwt_svids"`
+	JWTIssuer                    string               `hcl:"jwt_issuer" yaml:"jwt_issuer"`
+	JWTKeyType                   string               `hcl:"jwt_key_type" yaml:"jwt_key_type"`
+	LogFile                      string               `hcl:"log_file" yaml:"log_file"`
+	LogFileRotation              *log.RotationConfig  `hcl:"log_file_rotation" yaml:"log_file_rotation"`
+	LogLevel                     string               `hcl:"log_level" yaml:"log_level"`
+	LogFormat                    string               `hcl:"log_format" yaml:"log_format"`
+	LogSourceLocation            bool                 `hcl:"log_source_location" yaml:"log_source_location"`
+	PruneAttestedNodesExpiredFor string               `hcl:"prune_attested_nodes_expired_for" yaml:"prune_attested_nodes_expired_for"`
+	PruneAttestedNodesBatchSize  int                  `hcl:"prune_attested_nodes_batch_size" yaml:"prune_attested_nodes_batch_size"`
+	PruneNonReattestableNodes    bool                 `hcl:"prune_tofu_nodes" yaml:"prune_tofu_nodes"`
+	ProxyProtocolTrustedCIDRs    []string             `hcl:"proxy_protocol_trusted_cidrs" yaml:"proxy_protocol_trusted_cidrs"`
+	RateLimit                    rateLimitConfig      `hcl:"ratelimit" yaml:"ratelimit"`
+	SocketPath                   string               `hcl:"socket_path" yaml:"socket_path"`
+	TrustDomain                  string               `hcl:"trust_domain" yaml:"trust_domain"`
+	MaxAttestedNodeInfoStaleness *string              `hcl:"max_attested_node_info_staleness" yaml:"max_attested_node_info_staleness"`
+	TLSConfig                    *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
+	ConfigPath                   string               `yaml:"-"`
+	ExpandEnv                    bool                 `yaml:"-"`
 
 	// Undocumented configurables
-	ProfilingEnabled bool     `hcl:"profiling_enabled"`
-	ProfilingPort    int      `hcl:"profiling_port"`
-	ProfilingFreq    int      `hcl:"profiling_freq"`
-	ProfilingNames   []string `hcl:"profiling_names"`
+	ProfilingEnabled bool     `hcl:"profiling_enabled" yaml:"profiling_enabled"`
+	ProfilingPort    int      `hcl:"profiling_port"    yaml:"profiling_port"`
+	ProfilingFreq    int      `hcl:"profiling_freq"    yaml:"profiling_freq"`
+	ProfilingNames   []string `hcl:"profiling_names"   yaml:"profiling_names"`
 
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type experimentalConfig struct {
-	AgentSpiffeIdAsSelector bool                        `hcl:"agent_spiffe_id_as_selector"`
-	AuthOpaPolicyEngine     *authpolicy.OpaEngineConfig `hcl:"auth_opa_policy_engine"`
-	CacheReloadInterval     string                      `hcl:"cache_reload_interval"`
-	FullCacheReloadInterval string                      `hcl:"full_cache_reload_interval"`
-	EventsBasedCache        bool                        `hcl:"events_based_cache"`
-	PruneEventsOlderThan    string                      `hcl:"prune_events_older_than"`
-	EventTimeout            string                      `hcl:"event_timeout"`
-	SQLTransactionTimeout   string                      `hcl:"sql_transaction_timeout"`
-	RequirePQKEM            bool                        `hcl:"require_pq_kem"`
-	WITKeyType              string                      `hcl:"wit_key_type"`
-	WITIssuer               string                      `hcl:"wit_issuer"`
+	EnableYAMLConfig           bool                        `hcl:"-" yaml:"enable_yaml_config"`
+	AgentSpiffeIdAsSelector    bool                        `hcl:"agent_spiffe_id_as_selector" yaml:"agent_spiffe_id_as_selector"`
+	AllowNonconformingAgentIDs bool                        `hcl:"allow_nonconforming_agent_ids" yaml:"allow_nonconforming_agent_ids"`
+	AuthOpaPolicyEngine        *authpolicy.OpaEngineConfig `hcl:"auth_opa_policy_engine" yaml:"auth_opa_policy_engine"`
+	CacheReloadInterval        string                      `hcl:"cache_reload_interval" yaml:"cache_reload_interval"`
+	FullCacheReloadInterval    string                      `hcl:"full_cache_reload_interval" yaml:"full_cache_reload_interval"`
+	EventsBasedCache           bool                        `hcl:"events_based_cache" yaml:"events_based_cache"`
+	PruneEventsOlderThan       string                      `hcl:"prune_events_older_than" yaml:"prune_events_older_than"`
+	EventTimeout               string                      `hcl:"event_timeout" yaml:"event_timeout"`
+	SQLTransactionTimeout      string                      `hcl:"sql_transaction_timeout" yaml:"sql_transaction_timeout"`
+	RequirePQKEM               bool                        `hcl:"require_pq_kem" yaml:"require_pq_kem"`
+	EnableWITSVIDs             bool                        `hcl:"enable_wit_svids" yaml:"enable_wit_svids"`
+	WITKeyType                 string                      `hcl:"wit_key_type" yaml:"wit_key_type"`
+	WITIssuer                  string                      `hcl:"wit_issuer" yaml:"wit_issuer"`
+	DefaultWITSVIDTTL          string                      `hcl:"default_wit_svid_ttl" yaml:"default_wit_svid_ttl"`
 
-	Flags fflag.RawConfig `hcl:"feature_flags"`
+	Flags fflag.RawConfig `hcl:"feature_flags" yaml:"feature_flags"`
 
-	NamedPipeName string `hcl:"named_pipe_name"`
+	NamedPipeName string `hcl:"named_pipe_name" yaml:"named_pipe_name"`
 
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type caSubjectConfig struct {
-	Country            []string               `hcl:"country"`
-	Organization       []string               `hcl:"organization"`
-	CommonName         string                 `hcl:"common_name"`
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	Country            []string               `hcl:"country"       yaml:"country"`
+	Organization       []string               `hcl:"organization"  yaml:"organization"`
+	CommonName         string                 `hcl:"common_name"   yaml:"common_name"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type federationConfig struct {
-	BundleEndpoint     *bundleEndpointConfig          `hcl:"bundle_endpoint"`
-	FederatesWith      map[string]federatesWithConfig `hcl:"federates_with"`
-	UnusedKeyPositions map[string][]token.Pos         `hcl:",unusedKeyPositions"`
+	BundleEndpoint     *bundleEndpointConfig          `hcl:"bundle_endpoint" yaml:"bundle_endpoint"`
+	FederatesWith      map[string]federatesWithConfig `hcl:"federates_with"  yaml:"federates_with"`
+	UnusedKeyPositions map[string][]token.Pos         `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type bundleEndpointConfig struct {
-	Address     string `hcl:"address"`
-	Port        int    `hcl:"port"`
-	RefreshHint string `hcl:"refresh_hint"`
+	Address     string `hcl:"address"      yaml:"address"`
+	Port        int    `hcl:"port"         yaml:"port"`
+	RefreshHint string `hcl:"refresh_hint" yaml:"refresh_hint"`
 
-	ACME    *bundleEndpointACMEConfig `hcl:"acme"`
-	Profile ast.Node                  `hcl:"profile"`
+	ACME          *bundleEndpointACMEConfig    `hcl:"acme"    yaml:"acme"`
+	Profile       ast.Node                     `hcl:"profile" yaml:"-"`
+	ProfileConfig *bundleEndpointConfigProfile `hcl:"-" yaml:"profile"`
 
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type bundleEndpointConfigProfile struct {
-	HTTPSSPIFFE        *bundleEndpointProfileHTTPSSPIFFEConfig `hcl:"https_spiffe"`
-	HTTPSWeb           *bundleEndpointProfileHTTPSWebConfig    `hcl:"https_web"`
-	UnusedKeyPositions map[string][]token.Pos                  `hcl:",unusedKeyPositions"`
+	HTTPSSPIFFE        *bundleEndpointProfileHTTPSSPIFFEConfig `hcl:"https_spiffe" yaml:"https_spiffe"`
+	HTTPSWeb           *bundleEndpointProfileHTTPSWebConfig    `hcl:"https_web"    yaml:"https_web"`
+	UnusedKeyPositions map[string][]token.Pos                  `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type bundleEndpointProfileHTTPSWebConfig struct {
-	ACME            *bundleEndpointACMEConfig      `hcl:"acme"`
-	ServingCertFile *bundleEndpointServingCertFile `hcl:"serving_cert_file"`
+	ACME            *bundleEndpointACMEConfig      `hcl:"acme"              yaml:"acme"`
+	ServingCertFile *bundleEndpointServingCertFile `hcl:"serving_cert_file" yaml:"serving_cert_file"`
 }
 
 type bundleEndpointProfileHTTPSSPIFFEConfig struct{}
 
 type bundleEndpointServingCertFile struct {
-	CertFilePath        string        `hcl:"cert_file_path"`
-	KeyFilePath         string        `hcl:"key_file_path"`
-	FileSyncInterval    time.Duration `hcl:"-"`
-	RawFileSyncInterval string        `hcl:"file_sync_interval"`
+	CertFilePath        string        `hcl:"cert_file_path"     yaml:"cert_file_path"`
+	KeyFilePath         string        `hcl:"key_file_path"      yaml:"key_file_path"`
+	FileSyncInterval    time.Duration `hcl:"-"                  yaml:"-"`
+	RawFileSyncInterval string        `hcl:"file_sync_interval" yaml:"file_sync_interval"`
 }
 
 type bundleEndpointACMEConfig struct {
-	DirectoryURL       string                 `hcl:"directory_url"`
-	DomainName         string                 `hcl:"domain_name"`
-	Email              string                 `hcl:"email"`
-	ToSAccepted        bool                   `hcl:"tos_accepted"`
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	DirectoryURL       string                 `hcl:"directory_url" yaml:"directory_url"`
+	DomainName         string                 `hcl:"domain_name"   yaml:"domain_name"`
+	Email              string                 `hcl:"email"         yaml:"email"`
+	ToSAccepted        bool                   `hcl:"tos_accepted"  yaml:"tos_accepted"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type federatesWithConfig struct {
-	BundleEndpointURL     string                 `hcl:"bundle_endpoint_url"`
-	BundleEndpointProfile ast.Node               `hcl:"bundle_endpoint_profile"`
-	UnusedKeyPositions    map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	BundleEndpointURL           string                       `hcl:"bundle_endpoint_url"     yaml:"bundle_endpoint_url"`
+	BundleEndpointProfile       ast.Node                     `hcl:"bundle_endpoint_profile" yaml:"-"`
+	BundleEndpointProfileConfig *bundleEndpointProfileConfig `hcl:"-" yaml:"bundle_endpoint_profile"`
+	BootstrapBundlePath         string                       `hcl:"bootstrap_bundle_path" yaml:"bootstrap_bundle_path"`
+	BootstrapBundleFormat       string                       `hcl:"bootstrap_bundle_format" yaml:"bootstrap_bundle_format"`
+	UnusedKeyPositions          map[string][]token.Pos       `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type bundleEndpointProfileConfig struct {
-	HTTPSSPIFFE        *httpsSPIFFEProfileConfig `hcl:"https_spiffe"`
-	HTTPSWeb           *httpsWebProfileConfig    `hcl:"https_web"`
-	UnusedKeyPositions map[string][]token.Pos    `hcl:",unusedKeyPositions"`
+	HTTPSSPIFFE        *httpsSPIFFEProfileConfig `hcl:"https_spiffe" yaml:"https_spiffe"`
+	HTTPSWeb           *httpsWebProfileConfig    `hcl:"https_web"    yaml:"https_web"`
+	UnusedKeyPositions map[string][]token.Pos    `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type httpsSPIFFEProfileConfig struct {
-	EndpointSPIFFEID   string                 `hcl:"endpoint_spiffe_id"`
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	EndpointSPIFFEID   string                 `hcl:"endpoint_spiffe_id" yaml:"endpoint_spiffe_id"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 type httpsWebProfileConfig struct{}
 
 type rateLimitConfig struct {
-	Attestation        *bool                  `hcl:"attestation"`
-	Signing            *bool                  `hcl:"signing"`
-	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions"`
+	Attestation        *bool                  `hcl:"attestation" yaml:"attestation"`
+	Signing            *bool                  `hcl:"signing"     yaml:"signing"`
+	UnusedKeyPositions map[string][]token.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 func NewRunCommand(ctx context.Context, logOptions []log.Option, allowUnknownConfig bool) cli.Command {
@@ -239,6 +254,16 @@ func Help(name string, writer io.Writer) string {
 }
 
 func LoadConfig(name string, args []string, logOptions []log.Option, output io.Writer, allowUnknownConfig bool) (*server.Config, error) {
+	return loadConfig(name, args, logOptions, output, allowUnknownConfig, false)
+}
+
+// LoadConfigForValidation loads the configuration without opening log_file, so
+// that validating the config of a running server does not touch its log.
+func LoadConfigForValidation(name string, args []string, logOptions []log.Option, output io.Writer) (*server.Config, error) {
+	return loadConfig(name, args, logOptions, output, false, true)
+}
+
+func loadConfig(name string, args []string, logOptions []log.Option, output io.Writer, allowUnknownConfig, skipLogFile bool) (*server.Config, error) {
 	// First parse the CLI flags so we can get the config
 	// file path, if set
 	cliInput, err := parseFlags(name, args, output)
@@ -263,7 +288,7 @@ func LoadConfig(name string, args []string, logOptions []log.Option, output io.W
 		return nil, fmt.Errorf("error loading feature flags: %w", err)
 	}
 
-	return NewServerConfig(input, logOptions, allowUnknownConfig)
+	return newServerConfig(input, logOptions, allowUnknownConfig, skipLogFile)
 }
 
 // Run the SPIFFE Server
@@ -287,7 +312,7 @@ func (cmd *Command) Run(args []string) int {
 	defer stop()
 
 	err = s.Run(ctx)
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if err != nil && !errorutil.IsCanceled(err) {
 		c.Log.WithError(err).Error("Server crashed")
 		return 1
 	}
@@ -328,6 +353,16 @@ func ParseFile(path string, expandEnv bool) (*Config, error) {
 	// If envTemplate flag is passed, substitute $VARIABLES in configuration file
 	if expandEnv {
 		data = config.ExpandEnv(data)
+	}
+
+	if catalog.ConfigFormatFromPath(path) == catalog.ConfigFormatYAML {
+		unknownKeys, err := yamlconfig.DecodeLenient(data, c)
+		if err != nil {
+			return nil, fmt.Errorf("unable to decode configuration at %q: %w", path, err)
+		}
+		c.YAMLUnknownKeys = unknownKeys
+		c.ConfigFormat = catalog.ConfigFormatYAML
+		return c, nil
 	}
 
 	if err := hcl.Decode(&c, data); err != nil {
@@ -385,6 +420,10 @@ func mergeInput(fileInput *Config, cliInput *serverConfig) (*Config, error) {
 }
 
 func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool) (*server.Config, error) {
+	return newServerConfig(c, logOptions, allowUnknownConfig, false)
+}
+
+func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skipLogFile bool) (*server.Config, error) {
 	sc := &server.Config{}
 
 	if err := validateConfig(c); err != nil {
@@ -398,10 +437,10 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 	if c.Server.LogSourceLocation {
 		logOptions = append(logOptions, log.WithSourceLocation())
 	}
-	var reopenableFile *log.ReopenableFile
-	if c.Server.LogFile != "" {
+	var reopenableFile log.ReopenableWriteCloser
+	if c.Server.LogFile != "" && !skipLogFile {
 		var err error
-		reopenableFile, err = log.NewReopenableFile(c.Server.LogFile)
+		reopenableFile, err = log.NewOutputFile(c.Server.LogFile, c.Server.LogFileRotation)
 		if err != nil {
 			return nil, err
 		}
@@ -433,6 +472,7 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 
 	sc.DataDir = c.Server.DataDir
 	sc.AuditLogEnabled = c.Server.AuditLogEnabled
+	sc.AuditLogExcludeAgentSync = c.Server.AuditLogExcludeAgentSync
 	sc.ProxyProtocolTrustedCIDRs = c.Server.ProxyProtocolTrustedCIDRs
 
 	td, err := spiffeid.TrustDomainFromString(c.Server.TrustDomain)
@@ -504,11 +544,16 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 			switch {
 			case config.BundleEndpointProfile != nil:
 				trustDomainConfig, err = parseBundleEndpointProfile(config)
-				if err != nil {
-					return nil, fmt.Errorf("error parsing federation relationship for trust domain %q: %w", trustDomain, err)
-				}
+			case config.BundleEndpointProfileConfig != nil:
+				trustDomainConfig, err = parseBundleEndpointProfileFromConfig(config)
 			default:
 				return nil, fmt.Errorf("federation configuration for trust domain %q: missing bundle endpoint configuration", trustDomain)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("error parsing federation relationship for trust domain %q: %w", trustDomain, err)
+			}
+			if err := validateFederatesWithBootstrap(td, trustDomainConfig); err != nil {
+				return nil, fmt.Errorf("error parsing federation relationship for trust domain %q: %w", trustDomain, err)
 			}
 			federatesWith[td] = *trustDomainConfig
 		}
@@ -579,6 +624,16 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 		sc.JWTSVIDTTL = credtemplate.DefaultJWTSVIDTTL
 	}
 
+	if c.Server.Experimental.DefaultWITSVIDTTL != "" {
+		ttl, err := time.ParseDuration(c.Server.Experimental.DefaultWITSVIDTTL)
+		if err != nil {
+			return nil, fmt.Errorf("could not parse default WIT SVID ttl %q: %w", c.Server.Experimental.DefaultWITSVIDTTL, err)
+		}
+		sc.WITSVIDTTL = ttl
+	} else {
+		sc.WITSVIDTTL = credtemplate.DefaultWITSVIDTTL
+	}
+
 	if c.Server.CATTL != "" {
 		ttl, err := time.ParseDuration(c.Server.CATTL)
 		if err != nil {
@@ -588,6 +643,7 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 	}
 
 	sc.Experimental.AgentSpiffeIdAsSelector = c.Server.Experimental.AgentSpiffeIdAsSelector
+	sc.Experimental.AllowNonconformingAgentIDs = c.Server.Experimental.AllowNonconformingAgentIDs
 
 	// If the configured TTLs can lead to surprises, then do our best to log an
 	// accurate message and guide the user to resolution
@@ -604,6 +660,10 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 			name: "default_jwt_svid_ttl",
 			ttl:  sc.JWTSVIDTTL,
 		},
+		{
+			name: "default_wit_svid_ttl",
+			ttl:  sc.WITSVIDTTL,
+		},
 	}
 	if sc.AgentTTL != 0 {
 		ttlChecks = append(ttlChecks, ttlCheck{
@@ -617,7 +677,7 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 			var message string
 
 			switch {
-			case ttlCheck.ttl < manager.MaxSVIDTTL():
+			case ttlCheck.ttl < ca.MaxSVIDTTL():
 				// TTL is smaller than our cap, but the CA TTL
 				// is not large enough to accommodate it
 				message = fmt.Sprintf("%s is too high for the configured "+
@@ -627,7 +687,7 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 					"when CA rotations are scheduled.",
 					ttlCheck.name, ttlCheck.name, printMaxSVIDTTL(sc.CATTL), printMinCATTL(ttlCheck.ttl), ttlCheck.name,
 				)
-			case sc.CATTL < manager.MinCATTLForSVIDTTL(manager.MaxSVIDTTL()):
+			case sc.CATTL < ca.MinCATTLForSVIDTTL(ca.MaxSVIDTTL()):
 				// TTL is larger than our cap, it needs to be
 				// decreased no matter what. Additionally, the CA TTL is
 				// too small to accommodate the maximum SVID TTL.
@@ -636,7 +696,7 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 					"may be issued. Please set %s to %v or less, and the "+
 					"ca_ttl to %v or more, to guarantee the full %s "+
 					"lifetime when CA rotations are scheduled.",
-					ttlCheck.name, ttlCheck.name, printDuration(manager.MaxSVIDTTL()), printMinCATTL(manager.MaxSVIDTTL()), ttlCheck.name,
+					ttlCheck.name, ttlCheck.name, printDuration(ca.MaxSVIDTTL()), printMinCATTL(ca.MaxSVIDTTL()), ttlCheck.name,
 				)
 			default:
 				// TTL is larger than our cap and needs to be
@@ -648,7 +708,14 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 					ttlCheck.name, ttlCheck.name, printMaxSVIDTTL(sc.CATTL), ttlCheck.name,
 				)
 			}
-			sc.Log.Warn(message)
+			sc.Log.WithFields(logrus.Fields{
+				telemetry.Alert:        true,
+				telemetry.AlertType:    telemetry.ShortenedLifetimeAlertType,
+				telemetry.TTLName:      ttlCheck.name,
+				telemetry.RequestedTTL: ttlCheck.ttl.Seconds(),
+				telemetry.MaxTTL:       ca.MaxSVIDTTLForCATTL(sc.CATTL).Seconds(),
+				telemetry.CATTL:        sc.CATTL.Seconds(),
+			}).Warn(message)
 		}
 	}
 
@@ -698,11 +765,24 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 		sc.CASubject = credtemplate.DefaultX509CASubject()
 	}
 
-	sc.PluginConfigs, err = catalog.PluginConfigsFromHCLNode(c.Plugins)
+	var pluginConfigs catalog.PluginConfigs
+	if c.ConfigFormat == catalog.ConfigFormatYAML {
+		sc.Log.Warn("YAML configuration support is experimental and may change in future versions")
+		pluginConfigs, err = catalog.PluginConfigsFromYAML(c.PluginsRaw)
+	} else {
+		pluginConfigs, err = catalog.PluginConfigsFromHCLNode(c.Plugins)
+	}
 	if err != nil {
 		return nil, err
 	}
+	sc.PluginConfigs = pluginConfigs
 	sc.Telemetry = c.Telemetry
+	if err := c.HealthChecks.ParseCheckInterval(); err != nil {
+		return nil, err
+	}
+	if err := c.HealthChecks.Validate(); err != nil {
+		return nil, err
+	}
 	sc.HealthChecks = c.HealthChecks
 
 	if c.Server.PruneAttestedNodesExpiredFor != "" {
@@ -723,10 +803,7 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 	}
 	sc.DisableJWTSVIDs = c.Server.DisableJWTSVIDs
 
-	sc.DisableWITSVIDs = true
-	if fflag.IsSet(fflag.FlagWITSVID) {
-		sc.DisableWITSVIDs = false
-	}
+	sc.DisableWITSVIDs = !c.Server.Experimental.EnableWITSVIDs
 
 	if !allowUnknownConfig {
 		if err := checkForUnknownConfig(c, sc.Log); err != nil {
@@ -797,8 +874,9 @@ func NewServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig bool
 }
 
 func setBundleEndpointConfigProfile(config *bundleEndpointConfig, dataDir string, log logrus.FieldLogger, federationConfig *server.FederationConfig) error {
+	hasProfile := config.Profile != nil || config.ProfileConfig != nil
 	switch {
-	case config.ACME != nil && config.Profile != nil:
+	case config.ACME != nil && hasProfile:
 		return errors.New("either bundle endpoint 'acme' or 'profile' can be set, but not both")
 
 	case config.ACME != nil:
@@ -809,7 +887,7 @@ func setBundleEndpointConfigProfile(config *bundleEndpointConfig, dataDir string
 		federationConfig.BundleEndpoint.ACME = configToACMEConfig(config.ACME, dataDir)
 		return nil
 
-	case config.Profile == nil:
+	case !hasProfile:
 		log.WithFields(logrus.Fields{
 			telemetry.Alert:     true,
 			telemetry.AlertType: telemetry.DeprecatedConfigAlertType,
@@ -817,17 +895,22 @@ func setBundleEndpointConfigProfile(config *bundleEndpointConfig, dataDir string
 		return nil
 	}
 
-	// Profile is set, parse it
-	configString, err := parseBundleEndpointProfileASTNode(config.Profile)
-	if err != nil {
-		return err
+	profileConfig := config.ProfileConfig
+	if profileConfig == nil {
+		configString, err := parseBundleEndpointProfileASTNode(config.Profile)
+		if err != nil {
+			return err
+		}
+
+		profileConfig = new(bundleEndpointConfigProfile)
+		if err := hcl.Decode(profileConfig, configString); err != nil {
+			return fmt.Errorf("failed to decode configuration: %w", err)
+		}
+	} else if profileConfig.HTTPSWeb != nil && profileConfig.HTTPSSPIFFE != nil {
+		return errors.New("exactly one bundle endpoint profile is expected")
 	}
 
-	profileConfig := new(bundleEndpointConfigProfile)
-	if err := hcl.Decode(profileConfig, configString); err != nil {
-		return fmt.Errorf("failed to decode configuration: %w", err)
-	}
-
+	var err error
 	switch {
 	case profileConfig.HTTPSWeb != nil:
 		switch {
@@ -861,12 +944,15 @@ func configToACMEConfig(acme *bundleEndpointACMEConfig, dataDir string) *bundle.
 }
 
 func configToDiskCertManager(serviceCertFile *bundleEndpointServingCertFile, log logrus.FieldLogger) (*diskcertmanager.DiskCertManager, error) {
-	fileSyncInterval, err := time.ParseDuration(serviceCertFile.RawFileSyncInterval)
-	if err != nil {
-		return nil, err
+	// file_sync_interval is optional. When it is not set, the default below applies.
+	if serviceCertFile.RawFileSyncInterval != "" {
+		fileSyncInterval, err := time.ParseDuration(serviceCertFile.RawFileSyncInterval)
+		if err != nil {
+			return nil, err
+		}
+		serviceCertFile.FileSyncInterval = fileSyncInterval
 	}
 
-	serviceCertFile.FileSyncInterval = fileSyncInterval
 	if serviceCertFile.FileSyncInterval == time.Duration(0) {
 		serviceCertFile.FileSyncInterval = time.Hour
 	}
@@ -882,6 +968,14 @@ func configToDiskCertManager(serviceCertFile *bundleEndpointServingCertFile, log
 	)
 }
 
+func parseBundleEndpointProfileFromConfig(config federatesWithConfig) (*bundleClient.TrustDomainConfig, error) {
+	profileConfig := config.BundleEndpointProfileConfig
+	if profileConfig.HTTPSWeb != nil && profileConfig.HTTPSSPIFFE != nil {
+		return nil, errors.New("exactly one bundle endpoint profile is expected")
+	}
+	return trustDomainConfigFromProfile(config, profileConfig)
+}
+
 func parseBundleEndpointProfile(config federatesWithConfig) (trustDomainConfig *bundleClient.TrustDomainConfig, err error) {
 	configString, err := parseBundleEndpointProfileASTNode(config.BundleEndpointProfile)
 	if err != nil {
@@ -892,7 +986,10 @@ func parseBundleEndpointProfile(config federatesWithConfig) (trustDomainConfig *
 	if err := hcl.Decode(profileConfig, configString); err != nil {
 		return nil, fmt.Errorf("failed to decode configuration: %w", err)
 	}
+	return trustDomainConfigFromProfile(config, profileConfig)
+}
 
+func trustDomainConfigFromProfile(config federatesWithConfig, profileConfig *bundleEndpointProfileConfig) (*bundleClient.TrustDomainConfig, error) {
 	var endpointProfile bundleClient.EndpointProfileInfo
 	switch {
 	case profileConfig.HTTPSWeb != nil:
@@ -907,10 +1004,41 @@ func parseBundleEndpointProfile(config federatesWithConfig) (trustDomainConfig *
 		return nil, errors.New(`no bundle endpoint profile defined; current supported profiles are "https_spiffe" and 'https_web"`)
 	}
 
+	format := strings.ToLower(strings.TrimSpace(config.BootstrapBundleFormat))
+	if config.BootstrapBundlePath != "" && format == "" {
+		format = bundleClient.BootstrapBundleFormatPEM
+	}
+
 	return &bundleClient.TrustDomainConfig{
-		EndpointURL:     config.BundleEndpointURL,
-		EndpointProfile: endpointProfile,
+		EndpointURL:           config.BundleEndpointURL,
+		EndpointProfile:       endpointProfile,
+		BootstrapBundlePath:   config.BootstrapBundlePath,
+		BootstrapBundleFormat: format,
 	}, nil
+}
+
+func validateFederatesWithBootstrap(td spiffeid.TrustDomain, cfg *bundleClient.TrustDomainConfig) error {
+	if cfg.BootstrapBundleFormat != "" && cfg.BootstrapBundlePath == "" {
+		return errors.New("bootstrap_bundle_format is set but bootstrap_bundle_path is empty")
+	}
+	if cfg.BootstrapBundlePath == "" {
+		return nil
+	}
+
+	switch cfg.BootstrapBundleFormat {
+	case bundleClient.BootstrapBundleFormatPEM, bundleClient.BootstrapBundleFormatSPIFFE:
+	default:
+		return fmt.Errorf("bootstrap_bundle_format must be %q or %q", bundleClient.BootstrapBundleFormatPEM, bundleClient.BootstrapBundleFormatSPIFFE)
+	}
+
+	spiffeProfile, ok := cfg.EndpointProfile.(bundleClient.HTTPSSPIFFEProfile)
+	if !ok {
+		return errors.New("bootstrap_bundle_path is only supported with the https_spiffe bundle endpoint profile")
+	}
+	if spiffeProfile.EndpointSPIFFEID.TrustDomain() != td {
+		return errors.New("bootstrap_bundle_path is only supported when the endpoint SPIFFE ID is in the federated trust domain")
+	}
+	return nil
 }
 
 func parseBundleEndpointProfileASTNode(node ast.Node) (string, error) {
@@ -935,6 +1063,10 @@ func validateConfig(c *Config) error {
 		return errors.New("server section must be configured")
 	}
 
+	if c.ConfigFormat == catalog.ConfigFormatYAML && !c.Server.Experimental.EnableYAMLConfig {
+		return errors.New("YAML configuration is experimental: set experimental.enable_yaml_config to true to use it")
+	}
+
 	if c.Server.BindAddress == "" || c.Server.BindPort == 0 {
 		return errors.New("bind_address and bind_port must be configured")
 	}
@@ -947,8 +1079,17 @@ func validateConfig(c *Config) error {
 		return errors.New("data_dir must be configured")
 	}
 
-	if c.Plugins == nil {
+	if c.Plugins == nil && c.PluginsRaw == nil {
 		return errors.New("plugins section must be configured")
+	}
+
+	if c.Server.LogFileRotation != nil {
+		if c.Server.LogFile == "" {
+			return errors.New("log_file must be configured to use log_file_rotation")
+		}
+		if err := c.Server.LogFileRotation.Validate(); err != nil {
+			return fmt.Errorf("invalid log_file_rotation configuration: %w", err)
+		}
 	}
 
 	if c.Server.Federation != nil {
@@ -1003,6 +1144,11 @@ func checkForUnknownConfig(c *Config, l logrus.FieldLogger) (err error) {
 		err = errors.New("unknown configuration detected")
 	}
 
+	if len(c.YAMLUnknownKeys) != 0 {
+		l.WithField("keys", strings.Join(c.YAMLUnknownKeys, ",")).Error("Unknown configuration detected")
+		err = errors.New("unknown configuration detected")
+	}
+
 	if len(c.UnusedKeyPositions) != 0 {
 		detectedUnknown("top-level", c.UnusedKeyPositions)
 	}
@@ -1014,6 +1160,10 @@ func checkForUnknownConfig(c *Config, l logrus.FieldLogger) (err error) {
 
 		if cs := c.Server.CASubject; cs != nil && len(cs.UnusedKeyPositions) != 0 {
 			detectedUnknown("ca_subject", cs.UnusedKeyPositions)
+		}
+
+		if lr := c.Server.LogFileRotation; lr != nil && len(lr.UnusedKeyPositions) != 0 {
+			detectedUnknown("log_file_rotation", lr.UnusedKeyPositions)
 		}
 
 		if rl := c.Server.RateLimit; len(rl.UnusedKeyPositions) != 0 {
@@ -1114,17 +1264,17 @@ func defaultConfig() *Config {
 // a scheduled CA rotation, this function will return false. This method should
 // be called for each SVID TTL we may use
 func hasCompatibleTTL(caTTL time.Duration, svidTTL time.Duration) bool {
-	return svidTTL <= manager.MaxSVIDTTLForCATTL(caTTL)
+	return svidTTL <= ca.MaxSVIDTTLForCATTL(caTTL)
 }
 
 // printMaxSVIDTTL calculates the display string for a sufficiently short SVID TTL
 func printMaxSVIDTTL(caTTL time.Duration) string {
-	return printDuration(manager.MaxSVIDTTLForCATTL(caTTL))
+	return printDuration(ca.MaxSVIDTTLForCATTL(caTTL))
 }
 
 // printMinCATTL calculates the display string for a sufficiently large CA TTL
 func printMinCATTL(svidTTL time.Duration) string {
-	return printDuration(manager.MinCATTLForSVIDTTL(svidTTL))
+	return printDuration(ca.MinCATTLForSVIDTTL(svidTTL))
 }
 
 func printDuration(d time.Duration) string {

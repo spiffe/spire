@@ -62,7 +62,8 @@ func (j *Journal) AppendX509CA(ctx context.Context, slotID string, issuedAt time
 	j.entries.X509CAs = append(j.entries.X509CAs, &journal.X509CAEntry{
 		SlotId:              slotID,
 		IssuedAt:            issuedAt.Unix(),
-		NotAfter:            x509CA.Certificate.NotAfter.Unix(),
+		NotAfter:            x509CA.NotAfter.Unix(),
+		NotAfterIsEffective: true,
 		Certificate:         x509CA.Certificate.Raw,
 		UpstreamChain:       chainDER(x509CA.UpstreamChain),
 		Status:              journal.Status_PREPARED,
@@ -90,7 +91,7 @@ func (j *Journal) UpdateX509CAStatus(ctx context.Context, authorityID string, st
 			found = true
 			entry.Status = status
 			if status == journal.Status_ACTIVE {
-				j.activeX509AuthorityID = entry.AuthorityId
+				j.activeX509AuthorityID = activeAuthorityID(entry)
 			}
 			break
 		}
@@ -98,6 +99,39 @@ func (j *Journal) UpdateX509CAStatus(ctx context.Context, authorityID string, st
 
 	if !found {
 		return fmt.Errorf("no journal entry found with authority ID %q", authorityID)
+	}
+
+	return j.save(ctx)
+}
+
+// activeAuthorityID returns the authority ID that identifies the CA journal of
+// this server in the datastore. It is calculated from the public key of the CA
+// certificate instead of taken from its subject key ID, since an upstream
+// authority may have derived that one in a different way than findCAJournal
+// does. If the certificate can't be parsed, the authority ID of the entry is
+// used.
+func activeAuthorityID(entry *journal.X509CAEntry) string {
+	cert, err := x509.ParseCertificate(entry.Certificate)
+	if err != nil {
+		return entry.AuthorityId
+	}
+	subjectKeyID, err := x509util.GetSubjectKeyID(cert.PublicKey)
+	if err != nil {
+		return entry.AuthorityId
+	}
+	return x509util.SubjectKeyIDToString(subjectKeyID)
+}
+
+// UpdateX509CAExpirations updates the expiration of stored X509CA entries.
+func (j *Journal) UpdateX509CAExpirations(ctx context.Context, expirations map[string]time.Time) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	for _, entry := range j.entries.X509CAs {
+		if expiration, ok := expirations[string(entry.Certificate)]; ok {
+			entry.NotAfter = expiration.Unix()
+			entry.NotAfterIsEffective = true
+		}
 	}
 
 	return j.save(ctx)
@@ -258,26 +292,32 @@ func (j *Journal) findCAJournal(ctx context.Context) (*datastore.CAJournal, erro
 	}
 
 	for _, k := range kmKeys {
-		subjectKeyID, err := x509util.GetSubjectKeyID(k.Public())
+		// The active authority ID is the subject key ID of the CA certificate,
+		// which the upstream authority may have derived with a different hash
+		// than the one SPIRE uses (e.g. SHA-256 instead of SHA-1), so try
+		// every derivation.
+		subjectKeyIDs, err := x509util.GetSubjectKeyIDs(k.Public())
 		if err != nil {
 			return nil, fmt.Errorf("failed to calculate the subject key identifier for public key with ID %q", k.ID())
 		}
 
-		authorityID := x509util.SubjectKeyIDToString(subjectKeyID)
-		caJournal, err := ds.FetchCAJournal(ctx, authorityID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch CA journal from datastore: %w", err)
-		}
-		if caJournal != nil {
-			// There is a CA journal record that has an active X509 authority
-			// ID that matches with one of the public keys of this server. This
-			// means that this record belongs to this server.
-			j.config.log.WithFields(logrus.Fields{
-				telemetry.CAJournalID:      caJournal.ID,
-				telemetry.LocalAuthorityID: authorityID,
-			}).Debug("Found a CA journal record that matches with a local X509 authority ID")
+		for _, subjectKeyID := range subjectKeyIDs {
+			authorityID := x509util.SubjectKeyIDToString(subjectKeyID)
+			caJournal, err := ds.FetchCAJournal(ctx, authorityID)
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch CA journal from datastore: %w", err)
+			}
+			if caJournal != nil {
+				// There is a CA journal record that has an active X509 authority
+				// ID that matches with one of the public keys of this server. This
+				// means that this record belongs to this server.
+				j.config.log.WithFields(logrus.Fields{
+					telemetry.CAJournalID:      caJournal.ID,
+					telemetry.LocalAuthorityID: authorityID,
+				}).Debug("Found a CA journal record that matches with a local X509 authority ID")
 
-			return caJournal, nil
+				return caJournal, nil
+			}
 		}
 	}
 
@@ -329,6 +369,7 @@ func loadJournalFromDS(ctx context.Context, config *journalConfig) (*Journal, er
 	}
 
 	j.caJournalID = caJournal.ID
+	j.activeX509AuthorityID = caJournal.ActiveX509AuthorityID
 	if err := proto.Unmarshal(caJournal.Data, j.entries); err != nil {
 		return nil, fmt.Errorf("unable to unmarshal entries from CA journal record: %w", err)
 	}

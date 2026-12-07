@@ -21,6 +21,7 @@ import (
 	"github.com/spiffe/spire/test/testca"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -48,7 +49,7 @@ func TestLRUCacheFetchWorkloadUpdate(t *testing.T) {
 	cache.UpdateEntries(updateEntries, nil)
 
 	workloadUpdate := cache.FetchWorkloadUpdate(makeSelectors("A", "B"))
-	assert.Len(t, workloadUpdate.Identities, 0, "identities should not be returned that don't have SVIDs")
+	assert.Empty(t, workloadUpdate.Identities, "identities should not be returned that don't have SVIDs")
 
 	cache.UpdateSVIDs(makeX509SVIDs(foo, bar))
 
@@ -61,6 +62,38 @@ func TestLRUCacheFetchWorkloadUpdate(t *testing.T) {
 			{Entry: foo},
 		},
 	}, workloadUpdate)
+}
+
+func TestLRUCacheFetchEntriesAndBundles(t *testing.T) {
+	cache := newTestLRUCache(t)
+	// populate the cache with FOO and BAR without SVIDS
+	foo := makeRegistrationEntry("FOO", "A")
+	bar := makeRegistrationEntry("BAR", "B")
+	bar.FederatesWith = makeFederatesWith(otherBundleV1)
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1, otherBundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+
+	// entries and their federated bundles are returned even though no SVIDs
+	// have been minted for them.
+	assert.Equal(t, &EntriesAndBundlesUpdate{
+		Entries:          []*common.RegistrationEntry{bar, foo},
+		Bundle:           bundleV1,
+		FederatedBundles: makeBundles(otherBundleV1),
+	}, cache.FetchEntriesAndBundles(makeSelectors("A", "B")))
+
+	// bundles for trust domains not federated with by the matching entries
+	// are not returned.
+	assert.Equal(t, &EntriesAndBundlesUpdate{
+		Entries:          []*common.RegistrationEntry{foo},
+		Bundle:           bundleV1,
+		FederatedBundles: makeBundles(),
+	}, cache.FetchEntriesAndBundles(makeSelectors("A")))
+
+	// fetching does not cause SVIDs to be minted.
+	assert.Zero(t, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Zero(t, cache.records[bar.EntryId].activeSubscriberCount)
 }
 
 func TestLRUCacheMatchingRegistrationIdentities(t *testing.T) {
@@ -215,6 +248,200 @@ func TestLRUCacheSomeSubscribersNotifiedOnFederatedBundleChange(t *testing.T) {
 	assertNoX509WorkloadUpdate(t, subB)
 }
 
+func TestLRUCacheSubscribersNotifiedOnFederatedBundleRemoval(t *testing.T) {
+	cache := newTestLRUCache(t)
+
+	// initialize the cache with an entry FOO that has a valid SVID, selector
+	// "A", and federates with otherdomain.test
+	foo := makeRegistrationEntry("FOO", "A")
+	foo.FederatesWith = makeFederatesWith(otherBundleV1)
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1, otherBundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo),
+	}, nil)
+	cache.UpdateSVIDs(makeX509SVIDs(foo))
+
+	// subscribe to A and B and assert initial updates are received.
+	subA := subscribeToWorkloadUpdates(t, cache, makeSelectors("A"))
+	defer subA.Finish()
+	update := requireX509WorkloadUpdate(t, subA)
+	require.Contains(t, update.FederatedBundles, trustDomain2)
+
+	subB := subscribeToWorkloadUpdates(t, cache, makeSelectors("B"))
+	defer subB.Finish()
+	assertAnyX509WorkloadUpdate(t, subB)
+
+	// remove the federated bundle and make sure subA is notified and no
+	// longer has the federated bundle, but subB is not notified.
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo),
+	}, nil)
+	update = requireX509WorkloadUpdate(t, subA)
+	assert.True(t, update.Bundle.Equal(bundleV1), "bundles don't match")
+	assert.Equal(t, []X509Identity{{Entry: foo}}, update.Identities)
+	assert.Empty(t, update.FederatedBundles)
+	assertNoX509WorkloadUpdate(t, subB)
+}
+
+func TestLRUCacheEntryAndBundleSubscriberNotifications(t *testing.T) {
+	cache := newTestLRUCache(t)
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles: makeBundles(bundleV1),
+	}, nil)
+
+	// the first update is available as soon as the subscriber is created,
+	// even though no entries match yet.
+	sub := cache.SubscribeToEntryAndBundleUpdates(makeSelectors("A"))
+	defer sub.Finish()
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{Bundle: bundleV1})
+
+	// add FOO, which matches the subscriber and federates with
+	// otherdomain.test.
+	foo := makeRegistrationEntry("FOO", "A")
+	foo.FederatesWith = makeFederatesWith(otherBundleV1)
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1, otherBundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{
+		Entries:          []*common.RegistrationEntry{foo},
+		Bundle:           bundleV1,
+		FederatedBundles: makeBundles(otherBundleV1),
+	})
+
+	// entry and bundle subscribers are not concerned with SVIDs.
+	cache.UpdateSVIDs(makeX509SVIDs(foo))
+	assertNoEntriesAndBundlesUpdate(t, sub)
+
+	// neither entries nor bundles relevant to the subscriber change.
+	bar := makeRegistrationEntry("BAR", "B")
+	unrelatedBundle := spiffebundle.FromX509Authorities(spiffeid.RequireTrustDomainFromString("unrelated.test"), []*x509.Certificate{{Raw: []byte{6}}})
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1, otherBundleV1, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assertNoEntriesAndBundlesUpdate(t, sub)
+
+	// the federated bundle is updated.
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1, otherBundleV2, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{
+		Entries:          []*common.RegistrationEntry{foo},
+		Bundle:           bundleV1,
+		FederatedBundles: makeBundles(otherBundleV2),
+	})
+
+	// the federated bundle is removed.
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{
+		Entries: []*common.RegistrationEntry{foo},
+		Bundle:  bundleV1,
+	})
+
+	// the bundle for the agent trust domain is updated.
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV2, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{
+		Entries: []*common.RegistrationEntry{foo},
+		Bundle:  bundleV2,
+	})
+
+	// FOO stops federating with otherdomain.test, which is added back.
+	foo = makeRegistrationEntry("FOO", "A")
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV2, otherBundleV2, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{
+		Entries: []*common.RegistrationEntry{foo},
+		Bundle:  bundleV2,
+	})
+
+	// FOO no longer matches the subscriber.
+	foo = makeRegistrationEntry("FOO", "A", "B")
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV2, otherBundleV2, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{Bundle: bundleV2})
+
+	// FOO matches again, then is removed.
+	foo = makeRegistrationEntry("FOO", "A")
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV2, otherBundleV2, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{
+		Entries: []*common.RegistrationEntry{foo},
+		Bundle:  bundleV2,
+	})
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV2, otherBundleV2, unrelatedBundle),
+		RegistrationEntries: makeRegistrationEntries(bar),
+	}, nil)
+	assertEntriesAndBundlesUpdateEqual(t, sub, &EntriesAndBundlesUpdate{Bundle: bundleV2})
+}
+
+func TestLRUCacheEntryAndBundleSubscriberDoesNotRequireSVIDs(t *testing.T) {
+	cache := newTestLRUCache(t)
+
+	// an entry and bundle subscriber that exists before the entries are
+	// created must not be counted when the entries are indexed.
+	subAB := cache.SubscribeToEntryAndBundleUpdates(makeSelectors("A", "B"))
+	defer subAB.Finish()
+
+	foo := makeRegistrationEntry("FOO", "A")
+	foo.AdditionalAttributes = &common.RegistrationEntry_AdditionalAttributes{
+		DisableX509SvidPrefetch: true,
+	}
+	bar := makeRegistrationEntry("BAR", "A", "B")
+	bar.AdditionalAttributes = &common.RegistrationEntry_AdditionalAttributes{
+		DisableX509SvidPrefetch: true,
+	}
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assert.Zero(t, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Zero(t, cache.records[bar.EntryId].activeSubscriberCount)
+
+	// nor must one created afterwards.
+	subA := cache.SubscribeToEntryAndBundleUpdates(makeSelectors("A"))
+	defer subA.Finish()
+	assert.Zero(t, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Zero(t, cache.records[bar.EntryId].activeSubscriberCount)
+
+	// so no SVIDs are minted for the entries.
+	cache.SyncSVIDsWithSubscribers()
+	assert.Empty(t, cache.GetStaleEntries())
+
+	// finishing an entry and bundle subscriber must not affect the count of
+	// workload update subscribers.
+	workloadSub := cache.NewSubscriber(makeSelectors("A"))
+	defer workloadSub.Finish()
+	assert.Equal(t, 1, cache.records[foo.EntryId].activeSubscriberCount)
+	subA.Finish()
+	assert.Equal(t, 1, cache.records[foo.EntryId].activeSubscriberCount)
+	workloadSub.Finish()
+	assert.Zero(t, cache.records[foo.EntryId].activeSubscriberCount)
+
+	// selector indices are cleaned up once the subscribers and entries are
+	// gone.
+	subAB.Finish()
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles: makeBundles(bundleV1),
+	}, nil)
+	assert.Empty(t, cache.selectors)
+}
+
 func TestLRUCacheSubscribersGetEntriesWithSelectorSubsets(t *testing.T) {
 	cache := newTestLRUCache(t)
 
@@ -352,6 +579,117 @@ func TestLRUCacheSubscriberNotificationsOnSelectorChanges(t *testing.T) {
 		Bundle:     bundleV1,
 		Identities: []X509Identity{{Entry: foo}},
 	})
+}
+
+func TestLRUCacheSVIDDroppedWhenEntryInvalidatesIt(t *testing.T) {
+	cache := newTestLRUCache(t)
+
+	foo := makeRegistrationEntry("FOO", "A")
+	foo.RevisionNumber = 1
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo),
+	}, nil)
+	cache.UpdateSVIDs(makeX509SVIDs(foo))
+
+	subA := subscribeToWorkloadUpdates(t, cache, makeSelectors("A"))
+	defer subA.Finish()
+	assertX509WorkloadUpdateEqual(t, subA, &X509WorkloadUpdate{
+		Bundle:     bundleV1,
+		Identities: []X509Identity{{Entry: foo}},
+	})
+	subB := cache.NewSubscriber(makeSelectors("B"))
+	defer subB.Finish()
+
+	// Change both the SPIFFE ID and the selectors. Neither subscriber may get
+	// the SVID issued for the old SPIFFE ID.
+	foo = makeRegistrationEntry("FOO", "B")
+	foo.SpiffeId = "spiffe://domain.test/new"
+	foo.RevisionNumber = 2
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo),
+	}, nil)
+	assert.Equal(t, 0, cache.CountSVIDs())
+	assertX509WorkloadUpdateEqual(t, subA, &X509WorkloadUpdate{Bundle: bundleV1})
+	assertX509WorkloadUpdateEqual(t, subB, &X509WorkloadUpdate{Bundle: bundleV1})
+
+	staleEntries := cache.GetStaleEntries()
+	require.Len(t, staleEntries, 1)
+	assert.Equal(t, foo, staleEntries[0].Entry)
+	assert.True(t, staleEntries[0].SVIDExpiresAt.IsZero())
+
+	cache.UpdateSVIDs(makeX509SVIDs(foo))
+	assertNoX509WorkloadUpdate(t, subA)
+	assertX509WorkloadUpdateEqual(t, subB, &X509WorkloadUpdate{
+		Bundle:     bundleV1,
+		Identities: []X509Identity{{Entry: foo}},
+	})
+}
+
+func TestLRUCacheSVIDKeptWhenEntryDoesNotInvalidateIt(t *testing.T) {
+	withSPIFFEID := func(e *common.RegistrationEntry) *common.RegistrationEntry {
+		e.SpiffeId = "spiffe://domain.test/new"
+		return e
+	}
+
+	for _, tt := range []struct {
+		name    string
+		updated *common.RegistrationEntry
+	}{
+		{name: "selectors and TTL changed", updated: makeRegistrationEntryWithTTL("FOO", 1000, 2000, "B")},
+		{name: "SPIFFE ID changed", updated: withSPIFFEID(makeRegistrationEntry("FOO", "A"))},
+		{name: "SPIFFE ID changed and selector added", updated: withSPIFFEID(makeRegistrationEntry("FOO", "A", "B"))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := newTestLRUCache(t)
+
+			foo := makeRegistrationEntry("FOO", "A")
+			foo.RevisionNumber = 1
+			cache.UpdateEntries(&UpdateEntries{
+				Bundles:             makeBundles(bundleV1),
+				RegistrationEntries: makeRegistrationEntries(foo),
+			}, nil)
+			cache.UpdateSVIDs(makeX509SVIDs(foo))
+
+			tt.updated.RevisionNumber = 2
+			cache.UpdateEntries(&UpdateEntries{
+				Bundles:             makeBundles(bundleV1),
+				RegistrationEntries: makeRegistrationEntries(tt.updated),
+			}, nil)
+			assert.Equal(t, 1, cache.CountSVIDs())
+
+			staleEntries := cache.GetStaleEntries()
+			require.Len(t, staleEntries, 1)
+			assert.Equal(t, tt.updated, staleEntries[0].Entry)
+		})
+	}
+}
+
+func TestSVIDInvalidatedBy(t *testing.T) {
+	base := makeRegistrationEntry("FOO", "A")
+	withSPIFFEID := makeRegistrationEntry("FOO", "A")
+	withSPIFFEID.SpiffeId = "spiffe://domain.test/new"
+	withDNSNames := makeRegistrationEntry("FOO", "A")
+	withDNSNames.DnsNames = []string{"other"}
+	withSelectorsAndTTL := makeRegistrationEntryWithTTL("FOO", 1, 2, "B")
+
+	for _, tt := range []struct {
+		name    string
+		updated *common.RegistrationEntry
+		x509    bool
+		wit     bool
+	}{
+		{name: "unchanged", updated: base},
+		{name: "SPIFFE ID changed", updated: withSPIFFEID, x509: true, wit: true},
+		{name: "DNS names changed", updated: withDNSNames, x509: true},
+		{name: "selectors and TTL changed", updated: withSelectorsAndTTL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.x509, X509SVID{}.InvalidatedBy(base, tt.updated))
+			assert.Equal(t, tt.wit, WITSVID{}.InvalidatedBy(base, tt.updated))
+		})
+	}
 }
 
 func TestLRUCacheSubscriberNotifiedWhenEntryDropped(t *testing.T) {
@@ -526,6 +864,134 @@ func TestLRUCacheGetStaleEntriesDisablePrefetch(t *testing.T) {
 		{Entry: cache.records[qux.EntryId].entry},
 	}
 	assert.ElementsMatch(t, expectedEntries, cache.GetStaleEntries())
+}
+
+func TestLRUCacheDisablePrefetchDropsSVIDsWithoutSubscribers(t *testing.T) {
+	disablePrefetch := &common.RegistrationEntry_AdditionalAttributes{
+		DisableX509SvidPrefetch: true,
+	}
+
+	for _, tt := range []struct {
+		name string
+		// update applies an update to the cache that requires the cached SVIDs
+		// to be renewed.
+		update func(cache *X509SVIDLRUCache, entries ...*common.RegistrationEntry)
+	}{
+		{
+			name: "svid needs rotation",
+			update: func(cache *X509SVIDLRUCache, entries ...*common.RegistrationEntry) {
+				cache.UpdateEntries(&UpdateEntries{
+					Bundles:             makeBundles(bundleV1),
+					RegistrationEntries: makeRegistrationEntries(entries...),
+				}, func(existingEntry, newEntry *common.RegistrationEntry, svid *X509SVID) bool {
+					return true
+				})
+			},
+		},
+		{
+			name: "entry revision changed",
+			update: func(cache *X509SVIDLRUCache, entries ...*common.RegistrationEntry) {
+				updated := make([]*common.RegistrationEntry, 0, len(entries))
+				for _, entry := range entries {
+					entry = proto.Clone(entry).(*common.RegistrationEntry)
+					entry.RevisionNumber++
+					updated = append(updated, entry)
+				}
+				cache.UpdateEntries(&UpdateEntries{
+					Bundles:             makeBundles(bundleV1),
+					RegistrationEntries: makeRegistrationEntries(updated...),
+				}, nil)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := newTestLRUCache(t)
+
+			// FOO does not have prefetch enabled and has no subscribers
+			foo := makeRegistrationEntry("FOO", "F")
+			foo.AdditionalAttributes = disablePrefetch
+			// BAR does not have prefetch enabled but has a subscriber
+			bar := makeRegistrationEntry("BAR", "B")
+			bar.AdditionalAttributes = disablePrefetch
+			// BAZ has prefetch enabled and has no subscribers
+			baz := makeRegistrationEntry("BAZ", "Z")
+
+			cache.UpdateEntries(&UpdateEntries{
+				Bundles:             makeBundles(bundleV1),
+				RegistrationEntries: makeRegistrationEntries(foo, bar, baz),
+			}, nil)
+			subBar := cache.NewSubscriber(makeSelectors("B"))
+			defer subBar.Finish()
+
+			// SVIDs were cached for all of them, e.g. before prefetch was
+			// disabled or because a workload previously subscribed
+			cache.UpdateSVIDs(makeX509SVIDs(foo, bar, baz))
+			require.Empty(t, cache.GetStaleEntries())
+
+			tt.update(cache, foo, bar, baz)
+
+			// The SVID for FOO is removed instead of being renewed
+			assert.NotContains(t, cache.svids, foo.EntryId)
+			assert.Contains(t, cache.svids, bar.EntryId)
+			assert.Contains(t, cache.svids, baz.EntryId)
+			assert.ElementsMatch(t, []string{bar.EntryId, baz.EntryId}, staleEntryIDs(cache.GetStaleEntries()))
+
+			// Once a workload subscribes to FOO, the SVID is minted on demand
+			subFoo := cache.NewSubscriber(makeSelectors("F"))
+			defer subFoo.Finish()
+			cache.SyncSVIDsWithSubscribers()
+			assert.ElementsMatch(t, []string{foo.EntryId, bar.EntryId, baz.EntryId}, staleEntryIDs(cache.GetStaleEntries()))
+		})
+	}
+}
+
+func TestLRUCacheDisablePrefetchDropsSVIDWithPendingRenewal(t *testing.T) {
+	cache := newTestLRUCache(t)
+	fakeMetrics := fakemetrics.New()
+	cache.metrics = fakeMetrics
+
+	foo := makeRegistrationEntry("FOO", "F")
+	foo.AdditionalAttributes = &common.RegistrationEntry_AdditionalAttributes{
+		DisableX509SvidPrefetch: true,
+	}
+	updateEntries := &UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo),
+	}
+	svidNeedsRotation := func(_, _ *common.RegistrationEntry, _ *X509SVID) bool {
+		return true
+	}
+
+	cache.UpdateEntries(updateEntries, nil)
+	sub := cache.NewSubscriber(makeSelectors("F"))
+	cache.UpdateSVIDs(makeX509SVIDs(foo))
+
+	// The SVID is scheduled for renewal while FOO has a subscriber
+	cache.UpdateEntries(updateEntries, svidNeedsRotation)
+	assert.Equal(t, []string{foo.EntryId}, staleEntryIDs(cache.GetStaleEntries()))
+
+	// The subscriber goes away before the SVID is renewed. The SVID is
+	// removed and the pending renewal is dropped with it.
+	sub.Finish()
+	fakeMetrics.Reset()
+	cache.UpdateEntries(updateEntries, svidNeedsRotation)
+	assert.NotContains(t, cache.svids, foo.EntryId)
+	assert.Empty(t, cache.GetStaleEntries())
+	assert.Equal(t, []fakemetrics.MetricItem{
+		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryRemoved}, Val: 0},
+		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 0},
+		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+	}, fakeMetrics.AllMetrics())
+}
+
+func staleEntryIDs(staleEntries []*StaleEntry) []string {
+	ids := make([]string, 0, len(staleEntries))
+	for _, staleEntry := range staleEntries {
+		ids = append(ids, staleEntry.Entry.EntryId)
+	}
+	return ids
 }
 
 func TestLRUCacheGetStaleEntries(t *testing.T) {
@@ -712,7 +1178,7 @@ func TestLRUCacheMaxSVIDCacheSize(t *testing.T) {
 	require.Len(t, cache.GetStaleEntries(), svidCacheMaxSize)
 
 	cache.UpdateSVIDs(makeX509SVIDsFromStaleEntries(cache.GetStaleEntries()))
-	require.Len(t, cache.GetStaleEntries(), 0)
+	require.Empty(t, cache.GetStaleEntries())
 	assert.Equal(t, svidCacheMaxSize, cache.CountSVIDs())
 
 	// Validate that active subscriber will still get SVID even if SVID count is at maxSvidCacheSize
@@ -728,7 +1194,7 @@ func TestLRUCacheMaxSVIDCacheSize(t *testing.T) {
 
 	cache.UpdateSVIDs(makeX509SVIDs(foo))
 	assert.Equal(t, svidCacheMaxSize+1, cache.CountSVIDs())
-	require.Len(t, cache.GetStaleEntries(), 0)
+	require.Empty(t, cache.GetStaleEntries())
 }
 
 func TestSyncSVIDsWithSubscribers(t *testing.T) {
@@ -750,7 +1216,7 @@ func TestSyncSVIDsWithSubscribers(t *testing.T) {
 	// Create a subscriber for foo
 	subA := cache.NewSubscriber(foo.Selectors)
 	defer subA.Finish()
-	require.Len(t, cache.GetStaleEntries(), 0)
+	require.Empty(t, cache.GetStaleEntries())
 
 	// After SyncSVIDsWithSubscribers foo should be marked as stale, requiring signing
 	cache.SyncSVIDsWithSubscribers()
@@ -758,6 +1224,109 @@ func TestSyncSVIDsWithSubscribers(t *testing.T) {
 	assert.Equal(t, []*StaleEntry{{Entry: cache.records[foo.EntryId].entry}}, cache.GetStaleEntries())
 
 	assert.Equal(t, svidCacheMaxSize, cache.CountSVIDs())
+}
+
+func TestSyncSVIDsIgnoresPartialSelectorMatches(t *testing.T) {
+	cache := newTestLRUCacheWithConfig(1, clock.NewMock(t))
+	filler := makeRegistrationEntry("FILLER", "Z")
+	foo := makeRegistrationEntry("FOO", "A")
+	bar := makeRegistrationEntry("BAR", "A", "B")
+
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(filler),
+	}, nil)
+	cache.UpdateSVIDs(makeX509SVIDs(filler))
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(filler, foo, bar),
+	}, nil)
+
+	sub := cache.NewSubscriber(makeSelectors("A"))
+	defer sub.Finish()
+	cache.SyncSVIDsWithSubscribers()
+
+	require.Equal(t, []*StaleEntry{{Entry: foo}}, cache.GetStaleEntries())
+}
+
+func TestLRUCacheEvictsSVIDWithPartialSubscriberMatch(t *testing.T) {
+	cache := newTestLRUCacheWithConfig(1, clock.NewMock(t))
+	foo := makeRegistrationEntry("FOO", "A")
+	bar := makeRegistrationEntry("BAR", "A", "B")
+	update := &UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}
+
+	cache.UpdateEntries(update, nil)
+	cache.UpdateSVIDs(makeX509SVIDs(foo, bar))
+	sub := cache.NewSubscriber(makeSelectors("A"))
+	defer sub.Finish()
+
+	cache.UpdateEntries(update, nil)
+
+	assert.Contains(t, cache.svids, foo.EntryId)
+	assert.NotContains(t, cache.svids, bar.EntryId)
+}
+
+func TestLRUCacheTracksSubscribersByRecord(t *testing.T) {
+	cache := newTestLRUCache(t)
+	subAB := cache.NewSubscriber(makeSelectors("A", "B"))
+	t.Cleanup(subAB.Finish)
+
+	foo := makeRegistrationEntry("FOO", "A")
+	bar := makeRegistrationEntry("BAR", "A", "B")
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assert.Equal(t, 1, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Equal(t, 1, cache.records[bar.EntryId].activeSubscriberCount)
+
+	subA := cache.NewSubscriber(makeSelectors("A"))
+	t.Cleanup(subA.Finish)
+	assert.Equal(t, 2, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Equal(t, 1, cache.records[bar.EntryId].activeSubscriberCount)
+
+	subAB.Finish()
+	assert.Equal(t, 1, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Zero(t, cache.records[bar.EntryId].activeSubscriberCount)
+
+	bar = makeRegistrationEntry("BAR", "A")
+	cache.UpdateEntries(&UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}, nil)
+	assert.Equal(t, 1, cache.records[bar.EntryId].activeSubscriberCount)
+
+	subA.Finish()
+	assert.Zero(t, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Zero(t, cache.records[bar.EntryId].activeSubscriberCount)
+}
+
+func TestLRUCacheSubscriberCountAfterSelectorAdded(t *testing.T) {
+	cache := newTestLRUCache(t)
+	foo := makeRegistrationEntry("FOO", "A")
+	bar := makeRegistrationEntry("BAR", "B")
+	update := &UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo, bar),
+	}
+	cache.UpdateEntries(update, nil)
+
+	sub := cache.NewSubscriber(makeSelectors("A", "B"))
+	assert.Equal(t, 1, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Equal(t, 1, cache.records[bar.EntryId].activeSubscriberCount)
+
+	foo = makeRegistrationEntry("FOO", "A", "B")
+	update.RegistrationEntries[foo.EntryId] = foo
+	cache.UpdateEntries(update, nil)
+	assert.Equal(t, 1, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Equal(t, 1, cache.records[bar.EntryId].activeSubscriberCount)
+
+	sub.Finish()
+	assert.Zero(t, cache.records[foo.EntryId].activeSubscriberCount)
+	assert.Zero(t, cache.records[bar.EntryId].activeSubscriberCount)
 }
 
 func TestNotifySubscriberWhenSVIDIsAvailable(t *testing.T) {
@@ -833,7 +1402,7 @@ func TestSubscribeToX509WorkloadUpdatesLRUNoSelectors(t *testing.T) {
 
 	select {
 	case err := <-subErrCh:
-		assert.NoError(t, err, "subscriber failed")
+		require.NoError(t, err, "subscriber failed")
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "timed out waiting for notification")
 	}
@@ -903,14 +1472,14 @@ func TestSubscribeToLRUCacheChanges(t *testing.T) {
 
 	select {
 	case sub1Err := <-sub1ErrCh:
-		assert.NoError(t, sub1Err, "subscriber 1 error")
+		require.NoError(t, sub1Err, "subscriber 1 error")
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "timed out waiting for SVID")
 	}
 
 	select {
 	case sub2Err := <-sub2ErrCh:
-		assert.NoError(t, sub2Err, "subscriber 2 error")
+		require.NoError(t, sub2Err, "subscriber 2 error")
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "timed out waiting for SVID")
 	}
@@ -1125,6 +1694,7 @@ func TestMetrics(t *testing.T) {
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 2},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 	}, fakeMetrics.AllMetrics())
 
 	// add SVIDs to cache
@@ -1134,6 +1704,7 @@ func TestMetrics(t *testing.T) {
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 2},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 	}, fakeMetrics.AllMetrics())
 
@@ -1149,15 +1720,18 @@ func TestMetrics(t *testing.T) {
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 2},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryRemoved}, Val: 1},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 0},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 1},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryRemoved}, Val: 0},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 1},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 1},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 	}, fakeMetrics.AllMetrics())
 }
 
@@ -1313,6 +1887,16 @@ func assertAnyX509WorkloadUpdate(t *testing.T, sub Subscriber[X509WorkloadUpdate
 	}
 }
 
+func requireX509WorkloadUpdate(t *testing.T, sub Subscriber[X509WorkloadUpdate]) *X509WorkloadUpdate {
+	select {
+	case update := <-sub.Updates():
+		return update
+	case <-time.After(time.Minute):
+		require.FailNow(t, "timed out waiting for workload update")
+		return nil
+	}
+}
+
 func assertX509WorkloadUpdateEqual(t *testing.T, sub Subscriber[X509WorkloadUpdate], expected *X509WorkloadUpdate) {
 	select {
 	case actual := <-sub.Updates():
@@ -1321,6 +1905,29 @@ func assertX509WorkloadUpdateEqual(t *testing.T, sub Subscriber[X509WorkloadUpda
 		assert.Equal(t, expected.Identities, actual.Identities, "identities don't match")
 	case <-time.After(time.Minute):
 		assert.FailNow(t, "timed out waiting for workload update")
+	}
+}
+
+func assertNoEntriesAndBundlesUpdate(t *testing.T, sub Subscriber[EntriesAndBundlesUpdate]) {
+	select {
+	case update := <-sub.Updates():
+		assert.FailNow(t, "unexpected entries and bundles update", update)
+	default:
+	}
+}
+
+func assertEntriesAndBundlesUpdateEqual(t *testing.T, sub Subscriber[EntriesAndBundlesUpdate], expected *EntriesAndBundlesUpdate) {
+	select {
+	case actual := <-sub.Updates():
+		assert.NotNil(t, actual.Bundle, "bundle is not set")
+		assert.True(t, actual.Bundle.Equal(expected.Bundle), "bundles don't match")
+		assert.Equal(t, expected.Entries, actual.Entries, "entries don't match")
+		assert.Len(t, actual.FederatedBundles, len(expected.FederatedBundles), "federated bundles don't match")
+		for td, expectedBundle := range expected.FederatedBundles {
+			assert.True(t, expectedBundle.Equal(actual.FederatedBundles[td]), "federated bundle for %q doesn't match", td)
+		}
+	case <-time.After(time.Minute):
+		assert.FailNow(t, "timed out waiting for entries and bundles update")
 	}
 }
 
@@ -1413,4 +2020,30 @@ func prepareSVIDs(t *testing.T, entries []*common.RegistrationEntry, svids map[s
 func resetLogsAndMetrics(logHook *test.Hook, fakeMetrics *fakemetrics.FakeMetrics) {
 	logHook.Reset()
 	fakeMetrics.Reset()
+}
+
+func TestLRUCacheSequentialIDChangeWithoutRenewal(t *testing.T) {
+	c := newTestLRUCache(t)
+	setEntry := func(e *common.RegistrationEntry) {
+		c.UpdateEntries(&UpdateEntries{
+			Bundles: makeBundles(bundleV1), RegistrationEntries: makeRegistrationEntries(e),
+		}, nil)
+	}
+	e1 := makeRegistrationEntry("FOO", "A", "B")
+	e1.RevisionNumber = 1
+	setEntry(e1)
+	c.UpdateSVIDs(makeX509SVIDs(e1))
+	require.Empty(t, c.FetchWorkloadUpdate(makeSelectors("A")).Identities)
+
+	e2 := makeRegistrationEntry("FOO", "A", "B")
+	e2.SpiffeId, e2.RevisionNumber = "spiffe://domain.test/new", 2
+	setEntry(e2)
+	require.Equal(t, 1, c.CountSVIDs())
+
+	// Renewal has not installed a replacement before the next entry update.
+	e3 := makeRegistrationEntry("FOO", "A")
+	e3.SpiffeId, e3.RevisionNumber = e2.SpiffeId, 3
+	setEntry(e3)
+	require.Equal(t, 0, c.CountSVIDs())
+	require.Empty(t, c.FetchWorkloadUpdate(makeSelectors("A")).Identities, "newly matching workload must not receive the old identity")
 }

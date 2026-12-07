@@ -5,20 +5,22 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
-
 	svidv1 "github.com/spiffe/spire-api-sdk/proto/spire/api/server/svid/v1"
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	"github.com/spiffe/spire/pkg/common/idutil"
@@ -37,8 +39,6 @@ import (
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/spiffe/spire/test/testkey"
 	"github.com/stretchr/testify/require"
-
-	"github.com/go-jose/go-jose/v4/jwt"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -58,7 +58,7 @@ func TestServiceMintX509SVID(t *testing.T) {
 	now := test.ca.Clock().Now().UTC()
 	expiredAt := now.Add(test.ca.X509SVIDTTL())
 	expiresAtStr := expiredAt.Format(time.RFC3339)
-	customExpiresAt := now.Add(10 * time.Second)
+	customExpiresAt := now.Add(20 * time.Minute)
 	expiresAtCustomStr := customExpiresAt.Format(time.RFC3339)
 
 	for _, tt := range []struct {
@@ -101,15 +101,20 @@ func TestServiceMintX509SVID(t *testing.T) {
 			},
 		},
 		{
-			name: "custom ttl",
+			name: "custom ttl with rotation warning",
 			csrTemplate: &x509.CertificateRequest{
 				URIs: []*url.URL{workloadID.URL()},
 			},
 			expiredAt: customExpiresAt,
 			subject:   "O=SPIRE,C=US",
-			ttl:       10 * time.Second,
+			ttl:       20 * time.Minute,
 			expectLogs: func(csr []byte) []spiretest.LogEntry {
 				return []spiretest.LogEntry{
+					lifetimeWarning(telemetry.X509SVIDTTL, "1200", logrus.Fields{
+						telemetry.SPIFFEID: "spiffe://example.org/workload1",
+						telemetry.DNSName:  "",
+						telemetry.Subject:  "",
+					}),
 					{
 						Level:   logrus.InfoLevel,
 						Message: "API accessed",
@@ -118,7 +123,7 @@ func TestServiceMintX509SVID(t *testing.T) {
 							telemetry.Type:      "audit",
 							telemetry.SPIFFEID:  "spiffe://example.org/workload1",
 							telemetry.Csr:       api.HashByte(csr),
-							telemetry.TTL:       "10",
+							telemetry.TTL:       "1200",
 							telemetry.DNSName:   "",
 							telemetry.Subject:   "",
 							telemetry.ExpiresAt: expiresAtCustomStr,
@@ -627,12 +632,17 @@ func TestServiceMintJWTSVID(t *testing.T) {
 			},
 		},
 		{
-			name:      "success custom TTL",
+			name:      "success custom TTL with rotation warning",
 			audience:  []string{"AUDIENCE"},
-			ttl:       10 * time.Second,
-			expiresAt: now.Add(10 * time.Second),
+			ttl:       20 * time.Minute,
+			expiresAt: now.Add(20 * time.Minute),
 			id:        workloadID,
 			expectLogs: []spiretest.LogEntry{
+				lifetimeWarning(telemetry.JWTSVIDTTL, "1200", logrus.Fields{
+					telemetry.SPIFFEID: "spiffe://example.org/workload1",
+					telemetry.TTL:      "1200",
+					telemetry.Audience: "AUDIENCE",
+				}),
 				{
 					Level:   logrus.InfoLevel,
 					Message: "API accessed",
@@ -641,7 +651,7 @@ func TestServiceMintJWTSVID(t *testing.T) {
 						telemetry.Type:     "audit",
 						telemetry.Audience: "AUDIENCE",
 						telemetry.SPIFFEID: "spiffe://example.org/workload1",
-						telemetry.TTL:      "10",
+						telemetry.TTL:      "1200",
 					},
 				},
 			},
@@ -886,11 +896,15 @@ func TestServiceMintWITSVID(t *testing.T) {
 			},
 		},
 		{
-			name:      "success custom TTL",
-			ttl:       10 * time.Second,
-			expiresAt: now.Add(10 * time.Second),
+			name:      "success custom TTL with rotation warning",
+			ttl:       20 * time.Minute,
+			expiresAt: now.Add(20 * time.Minute),
 			id:        workloadID,
 			expectLogs: []spiretest.LogEntry{
+				lifetimeWarning(telemetry.WITSVIDTTL, "1200", logrus.Fields{
+					telemetry.SPIFFEID: "spiffe://example.org/workload1",
+					telemetry.TTL:      "1200",
+				}),
 				{
 					Level:   logrus.InfoLevel,
 					Message: "API accessed",
@@ -898,7 +912,7 @@ func TestServiceMintWITSVID(t *testing.T) {
 						telemetry.Status:   "success",
 						telemetry.Type:     "audit",
 						telemetry.SPIFFEID: "spiffe://example.org/workload1",
-						telemetry.TTL:      "10",
+						telemetry.TTL:      "1200",
 					},
 				},
 			},
@@ -2238,24 +2252,33 @@ func TestServiceBatchNewWITSVID(t *testing.T) {
 		ParentId: api.ProtoFromID(agentID),
 		SpiffeId: &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload2"},
 	}
+	workloadEntryWithWITTTL := &types.Entry{
+		Id:         "workload-with-wit-ttl",
+		ParentId:   api.ProtoFromID(agentID),
+		SpiffeId:   &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload-with-wit-ttl"},
+		WitSvidTtl: 90,
+	}
 	invalidEntry := &types.Entry{
 		Id:       "invalid",
 		SpiffeId: &types.SPIFFEID{},
 		ParentId: api.ProtoFromID(agentID),
 	}
-	test.ef.entries = []*types.Entry{workloadEntry1, workloadEntry2, invalidEntry}
+	test.ef.entries = []*types.Entry{workloadEntry1, workloadEntry2, workloadEntryWithWITTTL, invalidEntry}
 
 	now := test.ca.Clock().Now().UTC()
 
 	expiresAtFromCA := now.Add(test.ca.WITSVIDTTL()).Unix()
 	expiresAtFromCAStr := strconv.FormatInt(expiresAtFromCA, 10)
+	expiresAtFromEntry := now.Add(time.Duration(workloadEntryWithWITTTL.WitSvidTtl) * time.Second).Unix()
+	expiresAtFromEntryStr := strconv.FormatInt(expiresAtFromEntry, 10)
 
 	_, invalidPublicKeyErr := x509.ParsePKIXPublicKey([]byte{1, 2, 3})
 	require.Error(t, invalidPublicKeyErr)
 
 	type expectResult struct {
-		entry  *types.Entry
-		status *types.Status
+		entry     *types.Entry
+		status    *types.Status
+		expiresAt int64
 	}
 
 	for _, tt := range []struct {
@@ -2263,6 +2286,7 @@ func TestServiceBatchNewWITSVID(t *testing.T) {
 		code             codes.Code
 		reqs             []string
 		err              string
+		disableWITSVIDs  bool
 		expectLogs       []spiretest.LogEntry
 		expectResults    []*expectResult
 		failSigning      bool
@@ -2290,6 +2314,50 @@ func TestServiceBatchNewWITSVID(t *testing.T) {
 						telemetry.RegistrationID: "workload1",
 						telemetry.ExpiresAt:      expiresAtFromCAStr,
 						telemetry.SPIFFEID:       "spiffe://example.org/workload1",
+					},
+				},
+			},
+		}, {
+			name: "success with entry WIT-SVID TTL",
+			reqs: []string{workloadEntryWithWITTTL.Id},
+			expectResults: []*expectResult{
+				{
+					entry:     workloadEntryWithWITTTL,
+					expiresAt: expiresAtFromEntry,
+				},
+			},
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:         "success",
+						telemetry.Type:           "audit",
+						telemetry.RegistrationID: workloadEntryWithWITTTL.Id,
+						telemetry.ExpiresAt:      expiresAtFromEntryStr,
+						telemetry.SPIFFEID:       "spiffe://example.org/workload-with-wit-ttl",
+					},
+				},
+			},
+		}, {
+			name:            "WIT is disabled",
+			disableWITSVIDs: true,
+			reqs:            []string{workloadEntry1.Id},
+			code:            codes.Unimplemented,
+			err:             "WIT functionality is disabled",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "WIT functionality is disabled",
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:        "error",
+						telemetry.Type:          "audit",
+						telemetry.StatusCode:    "Unimplemented",
+						telemetry.StatusMessage: "WIT functionality is disabled",
 					},
 				},
 			},
@@ -2682,6 +2750,7 @@ func TestServiceBatchNewWITSVID(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			test.logHook.Reset()
+			test.ca.SetDisableWITSVIDs(tt.disableWITSVIDs)
 
 			if tt.failSigning {
 				test.ca.SetError(errors.New("oh no"))
@@ -2751,7 +2820,11 @@ func TestServiceBatchNewWITSVID(t *testing.T) {
 				require.Equal(t, entry.SpiffeId.Path, svid.Id.Path)
 				require.NotEmpty(t, svid.Token)
 				require.Equal(t, now.Unix(), svid.IssuedAt)
-				require.Equal(t, expiresAtFromCA, svid.ExpiresAt)
+				expectedExpiresAt := expiresAtFromCA
+				if expect.expiresAt != 0 {
+					expectedExpiresAt = expect.expiresAt
+				}
+				require.Equal(t, expectedExpiresAt, svid.ExpiresAt)
 			}
 		})
 	}
@@ -2760,6 +2833,7 @@ func TestServiceBatchNewWITSVID(t *testing.T) {
 func TestNewDownstreamX509CA(t *testing.T) {
 	type downstreamCaTest struct {
 		name           string
+		ttl            int32
 		err            string
 		failSigning    bool
 		failDataStore  bool
@@ -2785,7 +2859,7 @@ func TestNewDownstreamX509CA(t *testing.T) {
 	_, csrErr := x509.ParseCertificateRequest([]byte{1, 2, 3})
 
 	now := test.ca.Clock().Now().UTC()
-	expiresAtFromCA := now.Add(test.ca.X509CATTL()).Unix()
+	expiresAt := now.Add(test.ca.X509CATTL()).Unix()
 
 	for _, tt := range []downstreamCaTest{
 		{
@@ -2886,6 +2960,7 @@ func TestNewDownstreamX509CA(t *testing.T) {
 		},
 		{
 			name:           "Fail Data Store",
+			ttl:            600,
 			rateLimiterErr: nil,
 			err:            "bundle not found",
 			failSigning:    false,
@@ -2916,7 +2991,50 @@ func TestNewDownstreamX509CA(t *testing.T) {
 			},
 		},
 		{
-			name:           "Successful CA Request",
+			name:           "Requested CA lifetime is shortened",
+			ttl:            7200,
+			rateLimiterErr: nil,
+			err:            "",
+			failSigning:    false,
+			failDataStore:  false,
+			csrTemplate: &x509.CertificateRequest{
+				URIs: []*url.URL{workloadID.URL()},
+			},
+			fetcherErr: "",
+			entry:      downstreamEntry1,
+			expectLogs: func(csr []byte) []spiretest.LogEntry {
+				return []spiretest.LogEntry{
+					lifetimeWarning("downstream_ca_ttl", "7200", logrus.Fields{
+						telemetry.SPIFFEID: "spiffe://example.org",
+					}),
+					{
+						Level:   logrus.WarnLevel,
+						Message: "Issued downstream X509 CA with a shorter lifetime than requested",
+						Data: logrus.Fields{
+							telemetry.Alert:        "true",
+							telemetry.AlertType:    telemetry.ShortenedLifetimeAlertType,
+							telemetry.SPIFFEID:     "spiffe://example.org",
+							telemetry.RequestedTTL: "7200",
+							telemetry.EffectiveTTL: "3600",
+							telemetry.Expiration:   now.Add(time.Hour).Format(time.RFC3339),
+						},
+					},
+					{
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
+						Data: logrus.Fields{
+							telemetry.Status:        "success",
+							telemetry.Type:          "audit",
+							telemetry.Csr:           api.HashByte(csr),
+							telemetry.TrustDomainID: "spiffe://example.org",
+							telemetry.ExpiresAt:     strconv.FormatInt(expiresAt, 10),
+						},
+					},
+				}
+			},
+		},
+		{
+			name:           "Successful CA Request with default TTL",
 			rateLimiterErr: nil,
 			err:            "",
 			failSigning:    false,
@@ -2936,7 +3054,7 @@ func TestNewDownstreamX509CA(t *testing.T) {
 							telemetry.Type:          "audit",
 							telemetry.Csr:           api.HashByte(csr),
 							telemetry.TrustDomainID: "spiffe://example.org",
-							telemetry.ExpiresAt:     strconv.FormatInt(expiresAtFromCA, 10),
+							telemetry.ExpiresAt:     strconv.FormatInt(expiresAt, 10),
 						},
 					},
 				}
@@ -2982,7 +3100,8 @@ func TestNewDownstreamX509CA(t *testing.T) {
 			}
 
 			resp, err := test.client.NewDownstreamX509CA(ctx, &svidv1.NewDownstreamX509CARequest{
-				Csr: csr,
+				Csr:          csr,
+				PreferredTtl: tt.ttl,
 			})
 			expectLogs := tt.expectLogs(csr)
 			spiretest.AssertLogs(t, test.logHook.AllEntries(), expectLogs)
@@ -3003,7 +3122,7 @@ func TestNewDownstreamX509CA(t *testing.T) {
 			require.NotEmpty(t, certChain[0].URIs)
 			require.Equal(t, certChain[0].URIs[0].String(), td.IDString())
 
-			require.Equal(t, string(resp.X509Authorities[0]), "RootCa1")
+			require.Equal(t, "RootCa1", string(resp.X509Authorities[0]))
 		})
 	}
 }
@@ -3040,6 +3159,24 @@ func TestValidatePublicKeyAndSigningAlgorithm(t *testing.T) {
 			expectedErrors:    []error{nil, errors.New("unsupported signing algorithm for ec-p384 key: ES256"), errors.New("unsupported signing algorithm for ec-p384 key: BLABLA")},
 		},
 		{
+			name:              "ml-dsa-44",
+			key:               mustMLDSA(t, mldsa.MLDSA44()).Public(),
+			signingAlgorithms: []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ES256"},
+			expectedErrors:    []error{nil, errors.New("unsupported signing algorithm for ML-DSA-44 key: ML-DSA-65"), errors.New("unsupported signing algorithm for ML-DSA-44 key: ML-DSA-87"), errors.New("unsupported signing algorithm for ML-DSA-44 key: ES256")},
+		},
+		{
+			name:              "ml-dsa-65",
+			key:               mustMLDSA(t, mldsa.MLDSA65()).Public(),
+			signingAlgorithms: []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ES256"},
+			expectedErrors:    []error{errors.New("unsupported signing algorithm for ML-DSA-65 key: ML-DSA-44"), nil, errors.New("unsupported signing algorithm for ML-DSA-65 key: ML-DSA-87"), errors.New("unsupported signing algorithm for ML-DSA-65 key: ES256")},
+		},
+		{
+			name:              "ml-dsa-87",
+			key:               mustMLDSA(t, mldsa.MLDSA87()).Public(),
+			signingAlgorithms: []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ES256"},
+			expectedErrors:    []error{errors.New("unsupported signing algorithm for ML-DSA-87 key: ML-DSA-44"), errors.New("unsupported signing algorithm for ML-DSA-87 key: ML-DSA-65"), nil, errors.New("unsupported signing algorithm for ML-DSA-87 key: ES256")},
+		},
+		{
 			name:              "invalid key type",
 			key:               "this is not a key",
 			signingAlgorithms: []string{"ES256"},
@@ -3049,7 +3186,7 @@ func TestValidatePublicKeyAndSigningAlgorithm(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, len(tt.signingAlgorithms), len(tt.expectedErrors))
+			require.Len(t, tt.expectedErrors, len(tt.signingAlgorithms))
 
 			for ind, signingAlgorithm := range tt.signingAlgorithms {
 				err := svid.ValidatePublicKeyAndSigningAlgorithm(tt.key, signingAlgorithm)
@@ -3057,6 +3194,12 @@ func TestValidatePublicKeyAndSigningAlgorithm(t *testing.T) {
 			}
 		})
 	}
+}
+
+func mustMLDSA(t *testing.T, params mldsa.Parameters) *mldsa.PrivateKey {
+	key, err := mldsa.GenerateKey(params)
+	require.NoError(t, err)
+	return key
 }
 
 type serviceTest struct {
@@ -3088,6 +3231,8 @@ func setupServiceTest(t *testing.T) *serviceTest {
 		ServerCA:     ca,
 		TrustDomain:  trustDomain,
 		DataStore:    ds,
+		CATTL:        ca.X509CATTL(),
+		Clock:        ca.Clock(),
 	})
 
 	log, logHook := test.NewNullLogger()
@@ -3115,7 +3260,7 @@ func setupServiceTest(t *testing.T) *serviceTest {
 		svid.RegisterService(s, service)
 	},
 		grpctest.OverrideContext(overrideContext),
-		grpctest.Middleware(middleware.WithAuditLog(false)),
+		grpctest.Middleware(middleware.WithAuditLog(false, false)),
 	)
 
 	conn := server.NewGRPCClient(t)
@@ -3246,4 +3391,21 @@ func (f *fakeRateLimiter) RateLimit(_ context.Context, count int) error {
 	}
 
 	return f.err
+}
+
+func lifetimeWarning(name, requestedTTL string, fields logrus.Fields) spiretest.LogEntry {
+	data := logrus.Fields{
+		telemetry.Alert:        "true",
+		telemetry.AlertType:    telemetry.ShortenedLifetimeAlertType,
+		telemetry.TTLName:      name,
+		telemetry.RequestedTTL: requestedTTL,
+		telemetry.MaxTTL:       "600",
+		telemetry.CATTL:        "3600",
+	}
+	maps.Copy(data, fields)
+	return spiretest.LogEntry{
+		Level:   logrus.WarnLevel,
+		Message: "Requested TTL exceeds the lifetime guaranteed by scheduled authority rotation; shorter lifetimes may be issued",
+		Data:    data,
+	}
 }

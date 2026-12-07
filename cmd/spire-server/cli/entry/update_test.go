@@ -46,6 +46,7 @@ func TestUpdate(t *testing.T) {
             "value": "key2:value"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 60,
         "federates_with": [
           "spiffe://domaina.test",
@@ -84,6 +85,7 @@ func TestUpdate(t *testing.T) {
             "value": "alpha:2000"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 60,
         "federates_with": [
           "spiffe://domaina.test",
@@ -118,6 +120,7 @@ func TestUpdate(t *testing.T) {
             "value": "uid:1111"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 200,
         "federates_with": [],
         "hint": "external",
@@ -147,6 +150,7 @@ func TestUpdate(t *testing.T) {
             "value": "uid:1111"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 200,
         "federates_with": [],
         "hint": "",
@@ -180,6 +184,7 @@ func TestUpdate(t *testing.T) {
             "value": "key2:value"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 200,
         "federates_with": [],
         "hint": "",
@@ -213,6 +218,7 @@ func TestUpdate(t *testing.T) {
             "value": "key2:value"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 200,
         "federates_with": [],
         "hint": "",
@@ -256,6 +262,7 @@ func TestUpdate(t *testing.T) {
         "dns_names": [],
         "revision_number": "0",
         "store_svid": false,
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 0
       }`
 
@@ -751,6 +758,7 @@ JwtSvidIncludeJti       : true
             "value": "uid:1"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 0,
         "federates_with": [],
         "admin": false,
@@ -850,6 +858,7 @@ JwtSvidIncludeJti       : true
             "value": "uid:1"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 0,
         "federates_with": [],
         "admin": false,
@@ -953,6 +962,7 @@ JwtSvidIncludeJti       : true
             "value": "uid:1"
           }
         ],
+        "wit_svid_ttl": 0,
         "x509_svid_ttl": 0,
         "federates_with": [],
         "admin": false,
@@ -967,6 +977,100 @@ JwtSvidIncludeJti       : true
         "additional_attributes": {
           "disable_x509_svid_prefetch": true,
           "jwt_svid_include_jti": true
+        }
+      }
+    }
+  ]
+}`,
+		},
+		{
+			name: "Update clears additional attributes set to false",
+			args: []string{
+				"-entryID", "entry-id",
+				"-spiffeID", "spiffe://example.org/workload",
+				"-parentID", "spiffe://example.org/parent",
+				"-selector", "unix:uid:1",
+				"-disableX509SVIDPrefetch=false",
+				"-jwtSVIDIncludeJTI=false",
+			},
+			expGetReq: &entryv1.GetEntryRequest{Id: "entry-id"},
+			fakeGetResp: &types.Entry{
+				Id: "entry-id",
+				AdditionalAttributes: &types.Entry_AdditionalAttributes{
+					DisableX509SvidPrefetch: true,
+					JwtSvidIncludeJti:       true,
+				},
+			},
+			expReq: &entryv1.BatchUpdateEntryRequest{Entries: []*types.Entry{
+				{
+					Id:                   "entry-id",
+					SpiffeId:             &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload"},
+					ParentId:             &types.SPIFFEID{TrustDomain: "example.org", Path: "/parent"},
+					Selectors:            []*types.Selector{{Type: "unix", Value: "uid:1"}},
+					AdditionalAttributes: &types.Entry_AdditionalAttributes{},
+				},
+			}},
+			fakeResp: &entryv1.BatchUpdateEntryResponse{
+				Results: []*entryv1.BatchUpdateEntryResponse_Result{
+					{
+						Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
+						Entry: &types.Entry{
+							Id:                   "entry-id",
+							SpiffeId:             &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload"},
+							ParentId:             &types.SPIFFEID{TrustDomain: "example.org", Path: "/parent"},
+							Selectors:            []*types.Selector{{Type: "unix", Value: "uid:1"}},
+							AdditionalAttributes: &types.Entry_AdditionalAttributes{},
+						},
+					},
+				},
+			},
+			expOutPretty: `Entry ID                : entry-id
+SPIFFE ID               : spiffe://example.org/workload
+Parent ID               : spiffe://example.org/parent
+Revision                : 0
+X509-SVID TTL           : default
+JWT-SVID TTL            : default
+Selector                : unix:uid:1
+
+`,
+			expOutJSON: `{
+  "results": [
+    {
+      "status": {
+        "code": 0,
+        "message": "OK"
+      },
+      "entry": {
+        "id": "entry-id",
+        "spiffe_id": {
+          "trust_domain": "example.org",
+          "path": "/workload"
+        },
+        "parent_id": {
+          "trust_domain": "example.org",
+          "path": "/parent"
+        },
+        "selectors": [
+          {
+            "type": "unix",
+            "value": "uid:1"
+          }
+        ],
+        "wit_svid_ttl": 0,
+        "x509_svid_ttl": 0,
+        "federates_with": [],
+        "admin": false,
+        "downstream": false,
+        "expires_at": "0",
+        "dns_names": [],
+        "revision_number": "0",
+        "store_svid": false,
+        "jwt_svid_ttl": 0,
+        "hint": "",
+        "created_at": "0",
+        "additional_attributes": {
+          "disable_x509_svid_prefetch": false,
+          "jwt_svid_include_jti": false
         }
       }
     }

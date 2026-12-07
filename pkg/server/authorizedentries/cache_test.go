@@ -424,7 +424,7 @@ func BenchmarkGetAuthorizedEntriesInMemory(b *testing.B) {
 	agents := slices.Collect(maps.Keys(test.agents))
 
 	for b.Loop() {
-		entries := cache.GetAuthorizedEntries(agents[rand.Intn(len(agents))]) //nolint:gosec
+		entries := cache.GetAuthorizedEntries(agents[rand.Intn(len(agents))])
 		require.NotEmpty(b, entries)
 	}
 }
@@ -526,12 +526,12 @@ func TestLookupEntries(t *testing.T) {
 	cache := setupLookupTest(t, 8)
 
 	found := cache.LookupAuthorizedEntries(agent1, make(map[string]struct{}))
-	require.Len(t, found, 0)
+	require.Empty(t, found)
 
 	found = cache.LookupAuthorizedEntries(agent1, map[string]struct{}{
 		"does-not-exist": {},
 	})
-	require.Len(t, found, 0)
+	require.Empty(t, found)
 
 	found = cache.LookupAuthorizedEntries(agent1, map[string]struct{}{
 		"does-not-exist":   {},

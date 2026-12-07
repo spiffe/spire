@@ -1542,6 +1542,13 @@ func TestBatchCreateEntry(t *testing.T) {
 		CreatedAt: 1678731397,
 	}
 
+	longTTLEntry := proto.Clone(testEntry).(*types.Entry)
+	longTTLEntry.X509SvidTtl = 18000
+	longTTLEntry.JwtSvidTtl = 18000
+	longTTLDSEntry := proto.Clone(testDSEntry).(*common.RegistrationEntry)
+	longTTLDSEntry.X509SvidTtl = 18000
+	longTTLDSEntry.JwtSvidTtl = 18000
+
 	for _, tt := range []struct {
 		name          string
 		expectLogs    []spiretest.LogEntry
@@ -1577,6 +1584,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
@@ -1606,6 +1614,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/malformed",
 						telemetry.X509SVIDTTL:    "0",
 						telemetry.JWTSVIDTTL:     "0",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "",
 						telemetry.CreatedAt:      "0",
@@ -1627,6 +1636,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload2",
 						telemetry.X509SVIDTTL:    "0",
 						telemetry.JWTSVIDTTL:     "0",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "",
 						telemetry.CreatedAt:      "0",
@@ -1723,6 +1733,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/svidstore",
 						telemetry.X509SVIDTTL:    "0",
 						telemetry.JWTSVIDTTL:     "0",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "internal",
 						telemetry.CreatedAt:      "0",
@@ -1795,6 +1806,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/svidstore",
 						telemetry.X509SVIDTTL:    "0",
 						telemetry.JWTSVIDTTL:     "0",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "true",
 						telemetry.Hint:           "",
 						telemetry.CreatedAt:      "0",
@@ -1887,6 +1899,49 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
+						telemetry.StoreSvid:      "false",
+						telemetry.Hint:           "external",
+						telemetry.CreatedAt:      "0",
+					},
+				},
+			},
+		},
+		{
+			name: "warn on incompatible TTLs",
+			expectResults: []*entryv1.BatchCreateEntryResponse_Result{
+				{
+					Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
+					Entry: &types.Entry{
+						Id: "entry1",
+					},
+				},
+			},
+			outputMask:      &types.EntryMask{},
+			reqEntries:      []*types.Entry{longTTLEntry},
+			expectDsEntries: map[string]*common.RegistrationEntry{"entry1": longTTLDSEntry},
+			expectLogs: []spiretest.LogEntry{
+				entryLifetimeWarning(telemetry.X509SVIDTTL, "entry1"),
+				entryLifetimeWarning(telemetry.JWTSVIDTTL, "entry1"),
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:         "success",
+						telemetry.Type:           "audit",
+						telemetry.Admin:          "true",
+						telemetry.DNSName:        "dns1",
+						telemetry.Downstream:     "true",
+						telemetry.RegistrationID: "entry1",
+						telemetry.ExpiresAt:      strconv.FormatInt(testEntry.ExpiresAt, 10),
+						telemetry.FederatesWith:  "domain1.org",
+						telemetry.ParentID:       "spiffe://example.org/host",
+						telemetry.RevisionNumber: "0",
+						telemetry.Selectors:      "type:value1,type:value2",
+						telemetry.SPIFFEID:       "spiffe://example.org/workload",
+						telemetry.X509SVIDTTL:    "18000",
+						telemetry.JWTSVIDTTL:     "18000",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
@@ -1926,6 +1981,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
@@ -1995,6 +2051,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/bar",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "",
 						telemetry.CreatedAt:      "0",
@@ -2039,6 +2096,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
@@ -2119,6 +2177,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/bar",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StatusCode:     "AlreadyExists",
 						telemetry.StatusMessage:  "similar entry already exists",
 						telemetry.StoreSvid:      "false",
@@ -2142,6 +2201,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/bar",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StatusCode:     "AlreadyExists",
 						telemetry.StatusMessage:  "similar entry already exists",
 						telemetry.StoreSvid:      "false",
@@ -2182,6 +2242,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.RevisionNumber: "0",
 						telemetry.X509SVIDTTL:    "0",
 						telemetry.JWTSVIDTTL:     "0",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.StoreSvid:      "false",
 						telemetry.StatusCode:     "InvalidArgument",
 						telemetry.StatusMessage:  "failed to convert entry: invalid parent ID: trust domain is missing",
@@ -2193,6 +2254,57 @@ func TestBatchCreateEntry(t *testing.T) {
 			reqEntries: []*types.Entry{
 				{
 					ParentId: &types.SPIFFEID{TrustDomain: "", Path: "/path"},
+				},
+			},
+		},
+		{
+			name: "invalid WIT-SVID TTL",
+			expectResults: []*entryv1.BatchCreateEntryResponse_Result{
+				{
+					Status: &types.Status{
+						Code:    int32(codes.InvalidArgument),
+						Message: "failed to convert entry: WIT-SVID TTL is not supported yet",
+					},
+				},
+			},
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid argument: failed to convert entry",
+					Data: logrus.Fields{
+						logrus.ErrorKey: "WIT-SVID TTL is not supported yet",
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:         "error",
+						telemetry.Type:           "audit",
+						telemetry.Admin:          "false",
+						telemetry.Downstream:     "false",
+						telemetry.ExpiresAt:      "0",
+						telemetry.ParentID:       "spiffe://example.org/host",
+						telemetry.RevisionNumber: "0",
+						telemetry.Selectors:      "type:value1",
+						telemetry.SPIFFEID:       "spiffe://example.org/workload",
+						telemetry.X509SVIDTTL:    "0",
+						telemetry.JWTSVIDTTL:     "0",
+						telemetry.WITSVIDTTL:     "15",
+						telemetry.StoreSvid:      "false",
+						telemetry.StatusCode:     "InvalidArgument",
+						telemetry.StatusMessage:  "failed to convert entry: WIT-SVID TTL is not supported yet",
+						telemetry.Hint:           "",
+						telemetry.CreatedAt:      "0",
+					},
+				},
+			},
+			reqEntries: []*types.Entry{
+				{
+					ParentId:   &types.SPIFFEID{TrustDomain: "example.org", Path: "/host"},
+					SpiffeId:   &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload"},
+					Selectors:  []*types.Selector{{Type: "type", Value: "value1"}},
+					WitSvidTtl: 15,
 				},
 			},
 		},
@@ -2237,6 +2349,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/bar",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.Hint:           "",
 						telemetry.CreatedAt:      "0",
 						telemetry.StoreSvid:      "false",
@@ -2268,6 +2381,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/bar",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.Hint:           "",
 						telemetry.CreatedAt:      "0",
 						telemetry.StoreSvid:      "false",
@@ -2329,6 +2443,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
 						telemetry.StoreSvid:      "false",
@@ -2381,6 +2496,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
 						telemetry.X509SVIDTTL:    "45",
 						telemetry.JWTSVIDTTL:     "30",
+						telemetry.WITSVIDTTL:     "0",
 						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
 						telemetry.StoreSvid:      "false",
@@ -2561,29 +2677,29 @@ func TestBatchDeleteEntry(t *testing.T) {
 			expectDs: dsEntries,
 			expectResult: func(m map[string]*common.RegistrationEntry) ([]*entryv1.BatchDeleteEntryResponse_Result, []spiretest.LogEntry) {
 				return []*entryv1.BatchDeleteEntryResponse_Result{
-						{
-							Status: &types.Status{
-								Code:    int32(codes.InvalidArgument),
-								Message: "missing entry ID",
-							},
+					{
+						Status: &types.Status{
+							Code:    int32(codes.InvalidArgument),
+							Message: "missing entry ID",
 						},
-					}, []spiretest.LogEntry{
-						{
-							Level:   logrus.ErrorLevel,
-							Message: "Invalid argument: missing entry ID",
+					},
+				}, []spiretest.LogEntry{
+					{
+						Level:   logrus.ErrorLevel,
+						Message: "Invalid argument: missing entry ID",
+					},
+					{
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
+						Data: logrus.Fields{
+							telemetry.Status:         "error",
+							telemetry.Type:           "audit",
+							telemetry.RegistrationID: "",
+							telemetry.StatusCode:     "InvalidArgument",
+							telemetry.StatusMessage:  "missing entry ID",
 						},
-						{
-							Level:   logrus.InfoLevel,
-							Message: "API accessed",
-							Data: logrus.Fields{
-								telemetry.Status:         "error",
-								telemetry.Type:           "audit",
-								telemetry.RegistrationID: "",
-								telemetry.StatusCode:     "InvalidArgument",
-								telemetry.StatusMessage:  "missing entry ID",
-							},
-						},
-					}
+					},
+				}
 			},
 			ids: func(m map[string]*common.RegistrationEntry) []string {
 				return []string{""}
@@ -2595,34 +2711,34 @@ func TestBatchDeleteEntry(t *testing.T) {
 			expectDs: dsEntries,
 			expectResult: func(m map[string]*common.RegistrationEntry) ([]*entryv1.BatchDeleteEntryResponse_Result, []spiretest.LogEntry) {
 				return []*entryv1.BatchDeleteEntryResponse_Result{
-						{
-							Status: &types.Status{
-								Code:    int32(codes.Internal),
-								Message: "failed to delete entry: some error",
-							},
-							Id: m[fooSpiffeID].EntryId,
+					{
+						Status: &types.Status{
+							Code:    int32(codes.Internal),
+							Message: "failed to delete entry: some error",
 						},
-					}, []spiretest.LogEntry{
-						{
-							Level:   logrus.ErrorLevel,
-							Message: "Failed to delete entry",
-							Data: logrus.Fields{
-								telemetry.RegistrationID: m[fooSpiffeID].EntryId,
-								logrus.ErrorKey:          "some error",
-							},
+						Id: m[fooSpiffeID].EntryId,
+					},
+				}, []spiretest.LogEntry{
+					{
+						Level:   logrus.ErrorLevel,
+						Message: "Failed to delete entry",
+						Data: logrus.Fields{
+							telemetry.RegistrationID: m[fooSpiffeID].EntryId,
+							logrus.ErrorKey:          "some error",
 						},
-						{
-							Level:   logrus.InfoLevel,
-							Message: "API accessed",
-							Data: logrus.Fields{
-								telemetry.Status:         "error",
-								telemetry.Type:           "audit",
-								telemetry.RegistrationID: m[fooSpiffeID].EntryId,
-								telemetry.StatusCode:     "Internal",
-								telemetry.StatusMessage:  "failed to delete entry: some error",
-							},
+					},
+					{
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
+						Data: logrus.Fields{
+							telemetry.Status:         "error",
+							telemetry.Type:           "audit",
+							telemetry.RegistrationID: m[fooSpiffeID].EntryId,
+							telemetry.StatusCode:     "Internal",
+							telemetry.StatusMessage:  "failed to delete entry: some error",
 						},
-					}
+					},
+				}
 			},
 			ids: func(m map[string]*common.RegistrationEntry) []string {
 				return []string{m[fooSpiffeID].EntryId}
@@ -2633,33 +2749,33 @@ func TestBatchDeleteEntry(t *testing.T) {
 			expectDs: dsEntries,
 			expectResult: func(m map[string]*common.RegistrationEntry) ([]*entryv1.BatchDeleteEntryResponse_Result, []spiretest.LogEntry) {
 				return []*entryv1.BatchDeleteEntryResponse_Result{
-						{
-							Status: &types.Status{
-								Code:    int32(codes.NotFound),
-								Message: "entry not found",
-							},
-							Id: "invalid id",
+					{
+						Status: &types.Status{
+							Code:    int32(codes.NotFound),
+							Message: "entry not found",
 						},
-					}, []spiretest.LogEntry{
-						{
-							Level:   logrus.ErrorLevel,
-							Message: "Entry not found",
-							Data: logrus.Fields{
-								telemetry.RegistrationID: "invalid id",
-							},
+						Id: "invalid id",
+					},
+				}, []spiretest.LogEntry{
+					{
+						Level:   logrus.ErrorLevel,
+						Message: "Entry not found",
+						Data: logrus.Fields{
+							telemetry.RegistrationID: "invalid id",
 						},
-						{
-							Level:   logrus.InfoLevel,
-							Message: "API accessed",
-							Data: logrus.Fields{
-								telemetry.Status:         "error",
-								telemetry.Type:           "audit",
-								telemetry.RegistrationID: "invalid id",
-								telemetry.StatusCode:     "NotFound",
-								telemetry.StatusMessage:  "entry not found",
-							},
+					},
+					{
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
+						Data: logrus.Fields{
+							telemetry.Status:         "error",
+							telemetry.Type:           "audit",
+							telemetry.RegistrationID: "invalid id",
+							telemetry.StatusCode:     "NotFound",
+							telemetry.StatusMessage:  "entry not found",
 						},
-					}
+					},
+				}
 			},
 			ids: func(m map[string]*common.RegistrationEntry) []string {
 				return []string{"invalid id"}
@@ -3316,7 +3432,7 @@ func TestSyncAuthorizedEntries(t *testing.T) {
 }
 
 func FuzzSyncAuthorizedStreams(f *testing.F) {
-	rnd := rand.New(rand.NewSource(time.Now().Unix())) //nolint: gosec // this rand source ok for fuzz tests
+	rnd := rand.New(rand.NewSource(time.Now().Unix()))
 
 	const entryPageSize = 5
 
@@ -3330,7 +3446,7 @@ func FuzzSyncAuthorizedStreams(f *testing.F) {
 	}
 	recvEOF := func(tb testing.TB, stream entryv1.Entry_SyncAuthorizedEntriesClient) {
 		_, err := stream.Recv()
-		require.True(tb, errors.Is(err, io.EOF))
+		require.ErrorIs(tb, err, io.EOF)
 	}
 
 	const maxEntries = 40
@@ -3389,7 +3505,7 @@ func FuzzSyncAuthorizedStreams(f *testing.F) {
 		var actualIDs []string
 		for range calculatePageCount(totalEntries) - 1 {
 			resp := recvNoError(t, stream)
-			require.Equal(t, len(resp.EntryRevisions), entryPageSize)
+			require.Len(t, resp.EntryRevisions, entryPageSize)
 			require.Zero(t, resp.Entries)
 			require.True(t, resp.More)
 			actualIDs = appendEntryIDs(actualIDs, resp.EntryRevisions)
@@ -3412,7 +3528,7 @@ func FuzzSyncAuthorizedStreams(f *testing.F) {
 		actualIDs = actualIDs[:0]
 		for range calculatePageCount(len(staleIDs)) - 1 {
 			resp = recvNoError(t, stream)
-			require.Equal(t, len(resp.Entries), entryPageSize)
+			require.Len(t, resp.Entries, entryPageSize)
 			require.Zero(t, resp.EntryRevisions)
 			require.True(t, resp.More)
 			actualIDs = appendEntryIDs(actualIDs, resp.Entries)
@@ -3470,8 +3586,8 @@ func TestBatchUpdateEntry(t *testing.T) {
 	updateEverythingEntry := &types.Entry{
 		ParentId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/validUpdated"},
 		SpiffeId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/validUpdated"},
-		X509SvidTtl: 400000,
-		JwtSvidTtl:  300000,
+		X509SvidTtl: 4000,
+		JwtSvidTtl:  3000,
 		Selectors: []*types.Selector{
 			{Type: "unix", Value: "uid:9999"},
 		},
@@ -3779,7 +3895,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 			},
 		},
 		{
-			name:           "Success Update X509SVIDTTL",
+			name:           "Success Update X509SVIDTTL with incompatible TTL warning",
 			initialEntries: []*types.Entry{initialEntry},
 			inputMask: &types.EntryMask{
 				X509SvidTtl: true,
@@ -3789,13 +3905,13 @@ func TestBatchUpdateEntry(t *testing.T) {
 			},
 			updateEntries: []*types.Entry{
 				{
-					X509SvidTtl: 1000,
+					X509SvidTtl: 18000,
 				},
 			},
 			expectDsEntries: func(id string) []*types.Entry {
 				modifiedEntry := proto.Clone(initialEntry).(*types.Entry)
 				modifiedEntry.Id = id
-				modifiedEntry.X509SvidTtl = 1000
+				modifiedEntry.X509SvidTtl = 18000
 				modifiedEntry.RevisionNumber = 1
 				return []*types.Entry{modifiedEntry}
 			},
@@ -3803,12 +3919,13 @@ func TestBatchUpdateEntry(t *testing.T) {
 				{
 					Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
 					Entry: &types.Entry{
-						X509SvidTtl: 1000,
+						X509SvidTtl: 18000,
 					},
 				},
 			},
 			expectLogs: func(m map[string]string) []spiretest.LogEntry {
 				return []spiretest.LogEntry{
+					entryLifetimeWarning(telemetry.X509SVIDTTL, m[entry1SpiffeID.Path]),
 					{
 						Level:   logrus.InfoLevel,
 						Message: "API accessed",
@@ -3816,7 +3933,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 							telemetry.Status:         "success",
 							telemetry.Type:           "audit",
 							telemetry.RegistrationID: m[entry1SpiffeID.Path],
-							telemetry.X509SVIDTTL:    "1000",
+							telemetry.X509SVIDTTL:    "18000",
 						},
 					},
 				}
@@ -4008,13 +4125,13 @@ func TestBatchUpdateEntry(t *testing.T) {
 			},
 			updateEntries: []*types.Entry{
 				{
-					DnsNames: []string{"dnsUpdated"},
+					DnsNames: []string{"dnsupdated"},
 				},
 			},
 			expectDsEntries: func(id string) []*types.Entry {
 				modifiedEntry := proto.Clone(initialEntry).(*types.Entry)
 				modifiedEntry.Id = id
-				modifiedEntry.DnsNames = []string{"dnsUpdated"}
+				modifiedEntry.DnsNames = []string{"dnsupdated"}
 				modifiedEntry.RevisionNumber = 1
 				return []*types.Entry{modifiedEntry}
 			},
@@ -4022,7 +4139,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 				{
 					Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
 					Entry: &types.Entry{
-						DnsNames: []string{"dnsUpdated"},
+						DnsNames: []string{"dnsupdated"},
 					},
 				},
 			},
@@ -4035,7 +4152,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 							telemetry.Status:         "success",
 							telemetry.Type:           "audit",
 							telemetry.RegistrationID: m[entry1SpiffeID.Path],
-							telemetry.DNSName:        "dnsUpdated",
+							telemetry.DNSName:        "dnsupdated",
 						},
 					},
 				}
@@ -4177,7 +4294,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 			},
 		},
 		{
-			name:           "Success Don't Update X509SVIDTTL",
+			name:           "Success Don't Update X509SVIDTTL or warn about ignored value",
 			initialEntries: []*types.Entry{initialEntry},
 			inputMask:      &types.EntryMask{
 				// With this empty, the update operation should be a no-op
@@ -4187,7 +4304,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 			},
 			updateEntries: []*types.Entry{
 				{
-					X509SvidTtl: 500000,
+					X509SvidTtl: 18000,
 				},
 			},
 			expectDsEntries: func(m string) []*types.Entry {
@@ -4260,6 +4377,50 @@ func TestBatchUpdateEntry(t *testing.T) {
 							telemetry.RegistrationID: m[entry1SpiffeID.Path],
 							telemetry.Selectors:      "type1:key1:value,type2:key2:value",
 							telemetry.StoreSvid:      "true",
+						},
+					},
+				}
+			},
+		},
+		{
+			name:           "Fail WIT-SVID TTL",
+			initialEntries: []*types.Entry{initialEntry},
+			inputMask: &types.EntryMask{
+				WitSvidTtl: true,
+			},
+			updateEntries: []*types.Entry{
+				{
+					WitSvidTtl: 1000,
+				},
+			},
+			expectResults: []*entryv1.BatchUpdateEntryResponse_Result{
+				{
+					Status: &types.Status{
+						Code:    int32(codes.InvalidArgument),
+						Message: "failed to convert entry: WIT-SVID TTL is not supported yet",
+					},
+				},
+			},
+			expectLogs: func(m map[string]string) []spiretest.LogEntry {
+				return []spiretest.LogEntry{
+					{
+						Level:   logrus.ErrorLevel,
+						Message: "Invalid argument: failed to convert entry",
+						Data: logrus.Fields{
+							telemetry.RegistrationID: m[entry1SpiffeID.Path],
+							logrus.ErrorKey:          "WIT-SVID TTL is not supported yet",
+						},
+					},
+					{
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
+						Data: logrus.Fields{
+							telemetry.Status:         "error",
+							telemetry.Type:           "audit",
+							telemetry.RegistrationID: m[entry1SpiffeID.Path],
+							telemetry.StatusCode:     "InvalidArgument",
+							telemetry.StatusMessage:  "failed to convert entry: WIT-SVID TTL is not supported yet",
+							telemetry.WITSVIDTTL:     "1000",
 						},
 					},
 				}
@@ -4541,8 +4702,8 @@ func TestBatchUpdateEntry(t *testing.T) {
 					Entry: &types.Entry{
 						ParentId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/validUpdated"},
 						SpiffeId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/validUpdated"},
-						X509SvidTtl: 400000,
-						JwtSvidTtl:  300000,
+						X509SvidTtl: 4000,
+						JwtSvidTtl:  3000,
 						Selectors: []*types.Selector{
 							{Type: "unix", Value: "uid:9999"},
 						},
@@ -4573,8 +4734,9 @@ func TestBatchUpdateEntry(t *testing.T) {
 							telemetry.RevisionNumber: "0",
 							telemetry.Selectors:      "unix:uid:9999",
 							telemetry.SPIFFEID:       "spiffe://example.org/validUpdated",
-							telemetry.X509SVIDTTL:    "400000",
-							telemetry.JWTSVIDTTL:     "300000",
+							telemetry.X509SVIDTTL:    "4000",
+							telemetry.JWTSVIDTTL:     "3000",
+							telemetry.WITSVIDTTL:     "0",
 							telemetry.StoreSvid:      "false",
 							telemetry.Hint:           "newHint",
 							telemetry.CreatedAt:      "0",
@@ -4592,7 +4754,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 			outputMask: nil,
 			updateEntries: []*types.Entry{
 				{
-					X509SvidTtl: 500000,
+					X509SvidTtl: 5000,
 				},
 			},
 			expectResults: []*entryv1.BatchUpdateEntryResponse_Result{
@@ -4601,7 +4763,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 					Entry: &types.Entry{
 						ParentId:    parent,
 						SpiffeId:    entry1SpiffeID,
-						X509SvidTtl: 500000,
+						X509SvidTtl: 5000,
 						Selectors: []*types.Selector{
 							{Type: "unix", Value: "uid:1000"},
 							{Type: "unix", Value: "uid:2000"},
@@ -4626,7 +4788,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 							telemetry.Status:         "success",
 							telemetry.Type:           "audit",
 							telemetry.RegistrationID: m[entry1SpiffeID.Path],
-							telemetry.X509SVIDTTL:    "500000",
+							telemetry.X509SVIDTTL:    "5000",
 						},
 					},
 				}
@@ -4681,13 +4843,13 @@ func TestBatchUpdateEntry(t *testing.T) {
 			outputMask: &types.EntryMask{},
 			updateEntries: []*types.Entry{
 				{
-					X509SvidTtl: 500000,
+					X509SvidTtl: 5000,
 				},
 			},
 			expectDsEntries: func(m string) []*types.Entry {
 				modifiedEntry := proto.Clone(initialEntry).(*types.Entry)
 				modifiedEntry.Id = m
-				modifiedEntry.X509SvidTtl = 500000
+				modifiedEntry.X509SvidTtl = 5000
 				modifiedEntry.RevisionNumber = 1
 				return []*types.Entry{modifiedEntry}
 			},
@@ -4706,7 +4868,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 							telemetry.Status:         "success",
 							telemetry.Type:           "audit",
 							telemetry.RegistrationID: m[entry1SpiffeID.Path],
-							telemetry.X509SVIDTTL:    "500000",
+							telemetry.X509SVIDTTL:    "5000",
 						},
 					},
 				}
@@ -4725,7 +4887,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 				Entries: tt.initialEntries,
 			})
 			require.NoError(t, err)
-			require.Equal(t, len(createResp.Results), len(tt.updateEntries))
+			require.Len(t, createResp.Results, len(tt.updateEntries))
 
 			// Then copy the IDs of the created entries onto the entries to be updated
 			spiffeToIDMap := make(map[string]string)
@@ -4753,7 +4915,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 				require.Nil(t, resp)
 				return
 			}
-			require.Equal(t, len(tt.updateEntries), len(resp.Results))
+			require.Len(t, resp.Results, len(tt.updateEntries))
 
 			// The updated entries contain IDs, which we don't know before running the test.
 			// To make things easy we set all the IDs to empty before checking the results.
@@ -4885,7 +5047,7 @@ func setupServiceTest(t *testing.T, ds datastore.DataStore, options ...serviceTe
 		entry.RegisterService(s, service)
 	},
 		grpctest.OverrideContext(overrideContext),
-		grpctest.Middleware(middleware.WithAuditLog(false)),
+		grpctest.Middleware(middleware.WithAuditLog(false, false)),
 	)
 
 	conn := server.NewGRPCClient(t)
@@ -4997,4 +5159,21 @@ func appendEntryIDs[T HasID](ids []string, entries []T) []string {
 		ids = append(ids, entry.GetId())
 	}
 	return ids
+}
+
+func entryLifetimeWarning(name, entryID string) spiretest.LogEntry {
+	return spiretest.LogEntry{
+		Level:   logrus.WarnLevel,
+		Message: "Requested TTL exceeds the lifetime guaranteed by scheduled authority rotation; shorter lifetimes may be issued",
+		Data: logrus.Fields{
+			telemetry.Alert:          "true",
+			telemetry.AlertType:      telemetry.ShortenedLifetimeAlertType,
+			telemetry.TTLName:        name,
+			telemetry.RequestedTTL:   "18000",
+			telemetry.MaxTTL:         "14400",
+			telemetry.CATTL:          "86400",
+			telemetry.SPIFFEID:       "spiffe://example.org/workload",
+			telemetry.RegistrationID: entryID,
+		},
+	}
 }

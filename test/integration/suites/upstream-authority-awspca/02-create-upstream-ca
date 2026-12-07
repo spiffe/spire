@@ -1,0 +1,43 @@
+#!/bin/bash
+
+source ./awspca-helpers
+
+log-info "creating a root CA in AWS Private CA..."
+CA_ARN=$(aws-cli acm-pca create-certificate-authority \
+    --certificate-authority-type ROOT \
+    --certificate-authority-configuration \
+        'KeyAlgorithm=EC_prime256v1,SigningAlgorithm=SHA256WITHECDSA,Subject={Organization=SPIFFE,CommonName=upstream-root}' \
+    --query CertificateAuthorityArn --output text)
+[ -n "${CA_ARN}" ] || fail-now "failed to create the root CA"
+log-info "the root CA is ${CA_ARN}"
+
+# A new CA has no certificate. It gets one by signing its own CSR with the
+# root CA template and importing the result, which activates the CA.
+aws-cli acm-pca wait certificate-authority-csr-created --certificate-authority-arn "${CA_ARN}"
+aws-cli acm-pca get-certificate-authority-csr \
+    --certificate-authority-arn "${CA_ARN}" --output text > upstream-root.csr
+
+CERT_ARN=$(aws-cli acm-pca issue-certificate \
+    --certificate-authority-arn "${CA_ARN}" \
+    --csr fileb://upstream-root.csr \
+    --signing-algorithm SHA256WITHECDSA \
+    --template-arn arn:aws:acm-pca:::template/RootCACertificate/V1 \
+    --validity Value=365,Type=DAYS \
+    --query CertificateArn --output text)
+aws-cli acm-pca wait certificate-issued \
+    --certificate-authority-arn "${CA_ARN}" --certificate-arn "${CERT_ARN}"
+# The import rejects a certificate that is followed by an empty line, so the
+# PEM is rewritten by openssl.
+aws-cli acm-pca get-certificate \
+    --certificate-authority-arn "${CA_ARN}" --certificate-arn "${CERT_ARN}" --output json \
+    | jq -r .Certificate | openssl x509 > "${UPSTREAM_ROOT}"
+
+aws-cli acm-pca import-certificate-authority-certificate \
+    --certificate-authority-arn "${CA_ARN}" --certificate "fileb://${UPSTREAM_ROOT}"
+
+assert-equal "ACTIVE" \
+    "$(aws-cli acm-pca describe-certificate-authority --certificate-authority-arn "${CA_ARN}" \
+        --query CertificateAuthority.Status --output text)" \
+    "status of the root CA"
+
+sed -i.bak "s#CERTIFICATE_AUTHORITY_ARN#${CA_ARN}#" conf/server/server.conf

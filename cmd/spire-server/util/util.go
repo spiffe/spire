@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -21,6 +22,7 @@ import (
 	common_cli "github.com/spiffe/spire/pkg/common/cli"
 	"github.com/spiffe/spire/pkg/common/jwtutil"
 	"github.com/spiffe/spire/pkg/common/pemutil"
+	"github.com/spiffe/spire/pkg/common/witutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -118,6 +120,14 @@ func Pluralizer(msg string, singular string, plural string, val int) string {
 	}
 
 	return result
+}
+
+// LifetimeCapped returns true if an SVID that expires at expiresAt was issued
+// with a lifetime shorter than the ttl requested at requestedAt. SVID
+// expirations only have a precision of one second, so a difference of up to
+// one second is not considered a cap.
+func LifetimeCapped(requestedAt time.Time, ttl time.Duration, expiresAt time.Time) bool {
+	return expiresAt.Add(time.Second).Before(requestedAt.Add(ttl))
 }
 
 // Command is a common interface for commands in this package. the adapter
@@ -260,6 +270,12 @@ func protoFromSpiffeBundle(bundle *spiffebundle.Bundle) (*api_types.Bundle, erro
 		return nil, err
 	}
 	resp.JwtAuthorities = jwtAuthorities
+
+	witAuthorities, err := witutil.ProtoFromWITKeys(bundle.WITAuthorities())
+	if err != nil {
+		return nil, err
+	}
+	resp.WitAuthorities = witAuthorities
 
 	if r, ok := bundle.RefreshHint(); ok {
 		resp.RefreshHint = int64(r.Seconds())

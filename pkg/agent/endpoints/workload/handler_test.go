@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -12,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
@@ -22,6 +26,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/api/rpccontext"
 	"github.com/spiffe/spire/pkg/agent/client"
 	"github.com/spiffe/spire/pkg/agent/endpoints/workload"
+	"github.com/spiffe/spire/pkg/agent/manager"
 	"github.com/spiffe/spire/pkg/agent/manager/cache"
 	"github.com/spiffe/spire/pkg/common/api/middleware"
 	"github.com/spiffe/spire/pkg/common/telemetry"
@@ -347,7 +352,7 @@ func TestFetchX509SVID(t *testing.T) {
 
 func TestFetchX509Bundles(t *testing.T) {
 	ca := testca.New(t, td)
-	x509SVID := ca.CreateX509SVID(workloadID)
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
 
 	bundle := ca.Bundle()
 	bundleX509 := x509util.DERFromCertificates(bundle.X509Authorities())
@@ -357,11 +362,10 @@ func TestFetchX509Bundles(t *testing.T) {
 
 	for _, tt := range []struct {
 		testName                      string
-		updates                       []*cache.X509WorkloadUpdate
+		updates                       []*cache.EntriesAndBundlesUpdate
 		selectors                     []*common.Selector
 		logSelectors                  []string
 		attestErr                     error
-		managerErr                    error
 		expectCode                    codes.Code
 		expectMsg                     string
 		expectResp                    *workloadPB.X509BundlesResponse
@@ -370,7 +374,7 @@ func TestFetchX509Bundles(t *testing.T) {
 	}{
 		{
 			testName:   "no identity issued",
-			updates:    []*cache.X509WorkloadUpdate{{}},
+			updates:    []*cache.EntriesAndBundlesUpdate{{}},
 			expectCode: codes.PermissionDenied,
 			expectMsg:  "no identity issued",
 			expectLogs: []spiretest.LogEntry{
@@ -387,7 +391,7 @@ func TestFetchX509Bundles(t *testing.T) {
 		},
 		{
 			testName:     "no identity issued with loggable selectors",
-			updates:      []*cache.X509WorkloadUpdate{{}},
+			updates:      []*cache.EntriesAndBundlesUpdate{{}},
 			selectors:    []*common.Selector{k8sNamespaceSelector, k8sPodLabelSelector},
 			logSelectors: []string{"k8s:ns"},
 			expectCode:   codes.PermissionDenied,
@@ -423,29 +427,10 @@ func TestFetchX509Bundles(t *testing.T) {
 			},
 		},
 		{
-			testName:   "subscribe to cache changes error",
-			managerErr: errors.New("err"),
-			expectCode: codes.Unknown,
-			expectMsg:  "err",
-			expectLogs: []spiretest.LogEntry{
-				{
-					Level:   logrus.ErrorLevel,
-					Message: "Subscribe to cache changes failed",
-					Data: logrus.Fields{
-						"service":       "WorkloadAPI",
-						"method":        "FetchX509Bundles",
-						logrus.ErrorKey: "err",
-					},
-				},
-			},
-		},
-		{
 			testName: "cache update unexpectedly missing bundle",
-			updates: []*cache.X509WorkloadUpdate{
+			updates: []*cache.EntriesAndBundlesUpdate{
 				{
-					Identities: []cache.X509Identity{
-						identityFromX509SVID(x509SVID, "id1"),
-					},
+					Entries: []*common.RegistrationEntry{entry},
 				},
 			},
 			expectCode: codes.Unavailable,
@@ -464,12 +449,10 @@ func TestFetchX509Bundles(t *testing.T) {
 		},
 		{
 			testName: "success",
-			updates: []*cache.X509WorkloadUpdate{
+			updates: []*cache.EntriesAndBundlesUpdate{
 				{
-					Identities: []cache.X509Identity{
-						identityFromX509SVID(x509SVID, "id1"),
-					},
-					Bundle: bundle,
+					Entries: []*common.RegistrationEntry{entry},
+					Bundle:  bundle,
 					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
 						federatedBundle.TrustDomain(): federatedBundle,
 					},
@@ -486,10 +469,10 @@ func TestFetchX509Bundles(t *testing.T) {
 		{
 			testName:                      "when allowed to fetch without identity",
 			allowUnauthenticatedVerifiers: true,
-			updates: []*cache.X509WorkloadUpdate{
+			updates: []*cache.EntriesAndBundlesUpdate{
 				{
-					Identities: []cache.X509Identity{},
-					Bundle:     bundle,
+					Entries: []*common.RegistrationEntry{},
+					Bundle:  bundle,
 					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
 						federatedBundle.TrustDomain(): federatedBundle,
 					},
@@ -506,13 +489,12 @@ func TestFetchX509Bundles(t *testing.T) {
 		t.Run(tt.testName, func(t *testing.T) {
 			params := testParams{
 				CA:                            ca,
-				Updates:                       tt.updates,
+				EntriesAndBundlesUpdates:      tt.updates,
 				Selectors:                     tt.selectors,
 				LogSelectors:                  tt.logSelectors,
 				AttestErr:                     tt.attestErr,
 				ExpectLogs:                    tt.expectLogs,
 				AllowUnauthenticatedVerifiers: tt.allowUnauthenticatedVerifiers,
-				ManagerErr:                    tt.managerErr,
 			}
 			runTest(t, params,
 				func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
@@ -529,7 +511,7 @@ func TestFetchX509Bundles(t *testing.T) {
 
 func TestFetchX509Bundles_MultipleUpdates(t *testing.T) {
 	ca := testca.New(t, td)
-	x509SVID := ca.CreateX509SVID(workloadID)
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
 
 	bundle := ca.Bundle()
 	bundleX509 := x509util.DERFromCertificates(bundle.X509Authorities())
@@ -537,18 +519,14 @@ func TestFetchX509Bundles_MultipleUpdates(t *testing.T) {
 	otherBundle := testca.New(t, td).Bundle()
 	otherBundleX509 := x509util.DERFromCertificates(otherBundle.X509Authorities())
 
-	updates := []*cache.X509WorkloadUpdate{
+	updates := []*cache.EntriesAndBundlesUpdate{
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: bundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  bundle,
 		},
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: otherBundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  otherBundle,
 		},
 	}
 
@@ -567,7 +545,7 @@ func TestFetchX509Bundles_MultipleUpdates(t *testing.T) {
 
 	params := testParams{
 		CA:                            ca,
-		Updates:                       updates,
+		EntriesAndBundlesUpdates:      updates,
 		AttestErr:                     nil,
 		ExpectLogs:                    nil,
 		AllowUnauthenticatedVerifiers: false,
@@ -590,7 +568,7 @@ func TestFetchX509Bundles_MultipleUpdates(t *testing.T) {
 
 func TestFetchX509Bundles_SpuriousUpdates(t *testing.T) {
 	ca := testca.New(t, td)
-	x509SVID := ca.CreateX509SVID(workloadID)
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
 
 	bundle := ca.Bundle()
 	bundleX509 := x509util.DERFromCertificates(bundle.X509Authorities())
@@ -598,24 +576,18 @@ func TestFetchX509Bundles_SpuriousUpdates(t *testing.T) {
 	otherBundle := testca.New(t, td).Bundle()
 	otherBundleX509 := x509util.DERFromCertificates(otherBundle.X509Authorities())
 
-	updates := []*cache.X509WorkloadUpdate{
+	updates := []*cache.EntriesAndBundlesUpdate{
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: bundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  bundle,
 		},
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: bundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  bundle,
 		},
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: otherBundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  otherBundle,
 		},
 	}
 
@@ -634,7 +606,7 @@ func TestFetchX509Bundles_SpuriousUpdates(t *testing.T) {
 
 	params := testParams{
 		CA:                            ca,
-		Updates:                       updates,
+		EntriesAndBundlesUpdates:      updates,
 		AttestErr:                     nil,
 		ExpectLogs:                    nil,
 		AllowUnauthenticatedVerifiers: false,
@@ -655,6 +627,84 @@ func TestFetchX509Bundles_SpuriousUpdates(t *testing.T) {
 			resp, err = stream.Recv()
 			spiretest.RequireGRPCStatus(t, err, codes.OK, "")
 			spiretest.RequireProtoEqual(t, expectResp[1], resp)
+		})
+}
+
+func TestFetchX509Bundles_EntriesRemoved(t *testing.T) {
+	ca := testca.New(t, td)
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
+
+	bundle := ca.Bundle()
+	bundleX509 := x509util.DERFromCertificates(bundle.X509Authorities())
+
+	params := testParams{
+		CA: ca,
+		EntriesAndBundlesUpdates: []*cache.EntriesAndBundlesUpdate{
+			{
+				Entries: []*common.RegistrationEntry{entry},
+				Bundle:  bundle,
+			},
+			{
+				Bundle: bundle,
+			},
+		},
+		ExpectLogs: []spiretest.LogEntry{
+			{
+				Level:   logrus.ErrorLevel,
+				Message: "No identity issued",
+				Data: logrus.Fields{
+					"registered": "false",
+					"service":    "WorkloadAPI",
+					"method":     "FetchX509Bundles",
+				},
+			},
+		},
+	}
+
+	runTest(t, params,
+		func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
+			stream, err := client.FetchX509Bundles(ctx, &workloadPB.X509BundlesRequest{})
+			require.NoError(t, err)
+
+			resp, err := stream.Recv()
+			spiretest.RequireGRPCStatus(t, err, codes.OK, "")
+			spiretest.RequireProtoEqual(t, &workloadPB.X509BundlesResponse{
+				Bundles: map[string][]byte{
+					bundle.TrustDomain().IDString(): bundleX509,
+				},
+			}, resp)
+
+			// The stream is terminated once the workload no longer matches
+			// any registration entries.
+			resp, err = stream.Recv()
+			spiretest.RequireGRPCStatus(t, err, codes.PermissionDenied, "no identity issued")
+			require.Nil(t, resp)
+		})
+}
+
+func TestFetchX509Bundles_AgentNoIdentityNotLogged(t *testing.T) {
+	ca := testca.New(t, td)
+
+	// The agent health check calls FetchX509Bundles, typically without any
+	// registration entries matching the agent process. The denial must not be
+	// logged, and must not be reported as Unavailable, which would fail the
+	// health check.
+	params := testParams{
+		CA: ca,
+		EntriesAndBundlesUpdates: []*cache.EntriesAndBundlesUpdate{
+			{Bundle: ca.Bundle()},
+		},
+		AsPID: os.Getpid(),
+	}
+
+	runTest(t, params,
+		func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
+			stream, err := client.FetchX509Bundles(ctx, &workloadPB.X509BundlesRequest{})
+			require.NoError(t, err)
+
+			resp, err := stream.Recv()
+			spiretest.RequireGRPCStatus(t, err, codes.PermissionDenied, "no identity issued")
+			require.Nil(t, resp)
 		})
 }
 
@@ -1001,6 +1051,12 @@ func TestRateLimitAgentExemption(t *testing.T) {
 			Bundle:     ca.Bundle(),
 		},
 	}
+	entriesAndBundlesUpdates := []*cache.EntriesAndBundlesUpdate{
+		{
+			Entries: []*common.RegistrationEntry{identities[0].Entry},
+			Bundle:  ca.Bundle(),
+		},
+	}
 
 	for _, tt := range []struct {
 		name   string
@@ -1050,11 +1106,12 @@ func TestRateLimitAgentExemption(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rl := &rejectAllRateLimiter{}
 			params := testParams{
-				CA:          ca,
-				Identities:  identities,
-				Updates:     updates,
-				AsPID:       os.Getpid(),
-				RateLimiter: rl,
+				CA:                       ca,
+				Identities:               identities,
+				Updates:                  updates,
+				EntriesAndBundlesUpdates: entriesAndBundlesUpdates,
+				AsPID:                    os.Getpid(),
+				RateLimiter:              rl,
 			}
 			runTest(t, params, func(ctx context.Context, c workloadPB.SpiffeWorkloadAPIClient) {
 				tt.invoke(t, ctx, c)
@@ -1141,7 +1198,7 @@ func TestFetchJWTBundles(t *testing.T) {
 	td := spiffeid.RequireTrustDomainFromString("domain.test")
 	ca := testca.New(t, td)
 
-	x509SVID := ca.CreateX509SVID(workloadID)
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
 
 	indent := func(in []byte) []byte {
 		buf := new(bytes.Buffer)
@@ -1153,21 +1210,25 @@ func TestFetchJWTBundles(t *testing.T) {
 	bundleJWKS, err := bundle.JWTBundle().Marshal()
 	require.NoError(t, err)
 	bundleJWKS = indent(bundleJWKS)
+	bundleWithWIT := ca.Bundle()
+	require.NoError(t, bundleWithWIT.AddWITAuthority("local-wit", bundleWithWIT.X509Authorities()[0].PublicKey))
 
 	emptyJWKSBytes := indent([]byte(`{"keys": []}`))
 
-	federatedBundle := testca.New(t, spiffeid.RequireTrustDomainFromString("domain2.test")).Bundle()
+	federatedCA := testca.New(t, spiffeid.RequireTrustDomainFromString("domain2.test"))
+	federatedBundle := federatedCA.Bundle()
 	federatedBundleJWKS, err := federatedBundle.JWTBundle().Marshal()
 	require.NoError(t, err)
 	federatedBundleJWKS = indent(federatedBundleJWKS)
+	federatedBundleWithWIT := federatedCA.Bundle()
+	require.NoError(t, federatedBundleWithWIT.AddWITAuthority("federated-wit", federatedBundleWithWIT.X509Authorities()[0].PublicKey))
 
 	for _, tt := range []struct {
 		name                          string
-		updates                       []*cache.X509WorkloadUpdate
+		updates                       []*cache.EntriesAndBundlesUpdate
 		selectors                     []*common.Selector
 		logSelectors                  []string
 		attestErr                     error
-		managerErr                    error
 		expectCode                    codes.Code
 		expectMsg                     string
 		expectResp                    *workloadPB.JWTBundlesResponse
@@ -1176,7 +1237,7 @@ func TestFetchJWTBundles(t *testing.T) {
 	}{
 		{
 			name:       "no identity issued",
-			updates:    []*cache.X509WorkloadUpdate{{}},
+			updates:    []*cache.EntriesAndBundlesUpdate{{}},
 			expectCode: codes.PermissionDenied,
 			expectMsg:  "no identity issued",
 			expectLogs: []spiretest.LogEntry{
@@ -1193,7 +1254,7 @@ func TestFetchJWTBundles(t *testing.T) {
 		},
 		{
 			name:         "no identity issued with loggable selectors",
-			updates:      []*cache.X509WorkloadUpdate{{}},
+			updates:      []*cache.EntriesAndBundlesUpdate{{}},
 			selectors:    []*common.Selector{k8sNamespaceSelector, k8sPodLabelSelector},
 			logSelectors: []string{"k8s:ns"},
 			expectCode:   codes.PermissionDenied,
@@ -1229,29 +1290,10 @@ func TestFetchJWTBundles(t *testing.T) {
 			},
 		},
 		{
-			name:       "subscribe to cache changes error",
-			managerErr: errors.New("err"),
-			expectCode: codes.Unknown,
-			expectMsg:  "err",
-			expectLogs: []spiretest.LogEntry{
-				{
-					Level:   logrus.ErrorLevel,
-					Message: "Subscribe to cache changes failed",
-					Data: logrus.Fields{
-						"service":       "WorkloadAPI",
-						"method":        "FetchJWTBundles",
-						logrus.ErrorKey: "err",
-					},
-				},
-			},
-		},
-		{
 			name: "cache update unexpectedly missing bundle",
-			updates: []*cache.X509WorkloadUpdate{
+			updates: []*cache.EntriesAndBundlesUpdate{
 				{
-					Identities: []cache.X509Identity{
-						identityFromX509SVID(x509SVID, "id1"),
-					},
+					Entries: []*common.RegistrationEntry{entry},
 				},
 			},
 			expectCode: codes.Unavailable,
@@ -1270,12 +1312,10 @@ func TestFetchJWTBundles(t *testing.T) {
 		},
 		{
 			name: "success",
-			updates: []*cache.X509WorkloadUpdate{
+			updates: []*cache.EntriesAndBundlesUpdate{
 				{
-					Identities: []cache.X509Identity{
-						identityFromX509SVID(x509SVID, "id1"),
-					},
-					Bundle: bundle,
+					Entries: []*common.RegistrationEntry{entry},
+					Bundle:  bundle,
 					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
 						federatedBundle.TrustDomain(): federatedBundle,
 					},
@@ -1290,12 +1330,31 @@ func TestFetchJWTBundles(t *testing.T) {
 			},
 		},
 		{
+			name: "WIT authorities excluded",
+			updates: []*cache.EntriesAndBundlesUpdate{
+				{
+					Entries: []*common.RegistrationEntry{entry},
+					Bundle:  bundleWithWIT,
+					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
+						federatedBundleWithWIT.TrustDomain(): federatedBundleWithWIT,
+					},
+				},
+			},
+			expectCode: codes.OK,
+			expectResp: &workloadPB.JWTBundlesResponse{
+				Bundles: map[string][]byte{
+					bundleWithWIT.TrustDomain().IDString():          bundleJWKS,
+					federatedBundleWithWIT.TrustDomain().IDString(): federatedBundleJWKS,
+				},
+			},
+		},
+		{
 			name:                          "when allowed to fetch without identity",
 			allowUnauthenticatedVerifiers: true,
-			updates: []*cache.X509WorkloadUpdate{
+			updates: []*cache.EntriesAndBundlesUpdate{
 				{
-					Identities: []cache.X509Identity{},
-					Bundle:     bundle,
+					Entries: []*common.RegistrationEntry{},
+					Bundle:  bundle,
 					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
 						federatedBundle.TrustDomain(): federatedBundle,
 					},
@@ -1310,12 +1369,10 @@ func TestFetchJWTBundles(t *testing.T) {
 		},
 		{
 			name: "federated bundle with JWKS empty keys array",
-			updates: []*cache.X509WorkloadUpdate{
+			updates: []*cache.EntriesAndBundlesUpdate{
 				{
-					Identities: []cache.X509Identity{
-						identityFromX509SVID(x509SVID, "id1"),
-					},
-					Bundle: bundle,
+					Entries: []*common.RegistrationEntry{entry},
+					Bundle:  bundle,
 					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
 						federatedBundle.TrustDomain(): spiffebundle.New(federatedBundle.TrustDomain()),
 					},
@@ -1333,13 +1390,12 @@ func TestFetchJWTBundles(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			params := testParams{
 				CA:                            ca,
-				Updates:                       tt.updates,
+				EntriesAndBundlesUpdates:      tt.updates,
 				Selectors:                     tt.selectors,
 				LogSelectors:                  tt.logSelectors,
 				AttestErr:                     tt.attestErr,
 				ExpectLogs:                    tt.expectLogs,
 				AllowUnauthenticatedVerifiers: tt.allowUnauthenticatedVerifiers,
-				ManagerErr:                    tt.managerErr,
 			}
 			runTest(t, params,
 				func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
@@ -1358,7 +1414,7 @@ func TestFetchJWTBundles_MultipleUpdates(t *testing.T) {
 	td := spiffeid.RequireTrustDomainFromString("domain.test")
 	ca := testca.New(t, td)
 
-	x509SVID := ca.CreateX509SVID(workloadID)
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
 
 	indent := func(in []byte) []byte {
 		buf := new(bytes.Buffer)
@@ -1376,18 +1432,14 @@ func TestFetchJWTBundles_MultipleUpdates(t *testing.T) {
 	require.NoError(t, err)
 	otherBundleJWKS = indent(otherBundleJWKS)
 
-	updates := []*cache.X509WorkloadUpdate{
+	updates := []*cache.EntriesAndBundlesUpdate{
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: bundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  bundle,
 		},
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: otherBundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  otherBundle,
 		},
 	}
 
@@ -1406,7 +1458,7 @@ func TestFetchJWTBundles_MultipleUpdates(t *testing.T) {
 
 	params := testParams{
 		CA:                            ca,
-		Updates:                       updates,
+		EntriesAndBundlesUpdates:      updates,
 		AttestErr:                     nil,
 		ExpectLogs:                    nil,
 		AllowUnauthenticatedVerifiers: false,
@@ -1431,7 +1483,7 @@ func TestFetchJWTBundles_SpuriousUpdates(t *testing.T) {
 	td := spiffeid.RequireTrustDomainFromString("domain.test")
 	ca := testca.New(t, td)
 
-	x509SVID := ca.CreateX509SVID(workloadID)
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
 
 	indent := func(in []byte) []byte {
 		buf := new(bytes.Buffer)
@@ -1449,24 +1501,18 @@ func TestFetchJWTBundles_SpuriousUpdates(t *testing.T) {
 	require.NoError(t, err)
 	otherBundleJWKS = indent(otherBundleJWKS)
 
-	updates := []*cache.X509WorkloadUpdate{
+	updates := []*cache.EntriesAndBundlesUpdate{
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: bundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  bundle,
 		},
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: bundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  bundle,
 		},
 		{
-			Identities: []cache.X509Identity{
-				identityFromX509SVID(x509SVID, "id1"),
-			},
-			Bundle: otherBundle,
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  otherBundle,
 		},
 	}
 
@@ -1485,7 +1531,7 @@ func TestFetchJWTBundles_SpuriousUpdates(t *testing.T) {
 
 	params := testParams{
 		CA:                            ca,
-		Updates:                       updates,
+		EntriesAndBundlesUpdates:      updates,
 		AttestErr:                     nil,
 		ExpectLogs:                    nil,
 		AllowUnauthenticatedVerifiers: false,
@@ -1509,6 +1555,469 @@ func TestFetchJWTBundles_SpuriousUpdates(t *testing.T) {
 		})
 }
 
+func TestFetchJWTBundles_EntriesRemoved(t *testing.T) {
+	td := spiffeid.RequireTrustDomainFromString("domain.test")
+	ca := testca.New(t, td)
+
+	entry := &common.RegistrationEntry{EntryId: "id1", SpiffeId: workloadID.String()}
+
+	bundle := ca.Bundle()
+	bundleJWKS, err := bundle.JWTBundle().Marshal()
+	require.NoError(t, err)
+	buf := new(bytes.Buffer)
+	require.NoError(t, json.Indent(buf, bundleJWKS, "", "    "))
+	bundleJWKS = buf.Bytes()
+
+	updates := []*cache.EntriesAndBundlesUpdate{
+		{
+			Entries: []*common.RegistrationEntry{entry},
+			Bundle:  bundle,
+		},
+		{
+			Bundle: bundle,
+		},
+	}
+
+	params := testParams{
+		CA:                       ca,
+		EntriesAndBundlesUpdates: updates,
+		ExpectLogs: []spiretest.LogEntry{
+			{
+				Level:   logrus.ErrorLevel,
+				Message: "No identity issued",
+				Data: logrus.Fields{
+					"registered": "false",
+					"service":    "WorkloadAPI",
+					"method":     "FetchJWTBundles",
+				},
+			},
+		},
+	}
+
+	runTest(t, params,
+		func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
+			stream, err := client.FetchJWTBundles(ctx, &workloadPB.JWTBundlesRequest{})
+			require.NoError(t, err)
+
+			resp, err := stream.Recv()
+			spiretest.RequireGRPCStatus(t, err, codes.OK, "")
+			spiretest.RequireProtoEqual(t, &workloadPB.JWTBundlesResponse{
+				Bundles: map[string][]byte{
+					bundle.TrustDomain().IDString(): bundleJWKS,
+				},
+			}, resp)
+
+			// The stream is terminated once the workload no longer matches
+			// any registration entries.
+			resp, err = stream.Recv()
+			spiretest.RequireGRPCStatus(t, err, codes.PermissionDenied, "no identity issued")
+			require.Nil(t, resp)
+		})
+}
+
+func TestFetchWITSVID(t *testing.T) {
+	ca := testca.New(t, td)
+
+	witSVID0 := newWITIdentity(t, spiffeid.RequireFromPath(td, "/aaa"), "id0", "internal")
+	witSVID0.Entry.CreatedAt = 1
+	witSVID1 := newWITIdentity(t, spiffeid.RequireFromPath(td, "/one"), "id1", "internal")
+	witSVID1.Entry.CreatedAt = 2
+	witSVID2 := newWITIdentity(t, spiffeid.RequireFromPath(td, "/two"), "id2", "")
+
+	for _, tt := range []struct {
+		name         string
+		updates      []*cache.WITWorkloadUpdate
+		spiffeID     string
+		selectors    []*common.Selector
+		logSelectors []string
+		attestErr    error
+		managerErr   error
+		expectCode   codes.Code
+		expectMsg    string
+		expectResp   *workloadPB.WITSVIDResponse
+		expectLogs   []spiretest.LogEntry
+	}{
+		{
+			name:       "no identity issued",
+			updates:    []*cache.WITWorkloadUpdate{{}},
+			expectCode: codes.PermissionDenied,
+			expectMsg:  "no identity issued",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "No identity issued",
+					Data: logrus.Fields{
+						"registered": "false",
+						"service":    "WorkloadAPI",
+						"method":     "FetchWITSVID",
+					},
+				},
+			},
+		},
+		{
+			name:       "attest error",
+			attestErr:  errors.New("ohno"),
+			expectCode: codes.Unavailable,
+			expectMsg:  "workload attestation failed",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Workload attestation failed",
+					Data: logrus.Fields{
+						"service":       "WorkloadAPI",
+						"method":        "FetchWITSVID",
+						logrus.ErrorKey: "ohno",
+					},
+				},
+			},
+		},
+		{
+			name:       "subscribe to cache changes error",
+			managerErr: errors.New("err"),
+			expectCode: codes.Unknown,
+			expectMsg:  "err",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Subscribe to cache changes failed",
+					Data: logrus.Fields{
+						"service":       "WorkloadAPI",
+						"method":        "FetchWITSVID",
+						logrus.ErrorKey: "err",
+					},
+				},
+			},
+		},
+		{
+			name:       "WIT-SVIDs disabled",
+			managerErr: manager.ErrWITSVIDsDisabled,
+			expectCode: codes.Unimplemented,
+			expectMsg:  "WIT-SVIDs are not enabled",
+		},
+		{
+			name:       "invalid requested SPIFFE ID",
+			spiffeID:   "not-a-spiffe-id",
+			expectCode: codes.InvalidArgument,
+			expectMsg:  "invalid requested SPIFFE ID: scheme is missing or invalid",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid requested SPIFFE ID",
+					Data: logrus.Fields{
+						"service":          "WorkloadAPI",
+						"method":           "FetchWITSVID",
+						telemetry.SPIFFEID: "not-a-spiffe-id",
+						logrus.ErrorKey:    "scheme is missing or invalid",
+					},
+				},
+			},
+		},
+		{
+			name: "success",
+			updates: []*cache.WITWorkloadUpdate{
+				{Identities: []cache.WITIdentity{witSVID0, witSVID2}},
+			},
+			expectCode: codes.OK,
+			expectResp: &workloadPB.WITSVIDResponse{
+				Svids: []*workloadPB.WITSVID{
+					expectWITSVID(t, witSVID0),
+					expectWITSVID(t, witSVID2),
+				},
+			},
+		},
+		{
+			name: "filtered by requested SPIFFE ID",
+			updates: []*cache.WITWorkloadUpdate{
+				{Identities: []cache.WITIdentity{witSVID0, witSVID2}},
+			},
+			spiffeID:   witSVID2.Entry.SpiffeId,
+			expectCode: codes.OK,
+			expectResp: &workloadPB.WITSVIDResponse{
+				Svids: []*workloadPB.WITSVID{
+					expectWITSVID(t, witSVID2),
+				},
+			},
+		},
+		{
+			name: "requested SPIFFE ID matches no identity",
+			updates: []*cache.WITWorkloadUpdate{
+				{Identities: []cache.WITIdentity{witSVID0}},
+			},
+			spiffeID:   witSVID2.Entry.SpiffeId,
+			expectCode: codes.PermissionDenied,
+			expectMsg:  "no identity issued",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "No identity issued",
+					Data: logrus.Fields{
+						"registered": "false",
+						"service":    "WorkloadAPI",
+						"method":     "FetchWITSVID",
+					},
+				},
+			},
+		},
+		{
+			name: "duplicate hints are deduplicated",
+			updates: []*cache.WITWorkloadUpdate{
+				{Identities: []cache.WITIdentity{witSVID0, witSVID1, witSVID2}},
+			},
+			expectCode: codes.OK,
+			expectResp: &workloadPB.WITSVIDResponse{
+				Svids: []*workloadPB.WITSVID{
+					expectWITSVID(t, witSVID0),
+					expectWITSVID(t, witSVID2),
+				},
+			},
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.WarnLevel,
+					Message: "Ignoring entry with duplicate hint",
+					Data: logrus.Fields{
+						"service":                "WorkloadAPI",
+						"method":                 "FetchWITSVID",
+						telemetry.Hint:           "internal",
+						telemetry.RegistrationID: "id1",
+					},
+				},
+			},
+		},
+		{
+			name: "requested SPIFFE ID is hidden by duplicate hint",
+			updates: []*cache.WITWorkloadUpdate{
+				{Identities: []cache.WITIdentity{witSVID0, witSVID1}},
+			},
+			spiffeID:   witSVID1.Entry.SpiffeId,
+			expectCode: codes.PermissionDenied,
+			expectMsg:  "no identity issued",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.WarnLevel,
+					Message: "Ignoring entry with duplicate hint",
+					Data: logrus.Fields{
+						"service":                "WorkloadAPI",
+						"method":                 "FetchWITSVID",
+						telemetry.Hint:           "internal",
+						telemetry.RegistrationID: "id1",
+					},
+				},
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "No identity issued",
+					Data: logrus.Fields{
+						"registered": "false",
+						"service":    "WorkloadAPI",
+						"method":     "FetchWITSVID",
+					},
+				},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := testParams{
+				CA:           ca,
+				WITUpdates:   tt.updates,
+				Selectors:    tt.selectors,
+				LogSelectors: tt.logSelectors,
+				AttestErr:    tt.attestErr,
+				ManagerErr:   tt.managerErr,
+				ExpectLogs:   tt.expectLogs,
+			}
+			runTest(t, params,
+				func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
+					stream, err := client.FetchWITSVID(ctx, &workloadPB.WITSVIDRequest{SpiffeId: tt.spiffeID})
+					require.NoError(t, err)
+
+					resp, err := stream.Recv()
+					spiretest.RequireGRPCStatus(t, err, tt.expectCode, tt.expectMsg)
+					spiretest.RequireProtoEqual(t, tt.expectResp, resp)
+				})
+		})
+	}
+}
+
+func TestFetchWITBundles(t *testing.T) {
+	ca := testca.New(t, td)
+
+	identity := newWITIdentity(t, workloadID, "id1", "")
+
+	bundle := witBundle(t, td)
+	federatedBundle := witBundle(t, td2)
+
+	for _, tt := range []struct {
+		name                          string
+		updates                       []*cache.WITWorkloadUpdate
+		attestErr                     error
+		managerErr                    error
+		expectCode                    codes.Code
+		expectMsg                     string
+		expectResp                    *workloadPB.WITBundlesResponse
+		expectLogs                    []spiretest.LogEntry
+		allowUnauthenticatedVerifiers bool
+	}{
+		{
+			name:       "no identity issued",
+			updates:    []*cache.WITWorkloadUpdate{{}},
+			expectCode: codes.PermissionDenied,
+			expectMsg:  "no identity issued",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "No identity issued",
+					Data: logrus.Fields{
+						"registered": "false",
+						"service":    "WorkloadAPI",
+						"method":     "FetchWITBundles",
+					},
+				},
+			},
+		},
+		{
+			name:       "attest error",
+			attestErr:  errors.New("ohno"),
+			expectCode: codes.Unavailable,
+			expectMsg:  "workload attestation failed",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Workload attestation failed",
+					Data: logrus.Fields{
+						"service":       "WorkloadAPI",
+						"method":        "FetchWITBundles",
+						logrus.ErrorKey: "ohno",
+					},
+				},
+			},
+		},
+		{
+			name:       "WIT-SVIDs disabled",
+			managerErr: manager.ErrWITSVIDsDisabled,
+			expectCode: codes.Unimplemented,
+			expectMsg:  "WIT-SVIDs are not enabled",
+		},
+		{
+			name: "cache update unexpectedly missing bundle",
+			updates: []*cache.WITWorkloadUpdate{
+				{Identities: []cache.WITIdentity{identity}},
+			},
+			expectCode: codes.Unavailable,
+			expectMsg:  "could not serialize response: bundle not available",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not serialize WIT bundle response",
+					Data: logrus.Fields{
+						"service":       "WorkloadAPI",
+						"method":        "FetchWITBundles",
+						logrus.ErrorKey: "bundle not available",
+					},
+				},
+			},
+		},
+		{
+			name: "success",
+			updates: []*cache.WITWorkloadUpdate{
+				{
+					Identities: []cache.WITIdentity{identity},
+					Bundle:     bundle,
+					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
+						federatedBundle.TrustDomain(): federatedBundle,
+					},
+				},
+			},
+			expectCode: codes.OK,
+			expectResp: &workloadPB.WITBundlesResponse{
+				Bundles: map[string]string{
+					bundle.TrustDomain().IDString():          expectWITJWKS(t, bundle),
+					federatedBundle.TrustDomain().IDString(): expectWITJWKS(t, federatedBundle),
+				},
+			},
+		},
+		{
+			name:                          "when allowed to fetch without identity",
+			allowUnauthenticatedVerifiers: true,
+			updates: []*cache.WITWorkloadUpdate{
+				{
+					Bundle: bundle,
+					FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
+						federatedBundle.TrustDomain(): federatedBundle,
+					},
+				},
+			},
+			expectCode: codes.OK,
+			expectResp: &workloadPB.WITBundlesResponse{
+				Bundles: map[string]string{
+					bundle.TrustDomain().IDString(): expectWITJWKS(t, bundle),
+				},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := testParams{
+				CA:                            ca,
+				WITUpdates:                    tt.updates,
+				AttestErr:                     tt.attestErr,
+				ManagerErr:                    tt.managerErr,
+				ExpectLogs:                    tt.expectLogs,
+				AllowUnauthenticatedVerifiers: tt.allowUnauthenticatedVerifiers,
+			}
+			runTest(t, params,
+				func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
+					stream, err := client.FetchWITBundles(ctx, &workloadPB.WITBundlesRequest{})
+					require.NoError(t, err)
+
+					resp, err := stream.Recv()
+					spiretest.RequireGRPCStatus(t, err, tt.expectCode, tt.expectMsg)
+					spiretest.RequireProtoEqual(t, tt.expectResp, resp)
+				})
+		})
+	}
+}
+
+func newWITIdentity(t *testing.T, id spiffeid.ID, entryID, hint string) cache.WITIdentity {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	return cache.WITIdentity{
+		Entry: &common.RegistrationEntry{
+			SpiffeId: id.String(),
+			EntryId:  entryID,
+			Hint:     hint,
+		},
+		Token:      "token-for-" + entryID,
+		PrivateKey: key,
+	}
+}
+
+func expectWITSVID(t *testing.T, identity cache.WITIdentity) *workloadPB.WITSVID {
+	keyJWK, err := (&jose.JSONWebKey{Key: identity.PrivateKey}).MarshalJSON()
+	require.NoError(t, err)
+	return &workloadPB.WITSVID{
+		SpiffeId:   identity.Entry.SpiffeId,
+		WitSvid:    identity.Token,
+		WitSvidKey: string(keyJWK),
+		Hint:       identity.Entry.Hint,
+	}
+}
+
+func witBundle(t *testing.T, trustDomain spiffeid.TrustDomain) *spiffebundle.Bundle {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	bundle := spiffebundle.New(trustDomain)
+	require.NoError(t, bundle.AddWITAuthority("kid-"+trustDomain.Name(), key.Public()))
+	return bundle
+}
+
+func expectWITJWKS(t *testing.T, bundle *spiffebundle.Bundle) string {
+	jwks := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{}}
+	for keyID, key := range bundle.WITAuthorities() {
+		jwks.Keys = append(jwks.Keys, jose.JSONWebKey{Key: key, KeyID: keyID})
+	}
+	out, err := json.MarshalIndent(jwks, "", "    ")
+	require.NoError(t, err)
+	return string(out)
+}
+
 func TestValidateJWTSVID(t *testing.T) {
 	ca := testca.New(t, td)
 	ca2 := testca.New(t, td2)
@@ -1519,11 +2028,11 @@ func TestValidateJWTSVID(t *testing.T) {
 	svid := ca.CreateJWTSVID(workloadID, []string{"AUDIENCE"})
 	federatedSVID := ca2.CreateJWTSVID(spiffeid.RequireFromPath(td2, "/federated-workload"), []string{"AUDIENCE"})
 
-	updatesWithBundleOnly := []*cache.X509WorkloadUpdate{{
+	updatesWithBundleOnly := []*cache.EntriesAndBundlesUpdate{{
 		Bundle: bundle,
 	}}
 
-	updatesWithFederatedBundle := []*cache.X509WorkloadUpdate{{
+	updatesWithFederatedBundle := []*cache.EntriesAndBundlesUpdate{{
 		Bundle: bundle,
 		FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{
 			federatedBundle.TrustDomain(): federatedBundle,
@@ -1534,7 +2043,7 @@ func TestValidateJWTSVID(t *testing.T) {
 		name                    string
 		svid                    string
 		audience                string
-		updates                 []*cache.X509WorkloadUpdate
+		updates                 []*cache.EntriesAndBundlesUpdate
 		attestErr               error
 		expectCode              codes.Code
 		expectMsg               string
@@ -1767,10 +2276,10 @@ func TestValidateJWTSVID(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			params := testParams{
-				Updates:                 tt.updates,
-				AttestErr:               tt.attestErr,
-				ExpectLogs:              tt.expectLogs,
-				AllowedForeignJWTClaims: tt.allowedForeignJWTClaims,
+				EntriesAndBundlesUpdates: tt.updates,
+				AttestErr:                tt.attestErr,
+				ExpectLogs:               tt.expectLogs,
+				AllowedForeignJWTClaims:  tt.allowedForeignJWTClaims,
 			}
 			runTest(t, params,
 				func(ctx context.Context, client workloadPB.SpiffeWorkloadAPIClient) {
@@ -1793,6 +2302,8 @@ type testParams struct {
 	CA                            *testca.CA
 	Identities                    []cache.X509Identity
 	Updates                       []*cache.X509WorkloadUpdate
+	WITUpdates                    []*cache.WITWorkloadUpdate
+	EntriesAndBundlesUpdates      []*cache.EntriesAndBundlesUpdate
 	Selectors                     []*common.Selector
 	LogSelectors                  []string
 	AttestErr                     error
@@ -1808,10 +2319,12 @@ func runTest(t *testing.T, params testParams, fn func(ctx context.Context, clien
 	log, logHook := test.NewNullLogger()
 
 	manager := &FakeManager{
-		ca:         params.CA,
-		identities: params.Identities,
-		updates:    params.Updates,
-		err:        params.ManagerErr,
+		ca:                       params.CA,
+		identities:               params.Identities,
+		updates:                  params.Updates,
+		witUpdates:               params.WITUpdates,
+		entriesAndBundlesUpdates: params.EntriesAndBundlesUpdates,
+		err:                      params.ManagerErr,
 	}
 
 	handler := workload.New(workload.Config{
@@ -1853,11 +2366,13 @@ func runTest(t *testing.T, params testParams, fn func(ctx context.Context, clien
 }
 
 type FakeManager struct {
-	ca          *testca.CA
-	identities  []cache.X509Identity
-	updates     []*cache.X509WorkloadUpdate
-	subscribers atomic.Int32
-	err         error
+	ca                       *testca.CA
+	identities               []cache.X509Identity
+	updates                  []*cache.X509WorkloadUpdate
+	witUpdates               []*cache.WITWorkloadUpdate
+	entriesAndBundlesUpdates []*cache.EntriesAndBundlesUpdate
+	subscribers              atomic.Int32
+	err                      error
 }
 
 func (m *FakeManager) MatchingRegistrationEntries([]*common.Selector) []*common.RegistrationEntry {
@@ -1883,7 +2398,7 @@ func (m *FakeManager) FetchJWTSVID(_ context.Context, entry *common.Registration
 	}, nil
 }
 
-func (m *FakeManager) SubscribeToCacheChanges(context.Context, cache.Selectors) (cache.Subscriber[cache.X509WorkloadUpdate], error) {
+func (m *FakeManager) SubscribeToX509CacheChanges(context.Context, cache.Selectors) (cache.Subscriber[cache.X509WorkloadUpdate], error) {
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -1891,11 +2406,24 @@ func (m *FakeManager) SubscribeToCacheChanges(context.Context, cache.Selectors) 
 	return newFakeSubscriber(m, m.updates), nil
 }
 
-func (m *FakeManager) FetchWorkloadUpdate([]*common.Selector) *cache.X509WorkloadUpdate {
-	if len(m.updates) == 0 {
-		return &cache.X509WorkloadUpdate{}
+func (m *FakeManager) SubscribeToWITCacheChanges(context.Context, cache.Selectors) (cache.Subscriber[cache.WITWorkloadUpdate], error) {
+	if m.err != nil {
+		return nil, m.err
 	}
-	return m.updates[0]
+	m.subscribers.Add(1)
+	return newFakeSubscriber(m, m.witUpdates), nil
+}
+
+func (m *FakeManager) SubscribeToEntryAndBundleChanges(cache.Selectors) cache.Subscriber[cache.EntriesAndBundlesUpdate] {
+	m.subscribers.Add(1)
+	return newFakeSubscriber(m, m.entriesAndBundlesUpdates)
+}
+
+func (m *FakeManager) FetchEntriesAndBundles([]*common.Selector) *cache.EntriesAndBundlesUpdate {
+	if len(m.entriesAndBundlesUpdates) == 0 {
+		return &cache.EntriesAndBundlesUpdate{}
+	}
+	return m.entriesAndBundlesUpdates[0]
 }
 
 func (m *FakeManager) Subscribers() int {
@@ -1906,15 +2434,15 @@ func (m *FakeManager) subscriberDone() {
 	m.subscribers.Add(-1)
 }
 
-type fakeSubscriber struct {
+type fakeSubscriber[T any] struct {
 	m      *FakeManager
-	ch     chan *cache.X509WorkloadUpdate
+	ch     chan *T
 	cancel context.CancelFunc
 }
 
-func newFakeSubscriber(m *FakeManager, updates []*cache.X509WorkloadUpdate) *fakeSubscriber {
-	ch := make(chan *cache.X509WorkloadUpdate)
-	ctx, cancel := context.WithCancel(context.Background())
+func newFakeSubscriber[T any](m *FakeManager, updates []*T) *fakeSubscriber[T] {
+	ch := make(chan *T)
+	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // cancel is held by the subscriber and called by Finish
 	go func() {
 		for _, update := range updates {
 			select {
@@ -1925,18 +2453,18 @@ func newFakeSubscriber(m *FakeManager, updates []*cache.X509WorkloadUpdate) *fak
 		}
 		<-ctx.Done()
 	}()
-	return &fakeSubscriber{
+	return &fakeSubscriber[T]{
 		m:      m,
 		ch:     ch,
 		cancel: cancel,
 	}
 }
 
-func (s *fakeSubscriber) Updates() <-chan *cache.X509WorkloadUpdate {
+func (s *fakeSubscriber[T]) Updates() <-chan *T {
 	return s.ch
 }
 
-func (s *fakeSubscriber) Finish() {
+func (s *fakeSubscriber[T]) Finish() {
 	s.cancel()
 	s.m.subscriberDone()
 }

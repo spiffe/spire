@@ -193,14 +193,14 @@ func Test_MintX509CA(t *testing.T) {
 				// Plugin does not support streaming back changes so assert the
 				// stream returns EOF.
 				_, streamErr := stream.RecvUpstreamX509Authorities()
-				assert.True(t, errors.Is(streamErr, io.EOF))
+				require.ErrorIs(t, streamErr, io.EOF)
 			}
 
 			// ensure that CertificateRequests are cleaned up
 			<-staleCRsDeleted
 			crList := &cmapi.CertificateRequestList{}
 			require.NoError(t, cmclient.List(context.TODO(), crList))
-			require.Len(t, crList.Items, 0, "expected no CertificateRequests to remain")
+			require.Empty(t, crList.Items, "expected no CertificateRequests to remain")
 		})
 	}
 }
@@ -371,4 +371,9 @@ func TestPublishJWTKey(t *testing.T) {
 	spiretest.RequireGRPCStatus(t, err, codes.Unimplemented, "upstreamauthority(cert-manager): publishing upstream is unsupported")
 	assert.Nil(t, jwtAuthorities)
 	assert.Nil(t, stream)
+
+	witAuthorities, witStream, err := ua.PublishWITKey(context.Background(), &common.PublicKey{Kid: "ID", PkixBytes: pkixBytes})
+	spiretest.RequireGRPCStatus(t, err, codes.Unimplemented, "upstreamauthority(cert-manager): publishing upstream is unsupported")
+	assert.Nil(t, witAuthorities)
+	assert.Nil(t, witStream)
 }

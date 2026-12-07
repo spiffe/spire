@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/hcl"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -20,6 +19,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/coretypes/x509certificate"
 	"github.com/spiffe/spire/pkg/common/pemutil"
 	"github.com/spiffe/spire/pkg/common/pluginconf"
+	"github.com/spiffe/spire/pkg/common/plugindecode"
 	"github.com/spiffe/spire/pkg/common/x509svid"
 	"github.com/spiffe/spire/pkg/common/x509util"
 )
@@ -44,14 +44,14 @@ func builtin(p *Plugin) catalog.BuiltIn {
 type Configuration struct {
 	trustDomain spiffeid.TrustDomain
 
-	CertFilePath   string `hcl:"cert_file_path" json:"cert_file_path"`
-	KeyFilePath    string `hcl:"key_file_path" json:"key_file_path"`
-	BundleFilePath string `hcl:"bundle_file_path" json:"bundle_file_path"`
+	CertFilePath   string `hcl:"cert_file_path" json:"cert_file_path" yaml:"cert_file_path"`
+	KeyFilePath    string `hcl:"key_file_path" json:"key_file_path" yaml:"key_file_path"`
+	BundleFilePath string `hcl:"bundle_file_path" json:"bundle_file_path" yaml:"bundle_file_path"`
 }
 
-func buildConfig(coreConfig catalog.CoreConfig, hclText string, status *pluginconf.Status) *Configuration {
+func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.ConfigFormat, status *pluginconf.Status) *Configuration {
 	newConfig := new(Configuration)
-	if err := hcl.Decode(newConfig, hclText); err != nil {
+	if err := plugindecode.DecodeConfig(text, format, newConfig); err != nil {
 		status.ReportError("plugin configuration is malformed")
 		return nil
 	}
@@ -156,6 +156,10 @@ func (p *Plugin) MintX509CAAndSubscribe(request *upstreamauthorityv1.MintX509CAR
 }
 
 func (*Plugin) PublishJWTKeyAndSubscribe(*upstreamauthorityv1.PublishJWTKeyRequest, upstreamauthorityv1.UpstreamAuthority_PublishJWTKeyAndSubscribeServer) error {
+	return status.Error(codes.Unimplemented, "publishing upstream is unsupported")
+}
+
+func (*Plugin) PublishWITKeyAndSubscribe(*upstreamauthorityv1.PublishWITKeyRequest, upstreamauthorityv1.UpstreamAuthority_PublishWITKeyAndSubscribeServer) error {
 	return status.Error(codes.Unimplemented, "publishing upstream is unsupported")
 }
 

@@ -17,10 +17,13 @@ import (
 	"github.com/spiffe/spire/pkg/agent"
 	agentbroker "github.com/spiffe/spire/pkg/agent/broker"
 	"github.com/spiffe/spire/pkg/agent/client"
+	"github.com/spiffe/spire/pkg/agent/manager"
+	"github.com/spiffe/spire/pkg/agent/plugin/keymanager"
 	"github.com/spiffe/spire/pkg/agent/workloadkey"
+	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/log"
-	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
+	"github.com/spiffe/spire/test/configtest"
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/spiffe/spire/test/util"
 	"github.com/stretchr/testify/assert"
@@ -38,9 +41,62 @@ type newAgentConfigCase struct {
 	msg                string
 	expectError        bool
 	requireErrorPrefix string
+	env                map[string]string
 	input              func(*Config)
 	logOptions         func(t *testing.T) []log.Option
 	test               func(*testing.T, *agent.Config)
+}
+
+func TestParseFile_YAML(t *testing.T) {
+	for _, name := range []string{"agent_good_posix", "agent_yaml_parity"} {
+		t.Run(name, func(t *testing.T) {
+			hclConf, err := ParseFile("../../../../test/fixture/config/"+name+".conf", false)
+			require.NoError(t, err)
+			yamlConf, err := ParseFile("../../../../test/fixture/config/"+name+".yaml", false)
+			require.NoError(t, err)
+			require.NotNil(t, yamlConf.PluginsRaw)
+			require.Empty(t, yamlConf.YAMLUnknownKeys)
+			hclConf.ConfigFormat = catalog.ConfigFormatYAML
+			hclConf.Agent.Experimental.EnableYAMLConfig = true
+			configtest.RequireYAMLParity(t, hclConf, yamlConf, hclConf.Plugins, yamlConf.PluginsRaw, nil)
+		})
+	}
+}
+
+func TestParseFile_YAMLUnknownKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent:\n  trustDomain: example.org\n"), 0o600))
+	c, err := ParseFile(path, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"trustDomain (line 2)"}, c.YAMLUnknownKeys)
+
+	log, _ := test.NewNullLogger()
+	require.EqualError(t, checkForUnknownConfig(c, log), "unknown configuration detected")
+}
+
+func TestParseFile_YAMLExpandEnv(t *testing.T) {
+	t.Setenv("TEST_YAML_TRUST_DOMAIN", "example.org")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent:\n  trust_domain: $TEST_YAML_TRUST_DOMAIN\n"), 0o600))
+	c, err := ParseFile(path, true)
+	require.NoError(t, err)
+	require.Equal(t, "example.org", c.Agent.TrustDomain)
+}
+
+func TestValidateConfig_YAMLRequiresExperimentalFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent:\n  trust_domain: example.org\nplugins:\n  KeyManager:\n    memory: {}\n"), 0o600))
+	c, err := ParseFile(path, false)
+	require.NoError(t, err)
+	require.EqualError(t, validateConfig(c), "YAML configuration is experimental: set experimental.enable_yaml_config to true to use it")
+}
+
+func TestValidateConfig_YAMLWithoutPlugins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent:\n  data_dir: /tmp\n  server_address: localhost\n  server_port: 8081\n  trust_domain: example.org\n  trust_bundle_path: bundle.pem\n  experimental:\n    enable_yaml_config: true\n"), 0o600))
+	c, err := ParseFile(path, false)
+	require.NoError(t, err)
+	require.EqualError(t, validateConfig(c), "plugins section must be configured")
 }
 
 func TestMergeInput(t *testing.T) {
@@ -142,7 +198,7 @@ func TestMergeInput(t *testing.T) {
 			fileInput: func(c *Config) {},
 			cliInput:  func(ac *agentConfig) {},
 			test: func(t *testing.T, c *Config) {
-				require.Equal(t, false, c.Agent.SDS.DisableSPIFFECertValidation)
+				require.False(t, c.Agent.SDS.DisableSPIFFECertValidation)
 			},
 		},
 		{
@@ -154,7 +210,7 @@ func TestMergeInput(t *testing.T) {
 			},
 			cliInput: func(ac *agentConfig) {},
 			test: func(t *testing.T, c *Config) {
-				require.Equal(t, true, c.Agent.SDS.DisableSPIFFECertValidation)
+				require.True(t, c.Agent.SDS.DisableSPIFFECertValidation)
 			},
 		},
 		{
@@ -406,7 +462,7 @@ func TestMergeInput(t *testing.T) {
 			fileInput: func(c *Config) {},
 			cliInput:  func(c *agentConfig) {},
 			test: func(t *testing.T, c *Config) {
-				require.Equal(t, "", c.Agent.ServerAddress)
+				require.Empty(t, c.Agent.ServerAddress)
 			},
 		},
 		{
@@ -520,7 +576,7 @@ func TestMergeInput(t *testing.T) {
 			fileInput: func(c *Config) {},
 			cliInput:  func(c *agentConfig) {},
 			test: func(t *testing.T, c *Config) {
-				require.Equal(t, "", c.Agent.TrustDomain)
+				require.Empty(t, c.Agent.TrustDomain)
 			},
 		},
 		{
@@ -641,6 +697,11 @@ func TestMergeInput(t *testing.T) {
 	}
 }
 
+var localXDSBootstrapEnv = map[string]string{
+	"GRPC_XDS_BOOTSTRAP":        "",
+	"GRPC_XDS_BOOTSTRAP_CONFIG": `{"xds_servers":[{"server_uri":"localhost:18000","channel_creds":[{"type":"insecure"}]}]}`,
+}
+
 func TestNewAgentConfig(t *testing.T) {
 	cases := []newAgentConfigCase{
 		{
@@ -651,6 +712,78 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 			test: func(t *testing.T, c *agent.Config) {
 				require.Equal(t, "dns:///192.168.1.1:1337", c.ServerAddress)
+			},
+		},
+		{
+			msg: "use_xds produces an xds target from server_address",
+			env: localXDSBootstrapEnv,
+			input: func(c *Config) {
+				c.Agent.ServerAddress = "spire-server"
+				c.Agent.ServerPort = 0
+				c.Agent.Experimental.UseXDS = true
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, "xds:///spire-server", c.ServerAddress)
+			},
+		},
+		{
+			msg: "use_xds rejects server_port",
+			env: localXDSBootstrapEnv,
+			input: func(c *Config) {
+				c.Agent.ServerAddress = "spire-server"
+				c.Agent.ServerPort = 1337
+				c.Agent.Experimental.UseXDS = true
+			},
+			expectError:        true,
+			requireErrorPrefix: "server_port cannot be used with use_xds",
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "use_xds rejects server_address gRPC would truncate",
+			env: localXDSBootstrapEnv,
+			input: func(c *Config) {
+				c.Agent.ServerAddress = "spire-server?x=1"
+				c.Agent.ServerPort = 0
+				c.Agent.Experimental.UseXDS = true
+			},
+			expectError:        true,
+			requireErrorPrefix: "invalid server_address: invalid xDS listener name",
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "use_xds rejects server_load_balancing_config",
+			env: localXDSBootstrapEnv,
+			input: func(c *Config) {
+				c.Agent.ServerAddress = "spire-server"
+				c.Agent.ServerPort = 0
+				c.Agent.Experimental.UseXDS = true
+				c.Agent.Experimental.ServerLoadBalancingConfig = `[ { "pick_first": {} } ]`
+			},
+			expectError:        true,
+			requireErrorPrefix: "server_load_balancing_config cannot be used with use_xds",
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "use_xds rejects insecure remote xDS server",
+			env: map[string]string{
+				"GRPC_XDS_BOOTSTRAP":        "",
+				"GRPC_XDS_BOOTSTRAP_CONFIG": `{"xds_servers":[{"server_uri":"xds.example.org:18000","channel_creds":[{"type":"insecure"}]}]}`,
+			},
+			input: func(c *Config) {
+				c.Agent.ServerAddress = "spire-server"
+				c.Agent.ServerPort = 0
+				c.Agent.Experimental.UseXDS = true
+			},
+			expectError:        true,
+			requireErrorPrefix: "invalid xDS configuration:",
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
 			},
 		},
 		{
@@ -965,6 +1098,33 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "agent_svid_key_type is not set",
+			input: func(c *Config) {
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, keymanager.ECP256, c.SVIDKeyType)
+			},
+		},
+		{
+			msg: "agent_svid_key_type is set",
+			input: func(c *Config) {
+				c.Agent.AgentSVIDKeyType = "rsa-4096"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, keymanager.RSA4096, c.SVIDKeyType)
+			},
+		},
+		{
+			msg:         "agent_svid_key_type invalid value",
+			expectError: true,
+			input: func(c *Config) {
+				c.Agent.AgentSVIDKeyType = "not a key"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg: "workload_key_type is not set",
 			input: func(c *Config) {
 			},
@@ -991,6 +1151,42 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "workload_key_type is set to rsa-4096",
+			input: func(c *Config) {
+				c.Agent.WorkloadX509SVIDKeyType = "rsa-4096"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, workloadkey.RSA4096, c.WorkloadKeyType)
+			},
+		},
+		{
+			msg: "workload_key_type is set to ml-dsa-44",
+			input: func(c *Config) {
+				c.Agent.WorkloadX509SVIDKeyType = "ml-dsa-44"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, workloadkey.MLDSA44, c.WorkloadKeyType)
+			},
+		},
+		{
+			msg: "workload_key_type is set to ml-dsa-65",
+			input: func(c *Config) {
+				c.Agent.WorkloadX509SVIDKeyType = "ml-dsa-65"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, workloadkey.MLDSA65, c.WorkloadKeyType)
+			},
+		},
+		{
+			msg: "workload_key_type is set to ml-dsa-87",
+			input: func(c *Config) {
+				c.Agent.WorkloadX509SVIDKeyType = "ml-dsa-87"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, workloadkey.MLDSA87, c.WorkloadKeyType)
+			},
+		},
+		{
 			msg:         "workload_key_type invalid value",
 			expectError: true,
 			input: func(c *Config) {
@@ -998,6 +1194,57 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 			test: func(t *testing.T, c *agent.Config) {
 				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "health_checks check_interval is correctly parsed",
+			input: func(c *Config) {
+				c.HealthChecks.RawCheckInterval = "30s"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, 30*time.Second, c.HealthChecks.CheckInterval)
+			},
+		},
+		{
+			msg:         "invalid health_checks check_interval returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.HealthChecks.RawCheckInterval = "b"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "health_checks live_path without a leading slash returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.HealthChecks.ListenerEnabled = true
+				c.HealthChecks.LivePath = "live"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "health_checks ready_path and live_path that are the same return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.HealthChecks.ListenerEnabled = true
+				c.HealthChecks.ReadyPath = "/health"
+				c.HealthChecks.LivePath = "/health"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "health_checks paths are not checked when the listener is disabled",
+			input: func(c *Config) {
+				c.HealthChecks.LivePath = "live"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.NotNil(t, c)
 			},
 		},
 		{
@@ -1021,12 +1268,226 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
+			// not an OS specific case: unlike the signal based reopen, in
+			// process rotation works on every platform
+			msg: "log_file_rotation configures a self rotating log file",
+			input: func(c *Config) {
+				c.Agent.LogFile = filepath.Join(spiretest.TempDir(t), "agent.log")
+				c.Agent.LogFileRotation = &log.RotationConfig{MaxSizeMB: new(10), MaxFiles: new(3)}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.NotNil(t, c.Log)
+				require.NotNil(t, c.LogReopener)
+
+				l := c.Log.(*log.Logger)
+				// the temp dir cannot be removed on Windows while the log
+				// file is still open
+				t.Cleanup(func() { _ = l.Close() })
+
+				rotatable, ok := l.Out.(*log.RotatableFile)
+				require.True(t, ok, "expected a RotatableFile, got %T", l.Out)
+				require.FileExists(t, rotatable.Name())
+			},
+		},
+		{
+			msg: "log_file without log_file_rotation stays reopenable",
+			input: func(c *Config) {
+				c.Agent.LogFile = filepath.Join(spiretest.TempDir(t), "agent.log")
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.NotNil(t, c.Log)
+				require.NotNil(t, c.LogReopener)
+
+				l := c.Log.(*log.Logger)
+				// the temp dir cannot be removed on Windows while the log
+				// file is still open
+				t.Cleanup(func() { _ = l.Close() })
+
+				require.IsType(t, &log.ReopenableFile{}, l.Out)
+			},
+		},
+		{
+			msg:                "log_file_rotation without log_file returns an error",
+			expectError:        true,
+			requireErrorPrefix: "log_file must be configured to use log_file_rotation",
+			input: func(c *Config) {
+				c.Agent.LogFileRotation = &log.RotationConfig{MaxSizeMB: new(10)}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "negative log_file_rotation max_size_mb returns an error",
+			expectError:        true,
+			requireErrorPrefix: "invalid log_file_rotation configuration: max_size_mb (-1) must not be negative",
+			input: func(c *Config) {
+				c.Agent.LogFile = "foo"
+				c.Agent.LogFileRotation = &log.RotationConfig{MaxSizeMB: new(-1)}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "negative log_file_rotation max_files returns an error",
+			expectError:        true,
+			requireErrorPrefix: "invalid log_file_rotation configuration: max_files (-1) must not be negative",
+			input: func(c *Config) {
+				c.Agent.LogFile = "foo"
+				c.Agent.LogFileRotation = &log.RotationConfig{MaxFiles: new(-1)}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg: "sync_interval parses a duration",
 			input: func(c *Config) {
 				c.Agent.Experimental.SyncInterval = "2s45ms"
 			},
 			test: func(t *testing.T, c *agent.Config) {
 				require.EqualValues(t, 2045000000, c.SyncInterval)
+			},
+		},
+		{
+			msg: "server_load_balancing_config defaults to empty",
+			input: func(_ *Config) {
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Empty(t, c.ServerLoadBalancingConfig)
+			},
+		},
+		{
+			msg: "server_load_balancing_config is passed through",
+			input: func(c *Config) {
+				c.Agent.Experimental.ServerLoadBalancingConfig = `[ { "pick_first": {} } ]`
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.JSONEq(t, `[ { "pick_first": {} } ]`, c.ServerLoadBalancingConfig)
+			},
+		},
+		{
+			msg:         "invalid server_load_balancing_config returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Agent.Experimental.ServerLoadBalancingConfig = `pick_first`
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "sync_retry_backoff defaults to nil",
+			input: func(_ *Config) {
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c.SyncRetryBackoff)
+			},
+		},
+		{
+			msg: "sync_retry_backoff is passed through",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{
+					MaxInterval:       "30s",
+					BackoffMultiplier: new(1.5),
+					Jitter:            new(0.0),
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, &manager.SyncRetryBackoffConfig{
+					MaxInterval: 30 * time.Second,
+					Multiplier:  new(1.5),
+					Jitter:      new(0.0),
+				}, c.SyncRetryBackoff)
+			},
+		},
+		{
+			msg:                "invalid sync_retry_backoff max_interval returns an error",
+			expectError:        true,
+			requireErrorPrefix: "could not parse sync_retry_backoff.max_interval",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{MaxInterval: "moo"}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "zero sync_retry_backoff max_interval returns an error",
+			expectError:        true,
+			requireErrorPrefix: "sync_retry_backoff.max_interval (0s) must be greater than 0",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{MaxInterval: "0s"}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "negative sync_retry_backoff max_interval returns an error",
+			expectError:        true,
+			requireErrorPrefix: "sync_retry_backoff.max_interval (-1s) must be greater than 0",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{MaxInterval: "-1s"}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "sync_retry_backoff max_interval lower than the sync interval returns an error",
+			expectError:        true,
+			requireErrorPrefix: "effective sync_retry_backoff.max_interval (1s) must not be less than the sync interval (5s)",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{MaxInterval: "1s"}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "sync interval higher than the max interval it defaults to returns an error",
+			expectError:        true,
+			requireErrorPrefix: "effective sync_retry_backoff.max_interval (8m0s) must not be less than the sync interval (10m0s)",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncInterval = "10m"
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "sync_retry_backoff max_interval is compared against the configured sync interval",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncInterval = "500ms"
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{MaxInterval: "1s"}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, &manager.SyncRetryBackoffConfig{MaxInterval: time.Second}, c.SyncRetryBackoff)
+			},
+		},
+		{
+			msg:                "sync_retry_backoff backoff_multiplier lower than one returns an error",
+			expectError:        true,
+			requireErrorPrefix: "sync_retry_backoff.backoff_multiplier (0.50) must not be less than 1",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{BackoffMultiplier: new(0.5)}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "sync_retry_backoff jitter out of range returns an error",
+			expectError:        true,
+			requireErrorPrefix: "sync_retry_backoff.jitter (1.00) must be in the [0, 1) range",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncRetryBackoff = &syncRetryBackoffConfig{Jitter: new(1.0)}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
 			},
 		},
 		{
@@ -1040,43 +1501,12 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
-			msg: "use_sync_authorized_entries logs deprecation alert",
-			input: func(c *Config) {
-				useSyncAuthorizedEntries := false
-				c.Agent.Experimental.UseSyncAuthorizedEntries = &useSyncAuthorizedEntries
-			},
-			logOptions: func(t *testing.T) []log.Option {
-				return []log.Option{
-					func(logger *log.Logger) error {
-						logger.SetOutput(io.Discard)
-						hook := test.NewLocal(logger.Logger)
-						t.Cleanup(func() {
-							spiretest.AssertLogsContainEntries(t, hook.AllEntries(), []spiretest.LogEntry{
-								{
-									Level:   logrus.WarnLevel,
-									Message: "The 'use_sync_authorized_entries' configuration is deprecated. The option to disable it will be removed in SPIRE 1.13.",
-									Data: logrus.Fields{
-										telemetry.Alert:     "true",
-										telemetry.AlertType: telemetry.DeprecatedConfigAlertType,
-									},
-								},
-							})
-						})
-						return nil
-					},
-				}
-			},
-			test: func(t *testing.T, c *agent.Config) {
-				require.False(t, c.UseSyncAuthorizedEntries)
-			},
-		},
-		{
 			msg: "x509_svid_cache_max_size is set",
 			input: func(c *Config) {
 				c.Agent.X509SVIDCacheMaxSize = 100
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				require.EqualValues(t, 100, c.X509SVIDCacheMaxSize)
+				require.Equal(t, 100, c.X509SVIDCacheMaxSize)
 			},
 		},
 		{
@@ -1084,7 +1514,7 @@ func TestNewAgentConfig(t *testing.T) {
 			input: func(c *Config) {
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				require.EqualValues(t, 0, c.X509SVIDCacheMaxSize)
+				require.Equal(t, 0, c.X509SVIDCacheMaxSize)
 			},
 		},
 		{
@@ -1093,7 +1523,7 @@ func TestNewAgentConfig(t *testing.T) {
 				c.Agent.X509SVIDCacheMaxSize = 0
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				require.EqualValues(t, 0, c.X509SVIDCacheMaxSize)
+				require.Equal(t, 0, c.X509SVIDCacheMaxSize)
 			},
 		},
 		{
@@ -1124,9 +1554,9 @@ func TestNewAgentConfig(t *testing.T) {
 				c.Agent.SDS.DisableSPIFFECertValidation = true
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				assert.Equal(t, c.DefaultSVIDName, "DefaultSVIDName")
-				assert.Equal(t, c.DefaultBundleName, "DefaultBundleName")
-				assert.Equal(t, c.DefaultAllBundlesName, "DefaultAllBundlesName")
+				assert.Equal(t, "DefaultSVIDName", c.DefaultSVIDName)
+				assert.Equal(t, "DefaultBundleName", c.DefaultBundleName)
+				assert.Equal(t, "DefaultAllBundlesName", c.DefaultAllBundlesName)
 				assert.True(t, c.DisableSPIFFECertValidation)
 			},
 		},
@@ -1234,6 +1664,139 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "broker reattest interval parses a duration",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress:      "127.0.0.1:8443",
+					ReattestInterval: "2m",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "type.googleapis.com/spiffe.broker.WorkloadPIDReference"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, 2*time.Minute, c.Broker.ReattestInterval)
+			},
+		},
+		{
+			msg:                "broker reattest interval must parse",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.reattest_interval:",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress:      "127.0.0.1:8443",
+					ReattestInterval: "nope",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "type.googleapis.com/spiffe.broker.WorkloadPIDReference"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "broker reattest interval must be at least one minute",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.reattest_interval must be at least 1m",
+			input: func(c *Config) {
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress:      "127.0.0.1:8443",
+					ReattestInterval: "30s",
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "type.googleapis.com/spiffe.broker.WorkloadPIDReference"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "broker reattest jitter parses a fraction",
+			input: func(c *Config) {
+				jitter := 0.2
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress:    "127.0.0.1:8443",
+					ReattestJitter: &jitter,
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "type.googleapis.com/spiffe.broker.WorkloadPIDReference"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.NotNil(t, c.Broker.ReattestJitter)
+				//nolint:testifylint // float-compare flags exact float equality. Config conversion copies the value unchanged.
+				require.Equal(t, 0.2, *c.Broker.ReattestJitter)
+			},
+		},
+		{
+			msg:                "broker reattest jitter must be in range",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.reattest_jitter (1.00) must be in the [0, 1) range",
+			input: func(c *Config) {
+				jitter := 1.0
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress:    "127.0.0.1:8443",
+					ReattestJitter: &jitter,
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "type.googleapis.com/spiffe.broker.WorkloadPIDReference"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "broker reattest jitter must not be negative",
+			expectError:        true,
+			requireErrorPrefix: "experimental.broker.reattest_jitter (-0.10) must be in the [0, 1) range",
+			input: func(c *Config) {
+				jitter := -0.1
+				c.Agent.Experimental.Broker = &brokerHCLConfig{
+					BindAddress:    "127.0.0.1:8443",
+					ReattestJitter: &jitter,
+					Brokers: []brokerHCLEntry{
+						{
+							ID: "spiffe://example.org/broker",
+							AllowedReferenceTypes: []brokerAllowedReferenceTypeHCLEntry{
+								{TypeURL: "type.googleapis.com/spiffe.broker.WorkloadPIDReference"},
+							},
+						},
+					},
+				}
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg:                "broker allowed_reference_types is required",
 			expectError:        true,
 			requireErrorPrefix: "experimental.broker.brokers[spiffe://example.org/broker].allowed_reference_types: must list at least one reference type URL",
@@ -1298,7 +1861,7 @@ func TestNewAgentConfig(t *testing.T) {
 				c.Agent.AvailabilityTarget = "24h"
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				require.EqualValues(t, 24*time.Hour, c.AvailabilityTarget)
+				require.Equal(t, 24*time.Hour, c.AvailabilityTarget)
 			},
 		},
 		{
@@ -1316,7 +1879,7 @@ func TestNewAgentConfig(t *testing.T) {
 			msg:   "require PQ KEM is disabled (default)",
 			input: func(c *Config) {},
 			test: func(t *testing.T, c *agent.Config) {
-				require.Equal(t, false, c.TLSPolicy.RequirePQKEM)
+				require.False(t, c.TLSPolicy.RequirePQKEM)
 			},
 		},
 		{
@@ -1325,7 +1888,7 @@ func TestNewAgentConfig(t *testing.T) {
 				c.Agent.Experimental.RequirePQKEM = true
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				require.Equal(t, true, c.TLSPolicy.RequirePQKEM)
+				require.True(t, c.TLSPolicy.RequirePQKEM)
 			},
 		},
 		{
@@ -1375,7 +1938,7 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 			test: func(t *testing.T, ac *agent.Config) {
 				require.NotNil(t, ac)
-				assert.Equal(t, client.RPCTimeoutWithCacheHit, 10*time.Second)
+				assert.Equal(t, 10*time.Second, client.RPCTimeoutWithCacheHit)
 			},
 		},
 		{
@@ -1542,15 +2105,17 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
-			msg: "ratelimit all six knobs are configurable",
+			msg: "ratelimit all eight knobs are configurable",
 			input: func(c *Config) {
-				a, b, d, e, f, g := 10, 20, 30, 40, 50, 60
+				a, b, d, e, f, g, h, i := 10, 20, 30, 40, 50, 60, 70, 80
 				c.Agent.Experimental.RateLimit.FetchX509SVID = &a
 				c.Agent.Experimental.RateLimit.FetchJWTSVID = &b
 				c.Agent.Experimental.RateLimit.FetchX509Bundles = &d
 				c.Agent.Experimental.RateLimit.FetchJWTBundles = &e
-				c.Agent.Experimental.RateLimit.StreamSecrets = &f
-				c.Agent.Experimental.RateLimit.FetchSecrets = &g
+				c.Agent.Experimental.RateLimit.FetchWITSVID = &f
+				c.Agent.Experimental.RateLimit.FetchWITBundles = &g
+				c.Agent.Experimental.RateLimit.StreamSecrets = &h
+				c.Agent.Experimental.RateLimit.FetchSecrets = &i
 			},
 			test: func(t *testing.T, ac *agent.Config) {
 				require.Equal(t, agent.WorkloadAPIRateLimitConfig{
@@ -1558,8 +2123,10 @@ func TestNewAgentConfig(t *testing.T) {
 					FetchJWTSVID:     20,
 					FetchX509Bundles: 30,
 					FetchJWTBundles:  40,
-					StreamSecrets:    50,
-					FetchSecrets:     60,
+					FetchWITSVID:     50,
+					FetchWITBundles:  60,
+					StreamSecrets:    70,
+					FetchSecrets:     80,
 				}, ac.WorkloadAPIRateLimit)
 			},
 		},
@@ -1580,6 +2147,28 @@ func TestNewAgentConfig(t *testing.T) {
 			input: func(c *Config) {
 				v := -1
 				c.Agent.Experimental.RateLimit.FetchJWTBundles = &v
+			},
+			test: func(t *testing.T, ac *agent.Config) {
+				require.Nil(t, ac)
+			},
+		},
+		{
+			msg:         "ratelimit fetch_wit_svid negative value returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				v := -1
+				c.Agent.Experimental.RateLimit.FetchWITSVID = &v
+			},
+			test: func(t *testing.T, ac *agent.Config) {
+				require.Nil(t, ac)
+			},
+		},
+		{
+			msg:         "ratelimit fetch_wit_bundles negative value returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				v := -1
+				c.Agent.Experimental.RateLimit.FetchWITBundles = &v
 			},
 			test: func(t *testing.T, ac *agent.Config) {
 				require.Nil(t, ac)
@@ -1607,6 +2196,42 @@ func TestNewAgentConfig(t *testing.T) {
 				require.Nil(t, ac)
 			},
 		},
+		{
+			msg: "wit_svid_cache_max_size is configurable",
+			input: func(c *Config) {
+				c.Agent.Experimental.WITSVIDCacheMaxSize = 100
+			},
+			test: func(t *testing.T, ac *agent.Config) {
+				require.Equal(t, 100, ac.WITSVIDCacheMaxSize)
+			},
+		},
+		{
+			msg:                "wit_svid_cache_max_size negative value returns an error",
+			expectError:        true,
+			requireErrorPrefix: "experimental.wit_svid_cache_max_size should not be negative",
+			input: func(c *Config) {
+				c.Agent.Experimental.WITSVIDCacheMaxSize = -1
+			},
+			test: func(t *testing.T, ac *agent.Config) {
+				require.Nil(t, ac)
+			},
+		},
+		{
+			msg:   "WIT-SVIDs are disabled by default",
+			input: func(c *Config) {},
+			test: func(t *testing.T, ac *agent.Config) {
+				require.False(t, ac.EnableWITSVIDs)
+			},
+		},
+		{
+			msg: "enable_wit_svids enables WIT-SVIDs",
+			input: func(c *Config) {
+				c.Agent.Experimental.EnableWITSVIDs = true
+			},
+			test: func(t *testing.T, ac *agent.Config) {
+				require.True(t, ac.EnableWITSVIDs)
+			},
+		},
 	}
 	cases = append(cases, newAgentConfigCasesOS(t)...)
 	for _, testCase := range cases {
@@ -1615,6 +2240,10 @@ func TestNewAgentConfig(t *testing.T) {
 		testCase.input(input)
 
 		t.Run(testCase.msg, func(t *testing.T) {
+			for k, v := range testCase.env {
+				t.Setenv(k, v)
+			}
+
 			var logOpts []log.Option
 			if testCase.logOptions != nil {
 				logOpts = testCase.logOptions(t)
@@ -1694,7 +2323,9 @@ func TestParseBrokerAllowedReferenceTypes(t *testing.T) {
 agent {
     experimental {
         broker {
-            bind_address = "127.0.0.1:8443"
+            bind_address      = "127.0.0.1:8443"
+            reattest_interval = "2m"
+            reattest_jitter   = 0.2
             brokers = [
                 {
                     id = "spiffe://example.org/broker"
@@ -1719,6 +2350,10 @@ agent {
 	c, err := ParseFile(file.Name(), false)
 	require.NoError(t, err)
 	require.NotNil(t, c.Agent.Experimental.Broker)
+	require.Equal(t, "2m", c.Agent.Experimental.Broker.ReattestInterval)
+	require.NotNil(t, c.Agent.Experimental.Broker.ReattestJitter)
+	//nolint:testifylint // float-compare flags exact float equality. HCL and the Go literal round 0.2 to the same float64.
+	require.Equal(t, 0.2, *c.Agent.Experimental.Broker.ReattestJitter)
 	require.Equal(t, []brokerAllowedReferenceTypeHCLEntry{
 		{TypeURL: "type.googleapis.com/spiffe.broker.KubernetesObjectReference", AllowOverTCP: true},
 		{TypeURL: "type.googleapis.com/spiffe.broker.WorkloadPIDReference"},
@@ -1869,6 +2504,16 @@ func TestWarnOnUnknownConfig(t *testing.T) {
 				},
 			},
 		},
+		{
+			msg:      "in nested log_file_rotation block",
+			confFile: "agent_bad_nested_log_file_rotation_block.conf",
+			expectedLogEntries: []logEntry{
+				{
+					section: "log_file_rotation",
+					keys:    "unknown_option1,unknown_option2",
+				},
+			},
+		},
 	}
 
 	for _, testCase := range cases {
@@ -1878,7 +2523,7 @@ func TestWarnOnUnknownConfig(t *testing.T) {
 		t.Run(testCase.msg, func(t *testing.T) {
 			log, hook := test.NewNullLogger()
 			err := checkForUnknownConfig(c, log)
-			assert.EqualError(t, err, "unknown configuration detected")
+			require.EqualError(t, err, "unknown configuration detected")
 
 			var logEntries []spiretest.LogEntry
 			for _, expectedLogEntry := range testCase.expectedLogEntries {

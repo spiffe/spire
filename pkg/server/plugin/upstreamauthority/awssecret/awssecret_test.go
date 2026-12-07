@@ -3,7 +3,6 @@ package awssecret
 import (
 	"context"
 	"crypto/x509"
-	"errors"
 	"io"
 	"testing"
 	"time"
@@ -386,7 +385,7 @@ func TestMintX509CA(t *testing.T) {
 			// Plugin does not support streaming back changes so assert the
 			// stream returns EOF.
 			_, streamErr := stream.RecvUpstreamX509Authorities()
-			assert.True(t, errors.Is(streamErr, io.EOF))
+			assert.ErrorIs(t, streamErr, io.EOF)
 		})
 	}
 }
@@ -420,4 +419,9 @@ func TestPublishJWTKey(t *testing.T) {
 	spiretest.RequireGRPCStatus(t, err, codes.Unimplemented, "upstreamauthority(awssecret): publishing upstream is unsupported")
 	assert.Nil(t, jwtAuthorities)
 	assert.Nil(t, stream)
+
+	witAuthorities, witStream, err := ua.PublishWITKey(context.Background(), &common.PublicKey{Kid: "ID", PkixBytes: pkixBytes})
+	spiretest.RequireGRPCStatus(t, err, codes.Unimplemented, "upstreamauthority(awssecret): publishing upstream is unsupported")
+	assert.Nil(t, witAuthorities)
+	assert.Nil(t, witStream)
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,7 +47,10 @@ func TestHandlerHTTPS(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -215,7 +219,10 @@ func TestHandlerHTTPInsecure(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -329,7 +336,10 @@ func TestHandlerHTTP(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -352,7 +362,10 @@ func TestHandlerHTTP(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -375,7 +388,10 @@ func TestHandlerHTTP(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -502,7 +518,10 @@ func TestHandlerProxied(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -614,7 +633,10 @@ func TestHandlerJWTIssuer(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -637,7 +659,10 @@ func TestHandlerJWTIssuer(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -660,7 +685,10 @@ func TestHandlerJWTIssuer(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -683,7 +711,10 @@ func TestHandlerJWTIssuer(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -706,7 +737,10 @@ func TestHandlerJWTIssuer(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -768,7 +802,10 @@ func TestHandlerJWTIssuerAndJWKSURI(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -829,7 +866,10 @@ func TestHandlerAdvertisedURL(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -852,7 +892,10 @@ func TestHandlerAdvertisedURL(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -875,7 +918,10 @@ func TestHandlerAdvertisedURL(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -898,7 +944,10 @@ func TestHandlerAdvertisedURL(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -921,7 +970,10 @@ func TestHandlerAdvertisedURL(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -981,7 +1033,10 @@ func TestHandlerPrefix(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -1004,7 +1059,10 @@ func TestHandlerPrefix(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -1027,7 +1085,10 @@ func TestHandlerPrefix(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -1050,7 +1111,10 @@ func TestHandlerPrefix(t *testing.T) {
   "id_token_signing_alg_values_supported": [
     "RS256",
     "ES256",
-    "ES384"
+    "ES384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
   ]
 }`,
 		},
@@ -1148,8 +1212,107 @@ func TestHandlerResponseHeaders(t *testing.T) {
 	}
 }
 
+func TestHandlerKeysDoesNotModifySourceKeySet(t *testing.T) {
+	log, _ := test.NewNullLogger()
+
+	testCases := []struct {
+		name      string
+		setKeyUse bool
+		body      string
+	}{
+		{
+			name:      "set key use",
+			setKeyUse: true,
+			body: `{
+				"keys": [
+					{
+						"use": "sig",
+						"kty": "EC",
+						"kid": "KEYID",
+						"crv": "P-256",
+						"alg": "ES256",
+						"x": "iSt7S4ih6QLodw9wf-zdPV8bmAlDJBCRRy24_UAZY70",
+						"y": "Gb4gkQCeHj7HCbZzdctcAx9dxoDgC9sudsSG7ZLIWJs"
+					}
+				]
+			}`,
+		},
+		{
+			name:      "default",
+			setKeyUse: false,
+			body: `{
+				"keys": [
+					{
+						"kty": "EC",
+						"kid": "KEYID",
+						"crv": "P-256",
+						"alg": "ES256",
+						"x": "iSt7S4ih6QLodw9wf-zdPV8bmAlDJBCRRy24_UAZY70",
+						"y": "Gb4gkQCeHj7HCbZzdctcAx9dxoDgC9sudsSG7ZLIWJs"
+					}
+				]
+			}`,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			jwks := &jose.JSONWebKeySet{
+				Keys: []jose.JSONWebKey{
+					{
+						Key:   ec256Pubkey,
+						KeyID: "KEYID",
+					},
+				},
+			}
+			source := new(FakeKeySetSource)
+			source.SetKeySet(jwks, time.Time{}, time.Time{})
+
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, testCase.setKeyUse, nil, nil, "")
+			require.NoError(t, err)
+
+			// The source hands out the same key set on every call, so
+			// concurrent requests must not write to it.
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					r := httptest.NewRequest(http.MethodGet, "https://domain.test/keys", nil)
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, r)
+					assert.Equal(t, http.StatusOK, w.Code)
+					assert.JSONEq(t, testCase.body, w.Body.String())
+				})
+			}
+			wg.Wait()
+
+			require.Len(t, jwks.Keys, 1)
+			require.Empty(t, jwks.Keys[0].Use)
+			require.Empty(t, jwks.Keys[0].Algorithm)
+		})
+	}
+}
+
 func domainAllowlist(t *testing.T, domains ...string) DomainPolicy {
 	policy, err := DomainAllowlist(domains...)
 	require.NoError(t, err)
 	return policy
+}
+
+func TestHandlerMethodNotAllowedSetsAllowHeader(t *testing.T) {
+	log, _ := test.NewNullLogger()
+	source := new(FakeKeySetSource)
+	now := time.Now()
+	source.SetKeySet(&jose.JSONWebKeySet{}, now, now)
+	h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, false, nil, nil, "")
+	require.NoError(t, err)
+
+	for _, path := range []string{"/.well-known/openid-configuration", "/keys"} {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "http://localhost"+path, nil)
+			h.ServeHTTP(w, r)
+			require.Equal(t, http.StatusMethodNotAllowed, w.Code)
+			require.Equal(t, http.MethodGet, w.Header().Get("Allow"))
+		})
+	}
 }

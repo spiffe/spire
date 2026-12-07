@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
+	"slices"
 	"sort"
 	"time"
 
@@ -30,11 +31,20 @@ func (s X509SVID) ExpiresAt() time.Time {
 	return s.Chain[0].NotAfter
 }
 
+func (s X509SVID) InvalidatedBy(issued, updated *common.RegistrationEntry) bool {
+	return issued.SpiffeId != updated.SpiffeId || !slices.Equal(issued.DnsNames, updated.DnsNames)
+}
+
 // X509Identity holds the data for a single X509 workload identity.
 type X509Identity struct {
 	Entry      *common.RegistrationEntry
 	SVID       []*x509.Certificate
 	PrivateKey crypto.Signer
+}
+
+// GetEntry returns the registration entry the identity was issued for.
+func (i X509Identity) GetEntry() *common.RegistrationEntry {
+	return i.Entry
 }
 
 // X509WorkloadUpdate is used to convey X509 workload information to cache subscribers.
@@ -97,7 +107,7 @@ func NewX509LRUCache(config X509LRUCacheConfig) *X509SVIDLRUCache {
 		Metrics:          config.Metrics,
 		SvidCacheMaxSize: config.SvidCacheMaxSize,
 		Clk:              config.Clk,
-		SVIDType:         "X509",
+		SVIDType:         agentmetrics.SVIDTypeX509,
 		BuildUpdate:      buildX509WorkloadUpdate,
 		ShouldPrefetch:   shouldPrefetch,
 	})

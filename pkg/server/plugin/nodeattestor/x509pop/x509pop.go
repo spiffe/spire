@@ -4,16 +4,18 @@ import (
 	"context"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/hcl"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire-plugin-sdk/pluginsdk"
 	identityproviderv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/hostservice/server/identityprovider/v1"
@@ -23,6 +25,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/plugin/x509pop"
 	"github.com/spiffe/spire/pkg/common/pluginconf"
+	"github.com/spiffe/spire/pkg/common/plugindecode"
 	"github.com/spiffe/spire/pkg/common/util"
 	"github.com/spiffe/spire/pkg/server/plugin/nodeattestor"
 	"google.golang.org/grpc/codes"
@@ -50,17 +53,22 @@ func builtin(p *Plugin) catalog.BuiltIn {
 }
 
 type Config struct {
-	Mode              string   `hcl:"mode"`
-	SVIDPrefix        *string  `hcl:"spiffe_prefix"`
-	CABundlePath      string   `hcl:"ca_bundle_path"`
-	CABundlePaths     []string `hcl:"ca_bundle_paths"`
-	AgentPathTemplate string   `hcl:"agent_path_template"`
-	MaxIntermediates  *int     `hcl:"max_intermediates"`
-	MaxRSAKeySize     *int     `hcl:"max_rsa_key_size"`
-	VerifyClientIP    bool     `hcl:"verify_client_ip"`
-	GroupTemplate     string   `hcl:"group_template"`
-	AllowedGroups     []string `hcl:"allowed_groups"`
+	Mode              string   `hcl:"mode" yaml:"mode"`
+	SVIDPrefix        *string  `hcl:"spiffe_prefix" yaml:"spiffe_prefix"`
+	CABundlePath      string   `hcl:"ca_bundle_path" yaml:"ca_bundle_path"`
+	CABundlePaths     []string `hcl:"ca_bundle_paths" yaml:"ca_bundle_paths"`
+	AgentPathTemplate string   `hcl:"agent_path_template" yaml:"agent_path_template"`
+	MaxIntermediates  *int     `hcl:"max_intermediates" yaml:"max_intermediates"`
+	MaxRSAKeySize     *int     `hcl:"max_rsa_key_size" yaml:"max_rsa_key_size"`
+	VerifyClientIP    bool     `hcl:"verify_client_ip" yaml:"verify_client_ip"`
+	GroupTemplate     string   `hcl:"group_template" yaml:"group_template"`
+	AllowedGroups     []string `hcl:"allowed_groups" yaml:"allowed_groups"`
+	ExtensionOIDs     []string `hcl:"extension_oids" yaml:"extension_oids"`
+	HashAlgorithm     string   `hcl:"hash_algorithm" yaml:"hash_algorithm"`
 }
+
+// MySQL stores selector values in varchar(255) columns.
+const maxExtensionSelectorLength = 255
 
 type configuration struct {
 	mode             string
@@ -73,11 +81,13 @@ type configuration struct {
 	verifyClientIP   bool
 	groupTemplate    *agentpathtemplate.Template
 	allowedGroups    map[string]struct{}
+	extensionOIDs    map[string]struct{}
+	hashAlgorithm    string
 }
 
-func buildConfig(coreConfig catalog.CoreConfig, hclText string, status *pluginconf.Status) *configuration {
+func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.ConfigFormat, status *pluginconf.Status) *configuration {
 	hclConfig := new(Config)
-	if err := hcl.Decode(hclConfig, hclText); err != nil {
+	if err := plugindecode.DecodeConfig(text, format, hclConfig); err != nil {
 		status.ReportErrorf("unable to decode configuration: %v", err)
 		return nil
 	}
@@ -172,6 +182,22 @@ func buildConfig(coreConfig catalog.CoreConfig, hclText string, status *pluginco
 		maxRSAKeySize = *hclConfig.MaxRSAKeySize
 	}
 
+	extensionOIDs := make(map[string]struct{}, len(hclConfig.ExtensionOIDs))
+	for _, oid := range hclConfig.ExtensionOIDs {
+		if parsed, err := x509.ParseOID(oid); err != nil || parsed.String() != oid {
+			status.ReportErrorf("invalid extension_oids entry %q: must be an OID in canonical dotted decimal form", oid)
+		}
+		extensionOIDs[oid] = struct{}{}
+	}
+
+	hashAlgorithm := x509pop.HashSHA256
+	if hclConfig.HashAlgorithm != "" {
+		hashAlgorithm = hclConfig.HashAlgorithm
+		if _, err := x509pop.ParseHashAlgorithm(hashAlgorithm); err != nil {
+			status.ReportErrorf("invalid hash_algorithm %q: must be one of %q or %q", hclConfig.HashAlgorithm, x509pop.HashSHA256, x509pop.HashSHA384)
+		}
+	}
+
 	newConfig := &configuration{
 		trustDomain:      coreConfig.TrustDomain,
 		trustBundle:      util.NewCertPool(trustBundles...),
@@ -183,6 +209,8 @@ func buildConfig(coreConfig catalog.CoreConfig, hclText string, status *pluginco
 		verifyClientIP:   hclConfig.VerifyClientIP,
 		groupTemplate:    groupTemplate,
 		allowedGroups:    allowedGroups,
+		extensionOIDs:    extensionOIDs,
+		hashAlgorithm:    hashAlgorithm,
 	}
 
 	return newConfig
@@ -275,6 +303,12 @@ func (p *Plugin) Attest(stream nodeattestorv1.NodeAttestor_AttestServer) error {
 		}
 	}
 
+	// Configured critical extensions are handled when they produce a selector.
+	extSelectors := extensionSelectors(leaf, config.extensionOIDs)
+	leaf.UnhandledCriticalExtensions = slices.DeleteFunc(leaf.UnhandledCriticalExtensions, func(oid asn1.ObjectIdentifier) bool {
+		return extSelectors[oid.String()] != ""
+	})
+
 	// verify the chain of trust
 	chains, err := leaf.Verify(x509.VerifyOptions{
 		Intermediates: intermediates,
@@ -311,7 +345,7 @@ func (p *Plugin) Attest(stream nodeattestorv1.NodeAttestor_AttestServer) error {
 
 	// now that the leaf certificate is trusted, issue a challenge to the node
 	// to prove possession of the private key.
-	challenge, err := x509pop.GenerateChallenge(leaf)
+	challenge, err := x509pop.GenerateChallenge(leaf, config.hashAlgorithm)
 	if err != nil {
 		return status.Errorf(codes.Internal, "unable to generate challenge: %v", err)
 	}
@@ -370,6 +404,13 @@ func (p *Plugin) Attest(stream nodeattestorv1.NodeAttestor_AttestServer) error {
 	}
 
 	selectors := buildSelectorValues(leaf, chains, sanSelectors)
+	for oid, selector := range extSelectors {
+		if selector == "" {
+			p.log.Warn("Ignoring certificate extension that cannot be used as a selector", "oid", oid)
+			continue
+		}
+		selectors = append(selectors, selector)
+	}
 
 	if config.groupTemplate != nil {
 		templateData := x509pop.NewTemplateData(config.trustDomain, leaf, svidPath, sanSelectors)
@@ -522,4 +563,37 @@ func validateRSAKeySize(cert *x509.Certificate, maxRSAKeySize int) error {
 		}
 	}
 	return nil
+}
+
+// extensionSelectors maps each configured OID on the leaf to its ext:oid:<OID>:<value>
+// selector, or to "" if the value is not a non-empty UTF8String, PrintableString or
+// IA5String, or the selector is too long.
+func extensionSelectors(leaf *x509.Certificate, oids map[string]struct{}) map[string]string {
+	selectors := make(map[string]string)
+	for _, ext := range leaf.Extensions {
+		oid := ext.Id.String()
+		if _, ok := oids[oid]; !ok {
+			continue
+		}
+		value, ok := decodeExtensionString(ext.Value)
+		selector := "ext:oid:" + oid + ":" + value
+		if !ok || utf8.RuneCountInString(selector) > maxExtensionSelectorLength {
+			selector = ""
+		}
+		selectors[oid] = selector
+	}
+	return selectors
+}
+
+func decodeExtensionString(der []byte) (string, bool) {
+	var raw asn1.RawValue
+	if rest, err := asn1.Unmarshal(der, &raw); err != nil || len(rest) > 0 || raw.Class != asn1.ClassUniversal ||
+		!slices.Contains([]int{asn1.TagUTF8String, asn1.TagPrintableString, asn1.TagIA5String}, raw.Tag) {
+		return "", false
+	}
+	var value string
+	if _, err := asn1.Unmarshal(der, &value); err != nil || value == "" {
+		return "", false
+	}
+	return value, true
 }

@@ -24,7 +24,7 @@ const (
 	SVIDSyncInterval = 500 * time.Millisecond
 )
 
-// UpdateEntries holds information for an entries update to the cache.
+// UpdateEntries holds information for an entries and bundles update to the cache.
 type UpdateEntries struct {
 	// Bundles is a set of ALL trust bundles available to the agent, keyed by trust domain
 	Bundles map[spiffeid.TrustDomain]*spiffebundle.Bundle
@@ -42,9 +42,26 @@ type StaleEntry struct {
 	SVIDExpiresAt time.Time
 }
 
+// EntriesAndBundlesUpdate is used to convey the registration entries matching
+// a set of selectors, along with the trust bundles they rely on, to entry and
+// bundle subscribers.
+type EntriesAndBundlesUpdate struct {
+	Entries          []*common.RegistrationEntry
+	Bundle           *spiffebundle.Bundle
+	FederatedBundles map[spiffeid.TrustDomain]*spiffebundle.Bundle
+}
+
+func (u *EntriesAndBundlesUpdate) HasEntries() bool {
+	return len(u.Entries) > 0
+}
+
 // CachedSVID is the constraint for any SVID type storable in the generic LRU cache.
 type CachedSVID interface {
 	ExpiresAt() time.Time
+
+	// InvalidatedBy reports whether an SVID issued for the issued entry
+	// must not be served to workloads matching only the updated entry.
+	InvalidatedBy(issued, updated *common.RegistrationEntry) bool
 }
 
 // LRUCacheConfig holds configuration for creating an LRUCache instance.
@@ -75,12 +92,18 @@ type LRUCacheConfig[SVID CachedSVID, Update any] struct {
 // 1) a registration entry related to the selectors:
 //   - is modified
 //   - has a new SVID signed for it
-//   - federates with a federated bundle that is updated
+//   - federates with a federated bundle that is updated or removed
 //
 // 2) the trust bundle for the agent trust domain is updated
 //
 // When notified, the subscriber is given a WorkloadUpdate containing
 // related identities and trust bundles.
+//
+// Entry and bundle subscribers (see SubscribeToEntryAndBundleUpdates) are
+// notified under the same conditions, except that SVID updates do not concern
+// them. They are given an EntriesAndBundlesUpdate containing related
+// registration entries and trust bundles, and do not cause SVIDs to be minted
+// for those entries.
 //
 // The cache does this efficiently by building an index for each unique
 // selector it encounters. Each selector index tracks the subscribers (i.e.
@@ -225,6 +248,19 @@ func (c *LRUCache[SVID, Update]) MatchingRegistrationEntries(selectors []*common
 	return c.matchingEntries(set)
 }
 
+// FetchEntriesAndBundles returns the registration entries matching the given
+// selectors, along with the trust bundles they rely on. Unlike
+// FetchWorkloadUpdate, the federated bundles do not depend on SVIDs having
+// been minted for the matching entries.
+func (c *LRUCache[SVID, Update]) FetchEntriesAndBundles(selectors []*common.Selector) *EntriesAndBundlesUpdate {
+	set, setDone := allocSelectorSet(selectors...)
+	defer setDone()
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.buildEntriesAndBundlesUpdate(set)
+}
+
 func (c *LRUCache[SVID, Update]) FetchWorkloadUpdate(selectors []*common.Selector) *Update {
 	set, setDone := allocSelectorSet(selectors...)
 	defer setDone()
@@ -240,12 +276,39 @@ func (c *LRUCache[SVID, Update]) NewSubscriber(selectors []*common.Selector) Sub
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	sub := newLRUCacheSubscriber[Update](c, selectors)
+	sub := newLRUCacheSubscriber(c, selectors, func(set selectorSet) *Update {
+		return c.buildUpdate(c, set)
+	}, true)
 	for s := range sub.set {
 		c.addSelectorIndexSub(s, sub)
 	}
-	// update lastAccessTimestamp of records containing provided selectors
-	c.updateLastAccessTimestamp(selectors)
+
+	records, recordsDone := c.getRecordsForSelectors(sub.set)
+	defer recordsDone()
+	now := c.clk.Now().UnixMilli()
+	for record := range records {
+		record.activeSubscriberCount++
+		record.lastAccessTimestamp = now
+	}
+	return sub
+}
+
+// SubscribeToEntryAndBundleUpdates creates a subscriber that receives the
+// registration entries matching the given selectors, along with the trust
+// bundles they rely on. Updates are sent each time selectors, federation
+// relationships or bundles are changed. Unlike workload update subscribers,
+// entry and bundle subscribers do not cause SVIDs to be minted or retained for
+// the matching entries, and are not notified when SVIDs are updated. The
+// subscriber receives its first update before this method returns.
+func (c *LRUCache[SVID, Update]) SubscribeToEntryAndBundleUpdates(selectors []*common.Selector) Subscriber[EntriesAndBundlesUpdate] {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	sub := newLRUCacheSubscriber(c, selectors, c.buildEntriesAndBundlesUpdate, false)
+	for s := range sub.set {
+		c.addSelectorIndexSub(s, sub)
+	}
+	sub.publish()
 	return sub
 }
 
@@ -256,8 +319,16 @@ func (c *LRUCache[SVID, Update]) NewSubscriber(selectors []*common.Selector) Sub
 // updated through a call to UpdateSVIDs.
 func (c *LRUCache[SVID, Update]) UpdateEntries(update *UpdateEntries, checkSVID func(*common.RegistrationEntry, *common.RegistrationEntry, *SVID) bool) {
 	c.mu.Lock()
+	// SVIDs can be removed here without a new one being minted afterwards, so
+	// the gauge cannot rely on UpdateSVIDs to be refreshed.
+	defer func() { agentmetrics.SetSVIDMapSize(c.metrics, c.svidType, c.CountSVIDs()) }()
 	defer func() { agentmetrics.SetEntriesMapSize(c.metrics, c.svidType, c.CountRecords()) }()
 	defer c.mu.Unlock()
+
+	// Populate a "changed" set with bundles that are removed or updated, which
+	// we can check when processing registration entries to know if they need
+	// to spawn a notification.
+	bundleChanged := make(map[spiffeid.TrustDomain]bool)
 
 	// Remove bundles that no longer exist. The bundle for the agent trust
 	// domain should NOT be removed even if not present (which should only be
@@ -266,14 +337,12 @@ func (c *LRUCache[SVID, Update]) UpdateEntries(update *UpdateEntries, checkSVID 
 	for id := range c.bundles {
 		if _, ok := update.Bundles[id]; !ok && id != c.trustDomain {
 			c.log.WithField(telemetry.TrustDomainID, id).Debug("Bundle removed")
+			bundleChanged[id] = true
 			delete(c.bundles, id)
 		}
 	}
 
-	// Update bundles with changes, populating a "changed" set that we can
-	// check when processing registration entries to know if they need to spawn
-	// a notification.
-	bundleChanged := make(map[spiffeid.TrustDomain]bool)
+	// Update bundles with changes.
 	for id, bundle := range update.Bundles {
 		existing, ok := c.bundles[id]
 		if !(ok && existing.Equal(bundle)) {
@@ -297,6 +366,8 @@ func (c *LRUCache[SVID, Update]) UpdateEntries(update *UpdateEntries, checkSVID 
 	defer selAddDone()
 	selRem, selRemDone := allocSelectorSet()
 	defer selRemDone()
+	entrySelectors, entrySelectorsDone := allocSelectorSet()
+	defer entrySelectorsDone()
 	fedAdd, fedAddDone := allocStringSet()
 	defer fedAddDone()
 	fedRem, fedRemDone := allocStringSet()
@@ -345,8 +416,21 @@ func (c *LRUCache[SVID, Update]) UpdateEntries(update *UpdateEntries, checkSVID 
 		// notify set.
 		c.diffSelectors(existingEntry, newEntry, selAdd, selRem)
 		selectorsChanged := len(selAdd) > 0 || len(selRem) > 0
+
+		// Removed selectors let workloads that did not match the existing
+		// entry match the new one; they must not get the cached SVID. Compare
+		// against the entry the SVID was issued for, since the entry may have
+		// been updated several times without the SVID being renewed.
+		if len(selRem) > 0 {
+			if svid, ok := c.svids[newEntry.EntryId]; ok && (*svid).InvalidatedBy(record.svidEntry, newEntry) {
+				delete(c.svids, newEntry.EntryId)
+			}
+		}
 		c.addSelectorIndicesRecord(selAdd, record)
 		c.delSelectorIndicesRecord(selRem, record)
+		if selectorsChanged {
+			record.activeSubscriberCount = c.countMatchingSubscribers(record.entry, entrySelectors)
+		}
 
 		// Determine if there were changes to FederatesWith declarations or
 		// if any federated bundles related to the entry were updated.
@@ -449,9 +533,18 @@ func (c *LRUCache[SVID, Update]) UpdateEntries(update *UpdateEntries, checkSVID 
 		}
 	}
 
-	// Update all stale svids or svids whose registration entry is outdated
+	// Update all stale svids or svids whose registration entry is outdated.
+	// SVIDs for entries that are not eligible for prefetch and have no active
+	// subscribers are removed instead of renewed; they are minted again on
+	// demand when a workload subscribes.
 	for id, svid := range c.svids {
 		if _, ok := outdatedEntries[id]; ok || (checkSVID != nil && checkSVID(nil, c.records[id].entry, svid)) {
+			if _, hasSubs := activeSubsByEntryID[id]; !hasSubs && c.prefetchDisabled(c.records[id].entry) {
+				c.log.WithField(telemetry.Entry, id).Debug("Removing SVID not eligible for prefetch without active subscribers")
+				delete(c.svids, id)
+				delete(c.staleEntries, id)
+				continue
+			}
 			c.staleEntries[id] = true
 		}
 	}
@@ -487,6 +580,7 @@ func (c *LRUCache[SVID, Update]) UpdateSVIDs(svids map[string]*SVID) {
 		}
 
 		c.svids[entryID] = svid
+		record.svidEntry = record.entry
 		notifySet.Merge(record.entry.Selectors...)
 		log := c.log.WithFields(logrus.Fields{
 			telemetry.Entry:    record.entry.EntryId,
@@ -495,7 +589,7 @@ func (c *LRUCache[SVID, Update]) UpdateSVIDs(svids map[string]*SVID) {
 		log.Debug("SVID updated")
 
 		delete(c.staleEntries, entryID)
-		c.notifyBySelectorSet(notifySet)
+		c.notifySVIDSubscribersBySelectorSet(notifySet)
 		clearSelectorSet(notifySet)
 	}
 }
@@ -555,7 +649,7 @@ func (c *LRUCache[SVID, Update]) subscribeToWorkloadUpdates(ctx context.Context,
 		if notifyCallbackFn != nil {
 			notifyCallbackFn()
 		}
-		c.notifySub(sub)
+		sub.publish()
 		return subscriber, nil
 	}
 
@@ -589,7 +683,7 @@ func (c *LRUCache[SVID, Update]) notifySubscriberIfSVIDAvailable(selectors []*co
 	set, setFree := allocSelectorSet(selectors...)
 	defer setFree()
 	if !c.missingSVIDRecords(set) {
-		c.notifySub(subscriber)
+		subscriber.publish()
 		return true
 	}
 	return false
@@ -607,20 +701,6 @@ func (c *LRUCache[SVID, Update]) missingSVIDRecords(set selectorSet) bool {
 	return false
 }
 
-func (c *LRUCache[SVID, Update]) updateLastAccessTimestamp(selectors []*common.Selector) {
-	set, setFree := allocSelectorSet(selectors...)
-	defer setFree()
-
-	records, recordsDone := c.getRecordsForSelectors(set)
-	defer recordsDone()
-
-	now := c.clk.Now().UnixMilli()
-	for record := range records {
-		// Set lastAccessTimestamp so that svid LRU cache can be cleaned based on this timestamp
-		record.lastAccessTimestamp = now
-	}
-}
-
 // entries with active subscribers which are not cached will be put in staleEntries map
 // records which are not cached for remainder of max cache size will also be put in staleEntries map
 func (c *LRUCache[SVID, Update]) syncSVIDsWithSubscribers() (map[string]struct{}, []recordAccessEvent) {
@@ -633,16 +713,11 @@ func (c *LRUCache[SVID, Update]) syncSVIDsWithSubscribers() (map[string]struct{}
 	//       so that SVID will be cached in next sync
 	// 2. get lastAccessTimestamp of each entry
 	for id, record := range c.records {
-		for _, sel := range record.entry.Selectors {
-			if index, ok := c.selectors[makeSelector(sel)]; ok && index != nil {
-				if len(index.subs) > 0 {
-					if _, ok := c.svids[record.entry.EntryId]; !ok {
-						c.staleEntries[id] = true
-					}
-					activeSubsByEntryID[id] = struct{}{}
-					break
-				}
+		if record.activeSubscriberCount > 0 {
+			if _, ok := c.svids[record.entry.EntryId]; !ok {
+				c.staleEntries[id] = true
 			}
+			activeSubsByEntryID[id] = struct{}{}
 		}
 		lastAccessTimestamps = append(lastAccessTimestamps, newRecordAccessEvent(record.lastAccessTimestamp, id))
 	}
@@ -653,7 +728,7 @@ func (c *LRUCache[SVID, Update]) syncSVIDsWithSubscribers() (map[string]struct{}
 		if len(c.staleEntries) >= remainderSize {
 			break
 		}
-		if c.shouldPrefetch != nil && !c.shouldPrefetch(record.entry) {
+		if c.prefetchDisabled(record.entry) {
 			continue
 		}
 		if _, svidCached := c.svids[id]; !svidCached {
@@ -664,6 +739,39 @@ func (c *LRUCache[SVID, Update]) syncSVIDsWithSubscribers() (map[string]struct{}
 	}
 
 	return activeSubsByEntryID, lastAccessTimestamps
+}
+
+// prefetchDisabled reports whether SVIDs for the entry are only minted on
+// demand, when a workload subscribes to it.
+func (c *LRUCache[SVID, Update]) prefetchDisabled(entry *common.RegistrationEntry) bool {
+	return c.shouldPrefetch != nil && !c.shouldPrefetch(entry)
+}
+
+func (c *LRUCache[SVID, Update]) countMatchingSubscribers(entry *common.RegistrationEntry, set selectorSet) int {
+	clearSelectorSet(set)
+	set.Merge(entry.Selectors...)
+
+	var candidates *selectorsMapIndex
+	for sel := range set {
+		index := c.getSelectorIndexForRead(sel)
+		if index == nil || len(index.subs) == 0 {
+			return 0
+		}
+		if candidates == nil || len(index.subs) < len(candidates.subs) {
+			candidates = index
+		}
+	}
+	if candidates == nil {
+		return 0
+	}
+
+	count := 0
+	for sub := range candidates.subs {
+		if sub.requiresSVIDs() && sub.superSetOf(set) {
+			count++
+		}
+	}
+	return count
 }
 
 func (c *LRUCache[SVID, Update]) updateOrCreateRecord(newEntry *common.RegistrationEntry) (*lruCacheRecord, *common.RegistrationEntry) {
@@ -768,6 +876,14 @@ func (c *LRUCache[SVID, Update]) delSelectorIndexSub(s selector, sub baseSubscri
 func (c *LRUCache[SVID, Update]) unsubscribe(sub baseSubscriber) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if sub.requiresSVIDs() {
+		records, recordsDone := c.getRecordsForSelectors(sub.getSet())
+		defer recordsDone()
+		for record := range records {
+			record.activeSubscriberCount--
+		}
+	}
 	for selector := range sub.getSet() {
 		c.delSelectorIndexSub(selector, sub)
 	}
@@ -777,28 +893,36 @@ func (c *LRUCache[SVID, Update]) notifyAll() {
 	subs, subsDone := c.allSubscribers()
 	defer subsDone()
 	for sub := range subs {
-		c.notifySub(sub.(*lruCacheSubscriber[Update]))
+		sub.publish()
 	}
 }
 
 func (c *LRUCache[SVID, Update]) notifyBySelectorSet(sets ...selectorSet) {
+	c.notifyMatchingSubscribers(false, sets...)
+}
+
+// notifySVIDSubscribersBySelectorSet is like notifyBySelectorSet, but skips
+// subscribers that do not require SVIDs.
+func (c *LRUCache[SVID, Update]) notifySVIDSubscribersBySelectorSet(sets ...selectorSet) {
+	c.notifyMatchingSubscribers(true, sets...)
+}
+
+func (c *LRUCache[SVID, Update]) notifyMatchingSubscribers(svidSubscribersOnly bool, sets ...selectorSet) {
 	notifiedSubs, notifiedSubsDone := allocLRUCacheSubscriberSet()
 	defer notifiedSubsDone()
 	for _, set := range sets {
 		subs, subsDone := c.getSubscribers(set)
 		defer subsDone()
 		for sub := range subs {
+			if svidSubscribersOnly && !sub.requiresSVIDs() {
+				continue
+			}
 			if _, notified := notifiedSubs[sub]; !notified && sub.superSetOf(set) {
-				c.notifySub(sub.(*lruCacheSubscriber[Update]))
+				sub.publish()
 				notifiedSubs[sub] = struct{}{}
 			}
 		}
 	}
-}
-
-func (c *LRUCache[SVID, Update]) notifySub(sub *lruCacheSubscriber[Update]) {
-	update := c.buildUpdate(c, sub.set)
-	sub.notify(update)
 }
 
 func (c *LRUCache[SVID, Update]) allSubscribers() (lruCacheSubscriberSet, func()) {
@@ -837,6 +961,17 @@ func (c *LRUCache[SVID, Update]) matchingEntries(set selectorSet) []*common.Regi
 	}
 	sortEntriesByID(out)
 	return out
+}
+
+// buildEntriesAndBundlesUpdate builds the update for entry and bundle
+// subscribers. Callers must hold the read lock.
+func (c *LRUCache[SVID, Update]) buildEntriesAndBundlesUpdate(set selectorSet) *EntriesAndBundlesUpdate {
+	entries := c.matchingEntries(set)
+	return &EntriesAndBundlesUpdate{
+		Entries:          entries,
+		Bundle:           c.bundles[c.trustDomain],
+		FederatedBundles: c.GatherFederatedBundles(entries),
+	}
 }
 
 func (c *LRUCache[SVID, Update]) getRecordsForSelectors(set selectorSet) (lruCacheRecordSet, func()) {
@@ -912,15 +1047,15 @@ func (c *LRUCache[SVID, Update]) GatherFederatedBundles(entries []*common.Regist
 }
 
 type lruCacheRecord struct {
-	entry               *common.RegistrationEntry
-	subs                map[baseSubscriber]struct{}
-	lastAccessTimestamp int64
+	entry *common.RegistrationEntry
+	// svidEntry is the entry the cached SVID, if any, was issued for.
+	svidEntry             *common.RegistrationEntry
+	activeSubscriberCount int
+	lastAccessTimestamp   int64
 }
 
 func newLRUCacheRecord() *lruCacheRecord {
-	return &lruCacheRecord{
-		subs: make(map[baseSubscriber]struct{}),
-	}
+	return &lruCacheRecord{}
 }
 
 type selectorsMapIndex struct {

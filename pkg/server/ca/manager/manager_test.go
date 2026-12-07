@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -11,12 +12,15 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	upstreamauthorityv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/upstreamauthority/v1"
+	plugintypes "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/types"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/coretypes/x509certificate"
 	telemetry_server "github.com/spiffe/spire/pkg/common/telemetry/server"
@@ -40,9 +44,11 @@ import (
 	"github.com/spiffe/spire/test/fakes/fakeupstreamauthority"
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/spiffe/spire/test/testca"
+	"github.com/spiffe/spire/test/testkey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -481,7 +487,7 @@ func TestUpstreamProcessTaintedAuthority(t *testing.T) {
 
 	test := setupTest(t)
 
-	upstreamAuthority, fakeUA := fakeupstreamauthority.Load(t, fakeupstreamauthority.Config{
+	upstreamAuthority, fakeUA := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
 		TrustDomain:           testTrustDomain,
 		DisallowPublishJWTKey: true,
 	})
@@ -518,7 +524,7 @@ func TestUpstreamProcessTaintedAuthorityBackoff(t *testing.T) {
 
 	test := setupTest(t)
 
-	upstreamAuthority, fakeUA := fakeupstreamauthority.Load(t, fakeupstreamauthority.Config{
+	upstreamAuthority, fakeUA := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
 		TrustDomain:           testTrustDomain,
 		DisallowPublishJWTKey: true,
 	})
@@ -580,6 +586,60 @@ func TestUpstreamProcessTaintedAuthorityBackoff(t *testing.T) {
 	spiretest.AssertProtoListEqual(t, expectRootCas, bundle.RootCas)
 }
 
+func TestProcessBundleUpdatesContinuesAfterTaintFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	test := setupTest(t)
+
+	notifier, notifyCh := fakenotifier.NotifyBundleUpdatedWaiter(t)
+	test.setNotifier(notifier)
+	test.initAndActivateSelfSignedManager(ctx)
+	test.m.dropBundleUpdated()
+	test.m.triggerBackOffCh = make(chan error, 1)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		test.m.ProcessBundleUpdates(ctx)
+	}()
+
+	// Without an upstream authority, processing tainted authorities always fails.
+	test.m.notifyUpstreamAuthoritiesTainted([]*x509.Certificate{test.currentX509CA().Certificate})
+	gaveUp := func() bool {
+		for _, entry := range test.logHook.AllEntries() {
+			if entry.Message == "Failed to force intermediate bundle rotation" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Advance past the max elapsed time until processing gives up.
+	for !gaveUp() {
+		select {
+		case err := <-test.m.triggerBackOffCh:
+			require.EqualError(t, err, "processing of tainted upstream authorities must not be reached when not using an upstream authority; please report this bug")
+			test.clock.WaitForAfter(time.Second, "waiting for the retry to wait for next duration")
+			test.clock.Add(taintBackoffMaxElapsedTime)
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			require.Fail(t, "deadline reached")
+		}
+	}
+
+	// Bundle updates are still processed.
+	test.m.bundleUpdated()
+	select {
+	case <-notifyCh:
+	case <-ctx.Done():
+		require.Fail(t, "deadline reached")
+	}
+
+	cancel()
+	<-done
+}
+
 func TestGetCurrentX509CASlotUpstreamSigned(t *testing.T) {
 	ctx := context.Background()
 
@@ -633,6 +693,136 @@ func TestGetNextX509CASlotUpstreamSigned(t *testing.T) {
 	require.NotNil(t, slot.publicKey)
 	require.Equal(t, expectIssuedAt, slot.issuedAt)
 	require.Equal(t, expectNotAfter, slot.notAfter)
+}
+
+func TestPrepareX509CALifetimeWarning(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		loss           time.Duration
+		parentLifetime time.Duration
+		warn           bool
+	}{
+		{name: "full lifetime", parentLifetime: 2 * time.Hour},
+		{name: "timestamp rounding", loss: 500 * time.Millisecond, parentLifetime: 2 * time.Hour},
+		{name: "short certificate", loss: 20 * time.Minute, parentLifetime: 2 * time.Hour, warn: true},
+		{name: "short parent chain", parentLifetime: 40 * time.Minute, warn: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			test := setupTest(t)
+			now := test.clock.Now().Truncate(time.Second)
+			test.clock.Set(now)
+			root, rootKey := testca.CreateCACertificate(t, nil, nil,
+				testca.WithLifetime(now.Add(-time.Minute), now.Add(tt.parentLifetime)),
+				testca.WithKeyUsage(x509.KeyUsageCertSign|x509.KeyUsageCRLSign),
+			)
+			upstreamAuthority, _ := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+				TrustDomain: testTrustDomain,
+				MutateMintX509CAResponse: func(resp *upstreamauthorityv1.MintX509CAResponse) {
+					minted := x509certificate.RequireFromPluginProtos(resp.X509CaChain)[0].Certificate
+					template := *minted
+					template.NotAfter = now.Add(testCATTL - tt.loss)
+					template.AuthorityKeyId = root.SubjectKeyId
+					replacement := testca.CreateCertificate(t, &template, root, minted.PublicKey, rootKey)
+					resp.X509CaChain = x509certificate.RequireToPluginFromCertificates([]*x509.Certificate{replacement})
+					resp.UpstreamX509Roots = x509certificate.RequireToPluginProtos([]*x509certificate.X509Authority{{Certificate: root}})
+				},
+			})
+			test.initUpstreamSignedManager(upstreamAuthority)
+			t.Cleanup(test.m.Close)
+			require.NoError(t, test.m.PrepareX509CA(context.Background()))
+			count := test.countLogEntries(logrus.WarnLevel, "Upstream authority issued an X509 CA with a shorter usable lifetime than requested")
+			if tt.warn {
+				require.Equal(t, 1, count)
+			} else {
+				require.Zero(t, count)
+			}
+		})
+	}
+}
+
+func TestActivateX509CALifetimeWarning(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		remaining time.Duration
+		agentTTL  time.Duration
+		warn      bool
+	}{
+		{name: "full lifetime", remaining: time.Hour},
+		{name: "timestamp rounding", remaining: time.Hour - 500*time.Millisecond},
+		{name: "insufficient workload lifetime", remaining: 40 * time.Minute, warn: true},
+		{name: "insufficient agent lifetime", remaining: time.Hour, agentTTL: 2 * time.Hour, warn: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			test := setupTest(t)
+			test.initSelfSignedManager()
+			if tt.agentTTL != 0 {
+				config := test.m.c.CredBuilder.Config()
+				config.AgentSVIDTTL = tt.agentTTL
+				builder, err := credtemplate.NewBuilder(config)
+				require.NoError(t, err)
+				test.m.c.CredBuilder = builder
+			}
+			require.NoError(t, test.m.PrepareX509CA(context.Background()))
+			test.clock.Set(test.m.currentX509CA.NotAfter().Add(-tt.remaining))
+			test.m.ActivateX509CA(context.Background())
+			require.NotNil(t, test.ca.X509CA())
+			count := test.countLogEntries(logrus.WarnLevel, "Activating X509 CA with insufficient remaining lifetime for configured workload or agent SVID TTLs; shorter lifetimes may be issued")
+			if tt.warn {
+				require.Equal(t, 1, count)
+			} else {
+				require.Zero(t, count)
+			}
+		})
+	}
+}
+
+func TestPrepareX509CAUsesEffectiveUpstreamExpiry(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	now := test.clock.Now()
+
+	root, rootKey := testca.CreateCACertificate(t, nil, nil,
+		testca.WithLifetime(now.Add(-time.Minute), now.Add(40*time.Minute)),
+		testca.WithKeyUsage(x509.KeyUsageCertSign|x509.KeyUsageCRLSign),
+	)
+	upstreamAuthority, _ := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+		TrustDomain: testTrustDomain,
+		MutateMintX509CAResponse: func(resp *upstreamauthorityv1.MintX509CAResponse) {
+			minted := x509certificate.RequireFromPluginProtos(resp.X509CaChain)[0].Certificate
+			template := *minted
+			template.NotAfter = now.Add(time.Hour)
+			template.AuthorityKeyId = root.SubjectKeyId
+			replacement := testca.CreateCertificate(t, &template, root, minted.PublicKey, rootKey)
+			resp.X509CaChain = x509certificate.RequireToPluginFromCertificates([]*x509.Certificate{replacement})
+			resp.UpstreamX509Roots = x509certificate.RequireToPluginProtos([]*x509certificate.X509Authority{{Certificate: root}})
+		},
+	})
+
+	test.cat.SetUpstreamAuthority(upstreamAuthority)
+	config := test.selfSignedConfig()
+	manager, err := NewManager(ctx, config)
+	require.NoError(t, err)
+	test.m = manager
+
+	require.NoError(t, manager.PrepareX509CA(ctx))
+	require.Equal(t, root.NotAfter, manager.GetCurrentX509CASlot().NotAfter())
+	require.True(t, manager.GetCurrentX509CASlot().ShouldPrepareNext(now.Add(20*time.Minute+time.Second)))
+	manager.ActivateX509CA(ctx)
+	manager.Close()
+
+	reloaded, err := NewManager(ctx, config)
+	require.NoError(t, err)
+	require.True(t, root.NotAfter.Equal(reloaded.GetCurrentX509CASlot().NotAfter()))
+	require.NotNil(t, test.ca.X509CA())
+	reloaded.Close()
+
+	test.ca.SetX509CA(nil)
+	test.clock.Set(root.NotAfter.Add(-5 * time.Minute))
+	reloaded, err = NewManager(ctx, config)
+	require.NoError(t, err)
+	defer reloaded.Close()
+	require.Nil(t, test.ca.X509CA())
+	require.True(t, reloaded.GetCurrentX509CASlot().ShouldActivateNext(test.clock.Now()))
 }
 
 func TestUpstreamSignedProducesInvalidChain(t *testing.T) {
@@ -704,7 +894,7 @@ func TestUpstreamAuthorityWithPublishJWTKeyImplemented(t *testing.T) {
 	ctx := context.Background()
 	test := setupTest(t)
 	bundle := test.createBundle(ctx)
-	require.Len(t, bundle.JwtSigningKeys, 0)
+	require.Empty(t, bundle.JwtSigningKeys)
 
 	upstreamAuthority, ua := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
 		TrustDomain: testTrustDomain,
@@ -720,6 +910,82 @@ func TestUpstreamAuthorityWithPublishJWTKeyImplemented(t *testing.T) {
 	)
 }
 
+func TestUpstreamAuthorityWithPublishWITKeyImplemented(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	bundle := test.createBundle(ctx)
+	require.Empty(t, bundle.WitSigningKeys)
+
+	upstreamAuthority, ua := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+		TrustDomain: testTrustDomain,
+	})
+	test.initAndActivateUpstreamSignedManager(ctx, upstreamAuthority)
+
+	require.Len(t, ua.WITKeys(), 1)
+	require.Equal(t, test.currentWITKey().Kid, ua.WITKeys()[0].Kid)
+	spiretest.AssertProtoListEqual(t, ua.WITKeys(), test.fetchBundle(ctx).WitSigningKeys)
+	assert.Equal(t,
+		0,
+		test.countLogEntries(logrus.WarnLevel, "UpstreamAuthority plugin does not support WIT-SVIDs. Workloads managed "+
+			"by this server may have trouble communicating with workloads outside "+
+			"this cluster when using WIT-SVIDs."),
+	)
+}
+
+func TestUpstreamAuthorityWithPublishWITKeyNotImplemented(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+
+	upstreamAuthority, ua := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+		TrustDomain:           testTrustDomain,
+		DisallowPublishWITKey: true,
+	})
+	test.initAndActivateUpstreamSignedManager(ctx, upstreamAuthority)
+
+	// The WIT key falls back to the local bundle
+	require.Empty(t, ua.WITKeys())
+	witSigningKeys := test.fetchBundle(ctx).WitSigningKeys
+	require.Len(t, witSigningKeys, 1)
+	require.Equal(t, test.currentWITKey().Kid, witSigningKeys[0].Kid)
+	assert.Equal(t,
+		1,
+		test.countLogEntries(logrus.WarnLevel, "UpstreamAuthority plugin does not support WIT-SVIDs. Workloads managed "+
+			"by this server may have trouble communicating with workloads outside "+
+			"this cluster when using WIT-SVIDs."),
+	)
+}
+
+func TestUpstreamAuthorityWithPublishWITKeyError(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+
+	upstreamAuthority, ua := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+		TrustDomain:      testTrustDomain,
+		PublishWITKeyErr: status.Error(codes.Internal, "oh no"),
+	})
+	test.initUpstreamSignedManager(upstreamAuthority)
+	require.NoError(t, test.m.PrepareJWTKey(ctx))
+	test.m.ActivateJWTKey(ctx)
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+	test.m.ActivateX509CA(ctx)
+
+	err := test.m.PrepareWITKey(ctx)
+	spiretest.RequireGRPCStatus(t, err, codes.Internal, "upstreamauthority(fake): oh no")
+
+	// No WIT key is stored anywhere
+	require.True(t, test.m.currentWITKey.IsEmpty())
+	require.True(t, test.m.nextWITKey.IsEmpty())
+	require.Empty(t, test.m.journal.getEntries().WitKeys)
+	require.Empty(t, ua.WITKeys())
+	require.Empty(t, test.fetchBundle(ctx).WitSigningKeys)
+	assert.Equal(t,
+		0,
+		test.countLogEntries(logrus.WarnLevel, "UpstreamAuthority plugin does not support WIT-SVIDs. Workloads managed "+
+			"by this server may have trouble communicating with workloads outside "+
+			"this cluster when using WIT-SVIDs."),
+	)
+}
+
 func TestUpstreamAuthorityWithSubscribeToBundleUpdate(t *testing.T) {
 	ctx := context.Background()
 	test := setupTest(t)
@@ -729,7 +995,7 @@ func TestUpstreamAuthorityWithSubscribeToBundleUpdate(t *testing.T) {
 		UseIntermediate:           true,
 	})
 	bundle := test.createBundle(ctx)
-	require.Len(t, bundle.JwtSigningKeys, 0)
+	require.Empty(t, bundle.JwtSigningKeys)
 
 	test.initAndActivateUpstreamSignedManager(ctx, upstreamAuthority)
 
@@ -749,6 +1015,92 @@ func TestUpstreamAuthorityWithSubscribeToBundleUpdate(t *testing.T) {
 	test.requireBundleRootCAs(ctx, t, ua.X509Root())
 
 	spiretest.AssertProtoListEqual(t, ua.JWTKeys(), test.fetchBundle(ctx).JwtSigningKeys)
+	spiretest.AssertProtoListEqual(t, ua.WITKeys(), test.fetchBundle(ctx).WitSigningKeys)
+}
+
+func TestUpstreamAuthorityWithBadWITKeyUpdate(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+
+	var sendBadWITKey atomic.Bool
+	upstreamAuthority, ua := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+		TrustDomain:               testTrustDomain,
+		UseSubscribeToLocalBundle: true,
+		MutateSubscribeToLocalBundleResponse: func(resp *upstreamauthorityv1.SubscribeToLocalBundleResponse) {
+			if sendBadWITKey.Load() {
+				// Missing key ID
+				resp.UpstreamWitKeys = []*plugintypes.WITKey{{PublicKey: []byte("bad")}}
+			}
+		},
+	})
+	test.initAndActivateUpstreamSignedManager(ctx, upstreamAuthority)
+	require.NoError(t, test.m.upstreamClient.SubscribeToLocalBundle(ctx))
+
+	witSigningKeys := test.fetchBundle(ctx).WitSigningKeys
+	require.Len(t, witSigningKeys, 1)
+	spiretest.AssertProtoListEqual(t, ua.WITKeys(), witSigningKeys)
+
+	// Trigger a bad update. The JWT key it carries shows the update was processed.
+	sendBadWITKey.Store(true)
+	pkixBytes, err := x509.MarshalPKIXPublicKey(testkey.NewEC256(t).Public())
+	require.NoError(t, err)
+	jwtKey := &common.PublicKey{Kid: "new-jwt-key", PkixBytes: pkixBytes}
+	ua.AppendJWTKey(jwtKey)
+	require.Eventually(t, func() bool {
+		for _, key := range test.fetchBundle(ctx).JwtSigningKeys {
+			if key.Kid == jwtKey.Kid {
+				return true
+			}
+		}
+		return false
+	}, time.Minute, 10*time.Millisecond)
+
+	spiretest.AssertProtoListEqual(t, witSigningKeys, test.fetchBundle(ctx).WitSigningKeys)
+}
+
+func TestSubscribeToLocalBundleRetriesOnUpstreamFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	test := setupTest(t)
+
+	// Fail the first two subscription responses, as would happen while the
+	// upstream server is unreachable, and let the third one through.
+	var attempts atomic.Int32
+	upstreamAuthority, _ := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+		TrustDomain:               testTrustDomain,
+		UseSubscribeToLocalBundle: true,
+		MutateSubscribeToLocalBundleResponse: func(resp *upstreamauthorityv1.SubscribeToLocalBundleResponse) {
+			if attempts.Add(1) <= 2 {
+				// Unparsable root certificate, rejected by the upstream client
+				resp.UpstreamX509Roots = []*plugintypes.X509Certificate{{Asn1: []byte("OHNO")}}
+			}
+		},
+	})
+	test.initAndActivateUpstreamSignedManager(ctx, upstreamAuthority)
+	require.True(t, test.m.IsUpstreamAuthority())
+	require.Zero(t, attempts.Load())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- test.m.SubscribeToLocalBundle(ctx)
+	}()
+
+	// Advance the mock clock through every backoff wait. Returning the
+	// subscription error would end the CA rotator task and take the whole
+	// server down, so it must be retried until it succeeds.
+	for {
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, attempts.Load(), int32(3), "subscription was not retried")
+			return
+		case wait := <-test.clock.WaitForAfterCh():
+			test.clock.Add(wait)
+		case <-ctx.Done():
+			t.Fatal("deadline reached waiting for the local bundle subscription to be retried")
+		}
+	}
 }
 
 func TestX509CARotation(t *testing.T) {
@@ -792,7 +1144,7 @@ func TestX509CARotation(t *testing.T) {
 
 	// Rotate "next" should become "current" and
 	// "next" should be reset.
-	test.m.RotateX509CA(ctx)
+	require.NoError(t, test.m.RotateX509CA(ctx))
 	test.requireX509CAEqual(t, second, test.currentX509CA())
 	require.Equal(t, journal.Status_ACTIVE, test.currentX509CAStatus())
 	assert.Nil(t, test.nextX509CA())
@@ -814,11 +1166,34 @@ func TestX509CARotation(t *testing.T) {
 
 	// Rotate again, "next" should become "current" and
 	// "next" should be reset.
-	test.m.RotateX509CA(ctx)
+	require.NoError(t, test.m.RotateX509CA(ctx))
 	test.requireX509CAEqual(t, third, test.currentX509CA())
 	require.Equal(t, journal.Status_ACTIVE, test.currentX509CAStatus())
 	assert.Nil(t, test.nextX509CA())
 	require.Equal(t, journal.Status_OLD, test.nextX509CAStatus())
+}
+
+func TestX509CARotationRejectsExpiredPreparedCA(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(ctx)
+	current := test.currentX509CA()
+
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+	expired := test.nextX509CA()
+	require.NotNil(t, expired)
+	test.clock.Set(expired.NotAfter)
+
+	require.EqualError(t, test.m.RotateX509CA(ctx), "prepared X509 CA has expired")
+	test.requireX509CAEqual(t, current, test.currentX509CA())
+	require.Nil(t, test.nextX509CA())
+	require.Equal(t, journal.Status_OLD, test.nextX509CAStatus())
+
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+	replacement := test.nextX509CA()
+	require.NotNil(t, replacement)
+	require.True(t, replacement.NotAfter.After(test.clock.Now()))
+	require.NotEqual(t, expired.Certificate.SubjectKeyId, replacement.Certificate.SubjectKeyId)
 }
 
 func TestX509CARotationMetric(t *testing.T) {
@@ -832,14 +1207,33 @@ func TestX509CARotationMetric(t *testing.T) {
 
 	// reset the metrics rotate CA to activate mark
 	test.metrics.Reset()
-	test.m.RotateX509CA(ctx)
+	require.NoError(t, test.m.RotateX509CA(ctx))
 
 	// create expected metrics with ttl from certificate
 	expected := fakemetrics.New()
 	telemetry_server.IncrActivateX509CAManagerCounter(expected)
 	telemetry_server.SetX509CARotateGauge(expected, test.m.c.TrustDomain.Name(), test.currentX509CA().Certificate.NotAfter, test.clock.Now())
+	telemetry_server.SetX509CARotateMaxExpirationGauge(expected, test.m.c.TrustDomain.Name(), test.currentX509CA().Certificate.NotAfter)
+	telemetry_server.SetX509CARotateMaxTTLGauge(expected, test.m.c.TrustDomain.Name(), test.currentX509CA().Certificate.NotAfter, test.clock.Now())
 
 	require.Equal(t, expected.AllMetrics(), test.metrics.AllMetrics())
+}
+
+func TestX509CARotationMaxTTLGaugeIncludesPreparedCA(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(ctx)
+
+	test.clock.Set(test.clock.Now().Add(10 * time.Minute))
+	test.metrics.Reset()
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+
+	expected := fakemetrics.New()
+	telemetry_server.SetX509CARotateMaxExpirationGauge(expected, test.m.c.TrustDomain.Name(), test.nextX509CA().NotAfter)
+	telemetry_server.SetX509CARotateMaxTTLGauge(expected, test.m.c.TrustDomain.Name(), test.nextX509CA().NotAfter, test.clock.Now())
+	for _, metric := range expected.AllMetrics() {
+		require.Contains(t, test.metrics.AllMetrics(), metric)
+	}
 }
 
 func TestJWTKeyRotation(t *testing.T) {
@@ -1067,23 +1461,19 @@ func TestPruneCAJournals(t *testing.T) {
 			name: "no journals with CAs expired before the threshold - no journals to be pruned",
 			testJournals: []*testJournal{
 				{
-					Journal: Journal{
-						config: jc,
-						entries: &journal.Entries{
-							X509CAs: []*journal.X509CAEntry{{NotAfter: now}, {NotAfter: tomorrow}},
-							JwtKeys: []*journal.JWTKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
-							WitKeys: []*journal.WITKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
-						},
+					config: jc,
+					entries: &journal.Entries{
+						X509CAs: []*journal.X509CAEntry{{NotAfter: now}, {NotAfter: tomorrow}},
+						JwtKeys: []*journal.JWTKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
+						WitKeys: []*journal.WITKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
 					},
 				},
 				{
-					Journal: Journal{
-						config: jc,
-						entries: &journal.Entries{
-							X509CAs: []*journal.X509CAEntry{{NotAfter: now}, {NotAfter: tomorrow}},
-							JwtKeys: []*journal.JWTKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
-							WitKeys: []*journal.WITKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
-						},
+					config: jc,
+					entries: &journal.Entries{
+						X509CAs: []*journal.X509CAEntry{{NotAfter: now}, {NotAfter: tomorrow}},
+						JwtKeys: []*journal.JWTKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
+						WitKeys: []*journal.WITKeyEntry{{NotAfter: now}, {NotAfter: tomorrow}},
 					},
 				},
 			},
@@ -1092,23 +1482,19 @@ func TestPruneCAJournals(t *testing.T) {
 			name: "some journals with CAs expired before the threshold, but not all - no journals to be pruned",
 			testJournals: []*testJournal{
 				{
-					Journal: Journal{
-						config: jc,
-						entries: &journal.Entries{
-							X509CAs: []*journal.X509CAEntry{{NotAfter: tomorrow}, {NotAfter: beforeThreshold}},
-							JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
-							WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
-						},
+					config: jc,
+					entries: &journal.Entries{
+						X509CAs: []*journal.X509CAEntry{{NotAfter: tomorrow}, {NotAfter: beforeThreshold}},
+						JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
+						WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
 					},
 				},
 				{
-					Journal: Journal{
-						config: jc,
-						entries: &journal.Entries{
-							X509CAs: []*journal.X509CAEntry{{NotAfter: tomorrow}, {NotAfter: beforeThreshold}},
-							JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
-							WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
-						},
+					config: jc,
+					entries: &journal.Entries{
+						X509CAs: []*journal.X509CAEntry{{NotAfter: tomorrow}, {NotAfter: beforeThreshold}},
+						JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
+						WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
 					},
 				},
 			},
@@ -1118,23 +1504,19 @@ func TestPruneCAJournals(t *testing.T) {
 			testJournals: []*testJournal{
 				{
 					shouldBePruned: true,
-					Journal: Journal{
-						config: jc,
-						entries: &journal.Entries{
-							X509CAs: []*journal.X509CAEntry{{NotAfter: beforeThreshold}, {NotAfter: beforeThreshold}},
-							JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: beforeThreshold}},
-							WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
-						},
+					config:         jc,
+					entries: &journal.Entries{
+						X509CAs: []*journal.X509CAEntry{{NotAfter: beforeThreshold}, {NotAfter: beforeThreshold}},
+						JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: beforeThreshold}},
+						WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
 					},
 				},
 				{
-					Journal: Journal{
-						config: jc,
-						entries: &journal.Entries{
-							X509CAs: []*journal.X509CAEntry{{NotAfter: tomorrow}, {NotAfter: beforeThreshold}},
-							JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
-							WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
-						},
+					config: jc,
+					entries: &journal.Entries{
+						X509CAs: []*journal.X509CAEntry{{NotAfter: tomorrow}, {NotAfter: beforeThreshold}},
+						JwtKeys: []*journal.JWTKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
+						WitKeys: []*journal.WITKeyEntry{{NotAfter: beforeThreshold}, {NotAfter: tomorrow}},
 					},
 				},
 			},
@@ -1233,7 +1615,7 @@ func TestActivationThresholdCap(t *testing.T) {
 	// Expect the activation threshold to get capped since 1/6 of the lifetime
 	// exceeds the seven day cap.
 	threshold := keyActivationThreshold(issuedAt, notAfter)
-	require.Equal(t, sevenDays, notAfter.Sub(threshold))
+	require.Equal(t, 7*24*time.Hour, notAfter.Sub(threshold))
 }
 
 func TestDisableJWTSVIDs(t *testing.T) {
@@ -1325,6 +1707,15 @@ func TestAlternateKeyTypes(t *testing.T) {
 		expectEC(t, signer, 384)
 	}
 
+	expectMLDSA := func(params mldsa.Parameters) func(*testing.T, crypto.Signer) {
+		return func(t *testing.T, signer crypto.Signer) {
+			publicKey, ok := signer.Public().(*mldsa.PublicKey)
+			if assert.True(t, ok, "Signer is not ML-DSA") {
+				assert.Equal(t, params, publicKey.Parameters(), "Incorrect ML-DSA parameters")
+			}
+		}
+	}
+
 	testCases := []struct {
 		name              string
 		upstreamAuthority bool
@@ -1370,6 +1761,33 @@ func TestAlternateKeyTypes(t *testing.T) {
 			checkX509CA:   expectEC384,
 			checkJWTKey:   expectEC384,
 			checkWITKey:   expectEC384,
+		},
+		{
+			name:          "self-signed with ML-DSA-44",
+			x509CAKeyType: keymanager.MLDSA44,
+			jwtKeyType:    keymanager.MLDSA44,
+			witKeyType:    keymanager.MLDSA44,
+			checkX509CA:   expectMLDSA(mldsa.MLDSA44()),
+			checkJWTKey:   expectMLDSA(mldsa.MLDSA44()),
+			checkWITKey:   expectMLDSA(mldsa.MLDSA44()),
+		},
+		{
+			name:          "self-signed with ML-DSA-65",
+			x509CAKeyType: keymanager.MLDSA65,
+			jwtKeyType:    keymanager.MLDSA65,
+			witKeyType:    keymanager.MLDSA65,
+			checkX509CA:   expectMLDSA(mldsa.MLDSA65()),
+			checkJWTKey:   expectMLDSA(mldsa.MLDSA65()),
+			checkWITKey:   expectMLDSA(mldsa.MLDSA65()),
+		},
+		{
+			name:          "self-signed with ML-DSA-87",
+			x509CAKeyType: keymanager.MLDSA87,
+			jwtKeyType:    keymanager.MLDSA87,
+			witKeyType:    keymanager.MLDSA87,
+			checkX509CA:   expectMLDSA(mldsa.MLDSA87()),
+			checkJWTKey:   expectMLDSA(mldsa.MLDSA87()),
+			checkWITKey:   expectMLDSA(mldsa.MLDSA87()),
 		},
 		{
 			name:          "self-signed JWT with RSA 2048, X509 with EC P384, and WIT with RSA 4096",
@@ -1419,6 +1837,16 @@ func TestAlternateKeyTypes(t *testing.T) {
 			checkX509CA:       expectEC384,
 			checkJWTKey:       expectEC384,
 			checkWITKey:       expectEC384,
+		},
+		{
+			name:              "upstream-signed with ML-DSA-65",
+			upstreamAuthority: true,
+			x509CAKeyType:     keymanager.MLDSA65,
+			jwtKeyType:        keymanager.MLDSA65,
+			witKeyType:        keymanager.MLDSA65,
+			checkX509CA:       expectMLDSA(mldsa.MLDSA65()),
+			checkJWTKey:       expectMLDSA(mldsa.MLDSA65()),
+			checkWITKey:       expectMLDSA(mldsa.MLDSA65()),
 		},
 	}
 
@@ -1832,7 +2260,7 @@ func (m *managerTest) waitForBundleUpdatedNotification(ctx context.Context, ch <
 	}
 }
 
-func (m *managerTest) countLogEntries(level logrus.Level, message string) int {
+func (m *managerTest) countLogEntries(level logrus.Level, message string) int { //nolint:unparam
 	count := 0
 	for _, e := range m.logHook.AllEntries() {
 		if e.Message == message && level == e.Level {

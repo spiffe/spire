@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/gorilla/handlers"
@@ -65,6 +66,7 @@ func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSo
 
 func (h *Handler) serveWellKnown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
+		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -136,7 +138,7 @@ func (h *Handler) serveWellKnown(w http.ResponseWriter, r *http.Request) {
 		AuthorizationEndpoint:            "",
 		ResponseTypesSupported:           []string{"id_token"},
 		SubjectTypesSupported:            []string{"public"},
-		IDTokenSigningAlgValuesSupported: []string{"RS256", "ES256", "ES384"},
+		IDTokenSigningAlgValuesSupported: []string{"RS256", "ES256", "ES384", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"},
 	}
 
 	docBytes, err := json.MarshalIndent(doc, "", "  ")
@@ -152,6 +154,7 @@ func (h *Handler) serveWellKnown(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) serveKeys(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
+		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -167,9 +170,11 @@ func (h *Handler) serveKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jwks.Keys = h.enrichJwksKeys(jwks.Keys)
+	// The source returns the same key set to every caller, so enrich a copy
+	// of the keys rather than writing to the shared set.
+	keys := h.enrichJwksKeys(slices.Clone(jwks.Keys))
 
-	jwksBytes, err := json.MarshalIndent(jwks, "", "  ")
+	jwksBytes, err := json.MarshalIndent(jose.JSONWebKeySet{Keys: keys}, "", "  ")
 	if err != nil {
 		http.Error(w, "failed to marshal JWKS", http.StatusInternalServerError)
 		return

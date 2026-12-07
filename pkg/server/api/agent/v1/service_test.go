@@ -122,6 +122,7 @@ func TestCountAgents(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		count      int32
+		filter     *agentv1.CountAgentsRequest_Filter
 		resp       *agentv1.CountAgentsResponse
 		code       codes.Code
 		dsError    error
@@ -189,6 +190,52 @@ func TestCountAgents(t *testing.T) {
 			},
 		},
 		{
+			name:  "3 nodes, none expires before",
+			count: 3,
+			filter: &agentv1.CountAgentsRequest_Filter{
+				ByExpiresBefore: time.Now().Add(-time.Hour).Format("2006-01-02 15:04:05 -0700 -07"),
+			},
+			resp: &agentv1.CountAgentsResponse{Count: 0},
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status: "success",
+						telemetry.Type:   "audit",
+					},
+				},
+			},
+		},
+		{
+			name:  "malformed expires before",
+			count: 3,
+			filter: &agentv1.CountAgentsRequest_Filter{
+				ByExpiresBefore: "2006-01-02T15:04:05Z",
+			},
+			code: codes.InvalidArgument,
+			err:  "failed to parse expires before",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid argument: failed to parse expires before",
+					Data: logrus.Fields{
+						logrus.ErrorKey: `parsing time "2006-01-02T15:04:05Z" as "2006-01-02 15:04:05 -0700 -07": cannot parse "T15:04:05Z" as " "`,
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:        "error",
+						telemetry.Type:          "audit",
+						telemetry.StatusCode:    "InvalidArgument",
+						telemetry.StatusMessage: `failed to parse expires before: parsing time "2006-01-02T15:04:05Z" as "2006-01-02 15:04:05 -0700 -07": cannot parse "T15:04:05Z" as " "`,
+					},
+				},
+			},
+		},
+		{
 			name:    "ds error",
 			code:    codes.Internal,
 			dsError: status.Error(codes.Internal, "some error"),
@@ -241,7 +288,7 @@ func TestCountAgents(t *testing.T) {
 				}
 
 				test.ds.SetNextError(tt.dsError)
-				resp, err := test.client.CountAgents(ctx, &agentv1.CountAgentsRequest{})
+				resp, err := test.client.CountAgents(ctx, &agentv1.CountAgentsRequest{Filter: tt.filter})
 
 				spiretest.AssertLogs(t, test.logHook.AllEntries(), tt.expectLogs)
 				if tt.err != "" {
@@ -853,6 +900,81 @@ func TestListAgents(t *testing.T) {
 			},
 		},
 		{
+			name: "by expires before",
+			req: &agentv1.ListAgentsRequest{
+				OutputMask: &types.AgentMask{},
+				Filter: &agentv1.ListAgentsRequest_Filter{
+					ByExpiresBefore: time.Unix(notAfter, 0).Format("2006-01-02 15:04:05 -0700 -07"),
+				},
+			},
+			expectResp: &agentv1.ListAgentsResponse{},
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status: "success",
+						telemetry.Type:   "audit",
+					},
+				},
+			},
+		},
+		{
+			name: "by expires before, all expire before",
+			req: &agentv1.ListAgentsRequest{
+				OutputMask: &types.AgentMask{},
+				Filter: &agentv1.ListAgentsRequest_Filter{
+					ByExpiresBefore: time.Unix(notAfter+1, 0).Format("2006-01-02 15:04:05 -0700 -07"),
+				},
+			},
+			expectResp: &agentv1.ListAgentsResponse{
+				Agents: []*types.Agent{
+					{Id: api.ProtoFromID(node1ID)},
+					{Id: api.ProtoFromID(node2ID)},
+					{Id: api.ProtoFromID(node3ID)},
+				},
+			},
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status: "success",
+						telemetry.Type:   "audit",
+					},
+				},
+			},
+		},
+		{
+			name: "malformed expires before",
+			req: &agentv1.ListAgentsRequest{
+				Filter: &agentv1.ListAgentsRequest_Filter{
+					ByExpiresBefore: "2006-01-02T15:04:05Z",
+				},
+			},
+			code: codes.InvalidArgument,
+			err:  "failed to parse expires before",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid argument: failed to parse expires before",
+					Data: logrus.Fields{
+						logrus.ErrorKey: `parsing time "2006-01-02T15:04:05Z" as "2006-01-02 15:04:05 -0700 -07": cannot parse "T15:04:05Z" as " "`,
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:        "error",
+						telemetry.Type:          "audit",
+						telemetry.StatusCode:    "InvalidArgument",
+						telemetry.StatusMessage: `failed to parse expires before: parsing time "2006-01-02T15:04:05Z" as "2006-01-02 15:04:05 -0700 -07": cannot parse "T15:04:05Z" as " "`,
+					},
+				},
+			},
+		},
+		{
 			name: "malformed selectors",
 			req: &agentv1.ListAgentsRequest{
 				Filter: &agentv1.ListAgentsRequest_Filter{
@@ -1194,8 +1316,8 @@ func TestBanAgent(t *testing.T) {
 				attestedNode, err := test.ds.FetchAttestedNode(ctx, node.SpiffeId)
 				require.NoError(t, err)
 				require.NotNil(t, attestedNode)
-				require.NotZero(t, attestedNode.CertSerialNumber)
-				require.NotZero(t, attestedNode.NewCertSerialNumber)
+				require.NotEmpty(t, attestedNode.CertSerialNumber)
+				require.NotEmpty(t, attestedNode.NewCertSerialNumber)
 				return
 			}
 
@@ -1689,6 +1811,14 @@ func TestRenewAgent(t *testing.T) {
 	require.Error(t, malformedError)
 	malformedCsrHash := api.HashByte(malformedCsr)
 
+	invalidSignatureCSR := append([]byte(nil), csr...)
+	invalidSignatureCSR[len(invalidSignatureCSR)-1] ^= 0xff
+	parsedCSR, err := x509.ParseCertificateRequest(invalidSignatureCSR)
+	require.NoError(t, err)
+	invalidSignatureError := parsedCSR.CheckSignature()
+	require.Error(t, invalidSignatureError)
+	invalidSignatureCSRHash := api.HashByte(invalidSignatureCSR)
+
 	for _, tt := range []struct {
 		name string
 
@@ -1866,6 +1996,39 @@ func TestRenewAgent(t *testing.T) {
 			},
 			expectCode: codes.InvalidArgument,
 			expectMsg:  fmt.Sprintf("failed to parse CSR: %v", malformedError),
+		},
+		{
+			name:        "invalid CSR signature",
+			createNode:  cloneAttestedNode(defaultNode),
+			failSigning: true,
+			expectLogs: []spiretest.LogEntry{
+				renewingMessage,
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid argument: failed to verify CSR signature",
+					Data: logrus.Fields{
+						logrus.ErrorKey: invalidSignatureError.Error(),
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:        "error",
+						telemetry.Type:          "audit",
+						telemetry.Csr:           invalidSignatureCSRHash,
+						telemetry.StatusCode:    "InvalidArgument",
+						telemetry.StatusMessage: fmt.Sprintf("failed to verify CSR signature: %v", invalidSignatureError),
+					},
+				},
+			},
+			req: &agentv1.RenewAgentRequest{
+				Params: &agentv1.AgentX509SVIDParams{
+					Csr: invalidSignatureCSR,
+				},
+			},
+			expectCode: codes.InvalidArgument,
+			expectMsg:  fmt.Sprintf("failed to verify CSR signature: %v", invalidSignatureError),
 		},
 		{
 			name:       "request has nil param",
@@ -2404,9 +2567,9 @@ func TestCascadeDeleteJoinTokenAliasEntry(t *testing.T) {
 	require.NoError(t, err)
 
 	// The alias entry is cascade-deleted...
-	deleted, err := test.ds.FetchRegistrationEntry(ctx, aliasEntryID)
+	entries, err := test.ds.FetchRegistrationEntries(ctx, []string{aliasEntryID})
 	require.NoError(t, err)
-	require.Nil(t, deleted)
+	require.Nil(t, entries[aliasEntryID])
 
 	// ...and a registration entry event is emitted for it.
 	events, err := test.ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{
@@ -2420,6 +2583,13 @@ func TestCascadeDeleteJoinTokenAliasEntry(t *testing.T) {
 func TestAttestAgent(t *testing.T) {
 	testCsr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, testKey)
 	require.NoError(t, err)
+
+	invalidSignatureCSR := append([]byte(nil), testCsr...)
+	invalidSignatureCSR[len(invalidSignatureCSR)-1] ^= 0xff
+	parsedCSR, err := x509.ParseCertificateRequest(invalidSignatureCSR)
+	require.NoError(t, err)
+	invalidSignatureError := parsedCSR.CheckSignature()
+	require.Error(t, invalidSignatureError)
 
 	_, expectedCsrErr := x509.ParseCertificateRequest([]byte("not a csr"))
 	require.Error(t, expectedCsrErr)
@@ -2436,6 +2606,9 @@ func TestAttestAgent(t *testing.T) {
 		expectLogs        []spiretest.LogEntry
 		rateLimiterErr    error
 		dsError           []error
+		failSigning       bool
+
+		allowNonconformingAgentIDs bool
 	}{
 		{
 			name:       "empty request",
@@ -3010,6 +3183,36 @@ func TestAttestAgent(t *testing.T) {
 		},
 
 		{
+			name:        "invalid CSR signature",
+			request:     getAttestAgentRequest("test_type", []byte("payload_with_result"), invalidSignatureCSR),
+			failSigning: true,
+			expectCode:  codes.InvalidArgument,
+			expectMsg:   fmt.Sprintf("failed to verify CSR signature: %v", invalidSignatureError),
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid argument: failed to verify CSR signature",
+					Data: logrus.Fields{
+						telemetry.NodeAttestorType: "test_type",
+						logrus.ErrorKey:            invalidSignatureError.Error(),
+						telemetry.AgentID:          spiffeid.RequireFromPath(td, "/spire/agent/test_type/id_with_result").String(),
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:           "error",
+						telemetry.Type:             "audit",
+						telemetry.StatusCode:       "InvalidArgument",
+						telemetry.StatusMessage:    fmt.Sprintf("failed to verify CSR signature: %v", invalidSignatureError),
+						telemetry.AgentID:          "spiffe://example.org/spire/agent/test_type/id_with_result",
+						telemetry.NodeAttestorType: "test_type",
+					},
+				},
+			},
+		},
+		{
 			name:       "ds: fails to fetch join token",
 			request:    getAttestAgentRequest("join_token", []byte("test_token"), testCsr),
 			expectCode: codes.Internal,
@@ -3245,11 +3448,41 @@ func TestAttestAgent(t *testing.T) {
 		{
 			name:       "nodeattestor returns ID outside of its namespace",
 			request:    getAttestAgentRequest("test_type", []byte("payload_return_id_outside_namespace"), testCsr),
-			expectedID: spiffeid.RequireFromPath(td, "/id_outside_namespace"),
+			expectCode: codes.Internal,
+			expectMsg:  "node attestor produced an invalid agent ID; set the allow_nonconforming_agent_ids experimental setting to allow it",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Node attestor produced an invalid agent ID; set the allow_nonconforming_agent_ids experimental setting to allow it",
+					Data: logrus.Fields{
+						telemetry.NodeAttestorType: "test_type",
+						telemetry.AgentID:          spiffeid.RequireFromPath(td, "/id_outside_namespace").String(),
+						logrus.ErrorKey:            `"spiffe://example.org/id_outside_namespace" is not in the agent namespace for attestor "test_type"`,
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:           "error",
+						telemetry.Type:             "audit",
+						telemetry.StatusCode:       "Internal",
+						telemetry.StatusMessage:    `node attestor produced an invalid agent ID; set the allow_nonconforming_agent_ids experimental setting to allow it: "spiffe://example.org/id_outside_namespace" is not in the agent namespace for attestor "test_type"`,
+						telemetry.AgentID:          "spiffe://example.org/id_outside_namespace",
+						telemetry.NodeAttestorType: "test_type",
+					},
+				},
+			},
+		},
+		{
+			name:                       "nodeattestor returns ID outside of its namespace with nonconforming IDs allowed",
+			request:                    getAttestAgentRequest("test_type", []byte("payload_return_id_outside_namespace"), testCsr),
+			allowNonconformingAgentIDs: true,
+			expectedID:                 spiffeid.RequireFromPath(td, "/id_outside_namespace"),
 			expectLogs: []spiretest.LogEntry{
 				{
 					Level:   logrus.WarnLevel,
-					Message: "The node attestor produced an invalid agent ID; future releases will enforce that agent IDs are within the reserved agent namesepace for the node attestor",
+					Message: "The node attestor produced an invalid agent ID; allowed by the allow_nonconforming_agent_ids experimental setting",
 					Data: logrus.Fields{
 						telemetry.NodeAttestorType: "test_type",
 						telemetry.AgentID:          spiffeid.RequireFromPath(td, "/id_outside_namespace").String(),
@@ -3313,7 +3546,9 @@ func TestAttestAgent(t *testing.T) {
 		for _, agentSpiffeIdAsSelector := range []bool{false, true} {
 			t.Run(tt.name, func(t *testing.T) {
 				// setup
-				test := setupServiceTest(t, 0, agentSpiffeIdAsSelector)
+				test := setupServiceTest(t, 0, agentSpiffeIdAsSelector, func(c *agent.Config) {
+					c.AllowNonconformingAgentIDs = tt.allowNonconformingAgentIDs
+				})
 				defer func() {
 					// Since this is a bidirectional streaming API, it's possible
 					// that the server is still emitting auditing logs even though
@@ -3338,6 +3573,9 @@ func TestAttestAgent(t *testing.T) {
 				test.setupAttestor(t)
 				test.setupJoinTokens(ctx, t)
 				test.setupNodes(ctx, t)
+				if tt.failSigning {
+					test.ca.SetX509CA(nil)
+				}
 
 				test.rateLimiter.count = 1
 				test.rateLimiter.err = tt.rateLimiterErr
@@ -3399,7 +3637,7 @@ func (s *serviceTest) Cleanup() {
 	}
 }
 
-func setupServiceTest(t *testing.T, agentSVIDTTL time.Duration, agentSpiffeIdAsSelector bool) *serviceTest {
+func setupServiceTest(t *testing.T, agentSVIDTTL time.Duration, agentSpiffeIdAsSelector bool, opts ...func(*agent.Config)) *serviceTest {
 	ca := fakeserverca.New(t, td, &fakeserverca.Options{
 		AgentSVIDTTL: agentSVIDTTL,
 	})
@@ -3407,14 +3645,18 @@ func setupServiceTest(t *testing.T, agentSVIDTTL time.Duration, agentSpiffeIdAsS
 	cat := fakeservercatalog.New()
 	clk := clock.NewMock(t)
 
-	service := agent.New(agent.Config{
+	config := agent.Config{
 		ServerCA:                ca,
 		DataStore:               ds,
 		TrustDomain:             td,
 		Clock:                   clk,
 		Catalog:                 cat,
 		AgentSpiffeIdAsSelector: agentSpiffeIdAsSelector,
-	})
+	}
+	for _, opt := range opts {
+		opt(&config)
+	}
+	service := agent.New(config)
 
 	log, logHook := test.NewNullLogger()
 	log.Level = logrus.DebugLevel
@@ -3443,7 +3685,7 @@ func setupServiceTest(t *testing.T, agentSVIDTTL time.Duration, agentSpiffeIdAsS
 		agent.RegisterService(s, service)
 	},
 		grpctest.OverrideContext(overrideContext),
-		grpctest.Middleware(middleware.WithAuditLog(false)),
+		grpctest.Middleware(middleware.WithAuditLog(false, false)),
 	)
 
 	conn := server.NewGRPCClient(t)
@@ -3578,7 +3820,7 @@ func (s *serviceTest) assertAgentWasStored(t *testing.T, expectedID string, expe
 	}
 
 	require.ElementsMatch(t, eSelectors, agentSelectors)
-	require.Equal(t, attestedAgent.AgentVersion, expectedVersion)
+	require.Equal(t, expectedVersion, attestedAgent.AgentVersion)
 }
 
 type fakeRateLimiter struct {

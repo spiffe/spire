@@ -1,0 +1,12 @@
+#!/bin/bash
+
+source ./switch-lib
+
+conn="dbname=postgres user=postgres password=password host=postgres sslmode=disable"
+for order in "sql sql_v2 sql" "sql_v2 sql sql_v2"; do
+    docker-up postgres
+    wait-for-database postgres "pg_isready -h localhost -U postgres"
+    # shellcheck disable=SC2086
+    run-switch postgres "${conn}" ${order}
+    docker compose rm -sf postgres
+done

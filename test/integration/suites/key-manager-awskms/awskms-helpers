@@ -1,0 +1,90 @@
+#!/bin/bash
+
+source "${ROOTDIR}/setup/aws-emulator/helpers"
+
+# Prints the sorted SPIRE key IDs that the given server has an alias for. The
+# alias name is alias/SPIRE_SERVER/<trust domain>/<server ID>/<SPIRE key ID>.
+alias-key-ids() {
+    local server_id=$1
+    aws-cli kms list-aliases --output json \
+        | jq -r --arg id "/${server_id}/" \
+            '.Aliases[].AliasName | select(contains($id)) | split("/") | last' \
+        | sort
+}
+
+# Prints the sorted SPIRE key IDs of the keys that tag-based discovery finds
+# for the given trust domain and server ID.
+tagged-key-ids() {
+    local trust_domain=$1
+    local server_id=$2
+    aws-cli resourcegroupstaggingapi get-resources \
+        --resource-type-filters kms:key \
+        --tag-filters \
+            "Key=spire-server-td,Values=${trust_domain}" \
+            "Key=spire-server-id,Values=${server_id}" \
+            "Key=spire-active,Values=true" \
+        --output json \
+        | jq -r '.ResourceTagMappingList[].Tags[] | select(.Key == "spire-key-id") | .Value' \
+        | sort
+}
+
+# Prints how many KMS keys are tagged with the given trust domain.
+count-keys-for-trust-domain() {
+    local trust_domain=$1
+    aws-cli resourcegroupstaggingapi get-resources \
+        --resource-type-filters kms:key \
+        --tag-filters "Key=spire-server-td,Values=${trust_domain}" \
+        --output json \
+        | jq '.ResourceTagMappingList | length'
+}
+
+fetch-bundle() {
+    local server=$1
+    docker compose exec -T "${server}" \
+        /opt/spire/bin/spire-server bundle show -format spiffe \
+        | jq -S '.keys |= sort_by(tostring)'
+}
+
+# Mints an X509-SVID and a JWT-SVID, which makes the server sign with the X509
+# CA key and the JWT signing key held in KMS. The X509-SVID is verified against
+# the trust bundle to make sure that the signature produced by KMS is valid.
+# The signature of the JWT-SVID is not verified: the server does not verify it
+# after signing, so the JWT-SVID only shows that KMS signs with the key.
+check-signing() {
+    local server=$1
+    local trust_domain=$2
+    local out="mint-${server}"
+
+    log-info "minting an X509-SVID on ${server}..."
+    docker compose exec -T "${server}" \
+        /opt/spire/bin/spire-server x509 mint \
+        -spiffeID "spiffe://${trust_domain}/workload" -output json > "${out}.json" \
+        || fail-now "failed to mint an X509-SVID on ${server}"
+
+    der-certs-to-pem '.x509_svid[]' "${out}.json" > "${out}-svid.pem"
+    der-certs-to-pem '.root_cas[]' "${out}.json" > "${out}-bundle.pem"
+    openssl verify -CAfile "${out}-bundle.pem" -untrusted "${out}-svid.pem" "${out}-svid.pem" \
+        || fail-now "the X509-SVID minted on ${server} does not verify against the bundle"
+
+    log-info "minting a JWT-SVID on ${server}..."
+    docker compose exec -T "${server}" \
+        /opt/spire/bin/spire-server jwt mint \
+        -spiffeID "spiffe://${trust_domain}/workload" -audience test > /dev/null \
+        || fail-now "failed to mint a JWT-SVID on ${server}"
+}
+
+# Prepares and activates a new X509 authority, which makes the key manager
+# generate a key for the X509 CA slot that is not in use.
+rotate-x509-authority() {
+    local server=$1
+
+    local prepared
+    prepared=$(docker compose exec -T "${server}" \
+        /opt/spire/bin/spire-server localauthority x509 prepare -output json \
+        | jq -r .prepared_authority.authority_id) || fail-now "failed to prepare an X509 authority on ${server}"
+
+    docker compose exec -T "${server}" \
+        /opt/spire/bin/spire-server localauthority x509 activate \
+        -authorityID "${prepared}" || fail-now "failed to activate X509 authority ${prepared} on ${server}"
+    log-info "activated X509 authority ${prepared} on ${server}"
+}

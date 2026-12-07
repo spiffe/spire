@@ -255,6 +255,10 @@ MC2hK9d8Z5ENZc9lFW48vObdcHcHdHvAaA8z2GM02pDkTt5pgUvRHlsf
 			},
 		},
 	}
+
+	userAgentVersionTypeNoVersion = &core_v3.Node_UserAgentBuildVersion{
+		UserAgentBuildVersion: &core_v3.BuildVersion{},
+	}
 )
 
 func TestStreamSecrets(t *testing.T) {
@@ -276,6 +280,19 @@ func TestStreamSecrets(t *testing.T) {
 			expectSecrets: []*tls_v3.Secret{
 				tdValidationContext,
 				fedValidationContext,
+				workloadTLSCertificate1,
+			},
+		},
+		{
+			name: "All Secrets: build version without version",
+			req: &discovery_v3.DiscoveryRequest{
+				Node: &core_v3.Node{
+					UserAgentVersionType: userAgentVersionTypeNoVersion,
+				},
+			},
+			expectSecrets: []*tls_v3.Secret{
+				tdValidationContextSpiffeValidator,
+				fedValidationContextSpiffeValidator,
 				workloadTLSCertificate1,
 			},
 		},
@@ -853,7 +870,7 @@ func TestStreamSecretsBadNonce(t *testing.T) {
 	requireSecrets(t, resp, workloadTLSCertificate2)
 }
 
-func TestStreamSecretsErrInSubscribeToCacheChanges(t *testing.T) {
+func TestStreamSecretsErrInSubscribeToX509CacheChanges(t *testing.T) {
 	test := setupErrTest(t)
 	defer test.server.Stop()
 
@@ -888,6 +905,20 @@ func TestFetchSecrets(t *testing.T) {
 			expectSecrets: []*tls_v3.Secret{
 				tdValidationContext,
 				fedValidationContext,
+				workloadTLSCertificate1,
+			},
+		},
+		{
+			name: "Fetch all secrets: build version without version",
+			req: &discovery_v3.DiscoveryRequest{
+				TypeUrl: "TYPEURL",
+				Node: &core_v3.Node{
+					UserAgentVersionType: userAgentVersionTypeNoVersion,
+				},
+			},
+			expectSecrets: []*tls_v3.Secret{
+				tdValidationContextSpiffeValidator,
+				fedValidationContextSpiffeValidator,
 				workloadTLSCertificate1,
 			},
 		},
@@ -1248,7 +1279,6 @@ func TestStreamSecretsRateLimit(t *testing.T) {
 	// Second stream open exhausts the limit.
 	stream2, err := test.handler.StreamSecrets(context.Background())
 	require.NoError(t, err)
-	require.NoError(t, stream2.Send(&discovery_v3.DiscoveryRequest{}))
 	_, err = stream2.Recv()
 	require.Error(t, err)
 	spiretest.RequireGRPCStatusContains(t, err, codes.Unavailable, "rate limit exceeded")
@@ -1446,7 +1476,7 @@ func NewFakeManager(t *testing.T) *FakeManager {
 	}
 }
 
-func (m *FakeManager) SubscribeToCacheChanges(_ context.Context, selectors cache.Selectors) (cache.Subscriber[cache.X509WorkloadUpdate], error) {
+func (m *FakeManager) SubscribeToX509CacheChanges(_ context.Context, selectors cache.Selectors) (cache.Subscriber[cache.X509WorkloadUpdate], error) {
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -1522,8 +1552,6 @@ func (c FakeCreds) ServerHandshake(conn net.Conn) (net.Conn, credentials.AuthInf
 func (c FakeCreds) Info() credentials.ProtocolInfo {
 	return credentials.ProtocolInfo{
 		SecurityProtocol: "fixed",
-		SecurityVersion:  "0.1",
-		ServerName:       "sds-handler-test",
 	}
 }
 

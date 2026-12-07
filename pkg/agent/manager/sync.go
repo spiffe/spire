@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/manager/cache"
 	"github.com/spiffe/spire/pkg/agent/workloadkey"
 	"github.com/spiffe/spire/pkg/common/bundleutil"
+	"github.com/spiffe/spire/pkg/common/rotationutil"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	telemetry_agent "github.com/spiffe/spire/pkg/common/telemetry/agent"
 	"github.com/spiffe/spire/pkg/common/util"
@@ -49,9 +51,17 @@ type x509SVIDCache interface {
 	GetStaleEntries() []*cache.StaleEntry
 }
 
-func (m *manager) syncSVIDs(ctx context.Context) (err error) {
+func (m *manager) syncX509SVIDs(ctx context.Context) error {
 	m.x509Cache.SyncSVIDsWithSubscribers()
-	return m.updateX509SVIDs(ctx, m.c.Log.WithField(telemetry.CacheType, "workload"), m.x509Cache)
+	return m.updateX509SVIDs(ctx, m.c.Log.WithField(telemetry.CacheType, telemetry_agent.CacheTypeWorkload), m.x509Cache)
+}
+
+func (m *manager) syncWITSVIDs(ctx context.Context) error {
+	if m.witCache == nil {
+		return ErrWITSVIDsDisabled
+	}
+	m.witCache.SyncSVIDsWithSubscribers()
+	return m.updateWITSVIDs(ctx, m.c.Log.WithField(telemetry.CacheType, telemetry_agent.CacheTypeWorkload).WithField(telemetry.SVIDType, telemetry_agent.SVIDTypeWIT))
 }
 
 // processTaintedAuthorities verifies if a new authority is tainted and forces rotation in all caches if required.
@@ -99,7 +109,7 @@ func (m *manager) processTaintedAuthorities(ctx context.Context, bundle *spiffeb
 }
 
 // synchronize fetches the authorized entries from the server, updates the
-// cache, and fetches missing/expiring SVIDs.
+// caches, and fetches missing/expiring X509-SVIDs.
 func (m *manager) synchronize(ctx context.Context) (err error) {
 	cacheUpdate, storeUpdate, tainted, err := m.fetchEntries(ctx)
 	if err != nil {
@@ -114,15 +124,15 @@ func (m *manager) synchronize(ctx context.Context) (err error) {
 	m.bundleCache.Update(cacheUpdate.Bundles)
 
 	// Process all tainted authorities. The bundle is shared between both caches using regular cache data.
-	if err := m.processTaintedAuthorities(ctx, cacheUpdate.Bundles[m.c.TrustDomain], tainted); err != nil {
-		return err
+	var errs []error
+	errs = append(errs, m.processTaintedAuthorities(ctx, cacheUpdate.Bundles[m.c.TrustDomain], tainted))
+	errs = append(errs, m.updateX509SVIDCache(ctx, cacheUpdate, m.c.Log.WithField(telemetry.CacheType, telemetry_agent.CacheTypeWorkload), "", m.x509Cache))
+	errs = append(errs, m.updateX509SVIDCache(ctx, storeUpdate, m.c.Log.WithField(telemetry.CacheType, telemetry_agent.CacheTypeSVIDStore), telemetry_agent.CacheTypeSVIDStore, m.svidStoreCache))
+	if m.witCache != nil {
+		m.updateWITSVIDCacheEntries(cacheUpdate, m.c.Log.WithField(telemetry.CacheType, telemetry_agent.CacheTypeWorkload).WithField(telemetry.SVIDType, telemetry_agent.SVIDTypeWIT))
 	}
 
-	if err := m.updateX509SVIDCache(ctx, cacheUpdate, m.c.Log.WithField(telemetry.CacheType, telemetry_agent.CacheTypeWorkload), "", m.x509Cache); err != nil {
-		return err
-	}
-
-	if err := m.updateX509SVIDCache(ctx, storeUpdate, m.c.Log.WithField(telemetry.CacheType, telemetry_agent.CacheTypeSVIDStore), telemetry_agent.CacheTypeSVIDStore, m.svidStoreCache); err != nil {
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
 
@@ -138,6 +148,9 @@ func (m *manager) updateX509SVIDCache(ctx context.Context, update *cache.UpdateE
 	// the values in `update` now belong to the cache. DO NOT MODIFY.
 	var expiring int
 	var outdated int
+	// Serialize with in-flight signings so an SVID minted for a previous
+	// entry revision cannot be stored after the entry is updated.
+	m.updateSVIDMu.Lock()
 	c.UpdateEntries(update, func(existingEntry, newEntry *common.RegistrationEntry, svid *cache.X509SVID) bool {
 		switch {
 		case svid == nil:
@@ -160,14 +173,15 @@ func (m *manager) updateX509SVIDCache(ctx context.Context, update *cache.UpdateE
 
 		return true
 	})
+	m.updateSVIDMu.Unlock()
 
 	// TODO: this values are not real, we may remove
 	if expiring > 0 {
-		telemetry_agent.AddCacheManagerExpiredSVIDsSample(m.c.Metrics, cacheType, float32(expiring))
+		telemetry_agent.AddCacheManagerExpiredSVIDsSample(m.c.Metrics, cacheType, telemetry_agent.SVIDTypeX509, float32(expiring))
 		log.WithField(telemetry.ExpiringSVIDs, expiring).Debug("Updating expiring SVIDs in cache")
 	}
 	if outdated > 0 {
-		telemetry_agent.AddCacheManagerOutdatedSVIDsSample(m.c.Metrics, cacheType, float32(outdated))
+		telemetry_agent.AddCacheManagerOutdatedSVIDsSample(m.c.Metrics, cacheType, telemetry_agent.SVIDTypeX509, float32(outdated))
 		log.WithField(telemetry.OutdatedSVIDs, outdated).Debug("Updating SVIDs with outdated attributes in cache")
 	}
 
@@ -210,6 +224,117 @@ func (m *manager) updateX509SVIDs(ctx context.Context, log logrus.FieldLogger, c
 	return nil
 }
 
+func (m *manager) updateWITSVIDCacheEntries(update *cache.UpdateEntries, log logrus.FieldLogger) {
+	// the values in `update` now belong to the cache. DO NOT MODIFY.
+	var expiring int
+	// See updateX509SVIDCache.
+	m.updateSVIDMu.Lock()
+	m.witCache.UpdateEntries(update, func(_, newEntry *common.RegistrationEntry, svid *cache.WITSVID) bool {
+		switch {
+		case svid == nil:
+			// no SVID
+		case rotationutil.WITSVIDExpiresSoon(svid.IssuedAt, svid.ExpiresOn, m.c.Clk.Now()):
+			expiring++
+		default:
+			// SVID is good
+			return false
+		}
+
+		return true
+	})
+	m.updateSVIDMu.Unlock()
+
+	if expiring > 0 {
+		telemetry_agent.AddCacheManagerExpiredSVIDsSample(m.c.Metrics, telemetry_agent.CacheTypeWorkload, telemetry_agent.SVIDTypeWIT, float32(expiring))
+		log.WithField(telemetry.ExpiringSVIDs, expiring).Debug("Updating expiring SVIDs in cache")
+	}
+}
+
+func (m *manager) updateWITSVIDs(ctx context.Context, log logrus.FieldLogger) error {
+	m.updateSVIDMu.Lock()
+	defer m.updateSVIDMu.Unlock()
+
+	staleEntries := m.witCache.GetStaleEntries()
+	if len(staleEntries) == 0 {
+		return nil
+	}
+
+	sizeLimit := m.witSizeLimitedBackoff.NextBackOff()
+	log.WithFields(logrus.Fields{
+		telemetry.Count: len(staleEntries),
+		telemetry.Limit: sizeLimit,
+	}).Debug("Renewing stale entries")
+
+	if len(staleEntries) > sizeLimit {
+		staleEntries = staleEntries[:sizeLimit]
+	}
+
+	svids, err := m.fetchWITSVIDs(ctx, staleEntries)
+	if err != nil {
+		return err
+	}
+	// the values in `svids` now belong to the cache. DO NOT MODIFY.
+	m.witCache.UpdateWITSVIDs(svids)
+	return nil
+}
+
+func (m *manager) fetchWITSVIDs(ctx context.Context, staleEntries []*cache.StaleEntry) (_ map[string]*cache.WITSVID, err error) {
+	counter := telemetry_agent.StartManagerFetchSVIDsUpdatesCall(m.c.Metrics)
+	defer counter.Done(&err)
+
+	signingAlgorithm, err := m.c.WorkloadKeyType.SigningAlgorithm()
+	if err != nil {
+		return nil, err
+	}
+
+	privateKeys := make(map[string]crypto.Signer, len(staleEntries))
+	publicKeys := make(map[string]crypto.PublicKey, len(staleEntries))
+	for _, staleEntry := range staleEntries {
+		entry := staleEntry.Entry
+		log := m.c.Log.WithFields(logrus.Fields{
+			telemetry.SPIFFEID:       entry.SpiffeId,
+			telemetry.RegistrationID: entry.EntryId,
+		})
+		if staleEntry.SVIDExpiresAt.IsZero() {
+			log.Info("Creating WIT-SVID")
+		} else {
+			log.WithField(telemetry.ExpiresAt, staleEntry.SVIDExpiresAt.Format(time.RFC3339)).Info("Renewing WIT-SVID")
+		}
+
+		privateKey, err := m.c.WorkloadKeyType.GenerateSigner()
+		if err != nil {
+			return nil, err
+		}
+		privateKeys[entry.EntryId] = privateKey
+		publicKeys[entry.EntryId] = privateKey.Public()
+	}
+
+	svidsOut, err := m.client.NewWITSVIDs(ctx, publicKeys, signingAlgorithm)
+	if err != nil {
+		// Reduce the batch size for the next invocation
+		m.witSizeLimitedBackoff.Failure()
+		return nil, err
+	}
+	m.witSizeLimitedBackoff.Success()
+
+	byEntryID := make(map[string]*cache.WITSVID, len(svidsOut))
+	for entryID, svid := range svidsOut {
+		privateKey, ok := privateKeys[entryID]
+		if !ok {
+			continue
+		}
+
+		byEntryID[entryID] = &cache.WITSVID{
+			Token:      svid.Token,
+			PrivateKey: privateKey,
+			IssuedAt:   svid.IssuedAt,
+			ExpiresOn:  svid.ExpiresAt,
+		}
+	}
+
+	return byEntryID, nil
+}
+
 func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[string]*cache.X509SVID, err error) {
 	// Put all the CSRs in an array to make just one call with all the CSRs.
 	counter := telemetry_agent.StartManagerFetchSVIDsUpdatesCall(m.c.Metrics)
@@ -222,6 +347,7 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 
 	csrsIn := make(map[string][]byte)
 
+	expectedEntries := make(map[string]csrRequest, len(csrs))
 	privateKeys := make(map[string]crypto.Signer, len(csrs))
 	for _, csr := range csrs {
 		log := m.c.Log.WithFields(logrus.Fields{
@@ -252,6 +378,7 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 		if err != nil {
 			return nil, err
 		}
+		expectedEntries[csr.EntryID] = csr
 		privateKeys[csr.EntryID] = privateKey
 		csrsIn[csr.EntryID] = csrBytes
 	}
@@ -273,11 +400,34 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 		if err != nil {
 			return nil, err
 		}
+		if len(chain) == 0 {
+			m.c.Log.WithField(telemetry.RegistrationID, entryID).Warn("Received empty X509-SVID certificate chain; skipping cache update")
+			continue
+		}
+
+		expected := expectedEntries[entryID]
+		var signedSPIFFEID string
+		if len(chain[0].URIs) == 1 {
+			signedSPIFFEID = chain[0].URIs[0].String()
+		}
+		// Another server instance may not have synced the latest entry update yet
+		// when signing the SVID; reject mismatched SVIDs so we do not cache an SVID
+		// signed for a stale entry under the updated entry record. Only the
+		// SPIFFE ID is compared: DNS names may be altered by credential
+		// composer plugins, so they cannot be validated against the entry here.
+		if len(chain[0].URIs) != 1 || signedSPIFFEID != expected.SpiffeID {
+			m.c.Log.WithFields(logrus.Fields{
+				telemetry.RegistrationID: entryID,
+				telemetry.SPIFFEID:       expected.SpiffeID,
+				"signed_spiffe_id":       signedSPIFFEID,
+			}).Warn("Signed X509-SVID does not match expected registration entry; skipping cache update")
+			continue
+		}
 
 		svidLifetime := chain[0].NotAfter.Sub(chain[0].NotBefore)
 		if m.c.RotationStrategy.ShouldFallbackX509DefaultRotation(svidLifetime) {
 			log := m.c.Log.WithFields(logrus.Fields{
-				"spiffe_id": chain[0].URIs[0].String(),
+				"spiffe_id": signedSPIFFEID,
 				"entry_id":  entryID,
 			})
 			log.Warn("X509 SVID lifetime isn't long enough to guarantee the availability_target, falling back to the default rotation strategy")
@@ -299,22 +449,14 @@ func (m *manager) fetchEntries(ctx context.Context) (_ *cache.UpdateEntries, _ *
 	counter := telemetry_agent.StartManagerFetchEntriesUpdatesCall(m.c.Metrics)
 	defer counter.Done(&err)
 
-	var update *client.Update
-	if m.c.UseSyncAuthorizedEntries {
-		stats, err := m.client.SyncUpdates(ctx, m.syncedEntries, m.syncedBundles)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		telemetry_agent.SetSyncStats(m.c.Metrics, stats)
-		update = &client.Update{
-			Entries: m.syncedEntries,
-			Bundles: m.syncedBundles,
-		}
-	} else {
-		update, err = m.client.FetchUpdates(ctx)
-		if err != nil {
-			return nil, nil, nil, err
-		}
+	stats, err := m.client.SyncUpdates(ctx, m.syncedEntries, m.syncedBundles)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	telemetry_agent.SetSyncStats(m.c.Metrics, stats)
+	update := &client.Update{
+		Entries: m.syncedEntries,
+		Bundles: m.syncedBundles,
 	}
 
 	bundles, err := parseBundles(update.Bundles)
@@ -356,15 +498,15 @@ func (m *manager) fetchEntries(ctx context.Context) (_ *cache.UpdateEntries, _ *
 	}
 
 	return &cache.UpdateEntries{
-			Bundles:             bundles,
-			RegistrationEntries: cacheEntries,
-		}, &cache.UpdateEntries{
-			Bundles:             bundles,
-			RegistrationEntries: storeEntries,
-		}, &taintedAuthorities{
-			X509: taintedX509Authorities,
-			JWT:  taintedJWTAuthorities,
-		}, nil
+		Bundles:             bundles,
+		RegistrationEntries: cacheEntries,
+	}, &cache.UpdateEntries{
+		Bundles:             bundles,
+		RegistrationEntries: storeEntries,
+	}, &taintedAuthorities{
+		X509: taintedX509Authorities,
+		JWT:  taintedJWTAuthorities,
+	}, nil
 }
 
 func newCSR(spiffeID spiffeid.ID, keyType workloadkey.KeyType) (crypto.Signer, []byte, error) {

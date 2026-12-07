@@ -11,12 +11,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager/types"
 	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/hcl"
 	svidstorev1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/agent/svidstore/v1"
 	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"github.com/spiffe/spire/pkg/agent/plugin/svidstore"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/pluginconf"
+	"github.com/spiffe/spire/pkg/common/plugindecode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -49,14 +49,14 @@ func newPlugin(newClient func(ctx context.Context, secretAccessKey, accessKeyID,
 }
 
 type Configuration struct {
-	AccessKeyID     string `hcl:"access_key_id" json:"access_key_id"`
-	SecretAccessKey string `hcl:"secret_access_key" json:"secret_access_key"`
-	Region          string `hcl:"region" json:"region"`
+	AccessKeyID     string `hcl:"access_key_id" json:"access_key_id" yaml:"access_key_id"`
+	SecretAccessKey string `hcl:"secret_access_key" json:"secret_access_key" yaml:"secret_access_key"`
+	Region          string `hcl:"region" json:"region" yaml:"region"`
 }
 
-func (p *SecretsManagerPlugin) buildConfig(coreConfig catalog.CoreConfig, hclText string, status *pluginconf.Status) *Configuration {
+func (p *SecretsManagerPlugin) buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.ConfigFormat, status *pluginconf.Status) *Configuration {
 	newConfig := &Configuration{}
-	if err := hcl.Decode(newConfig, hclText); err != nil {
+	if err := plugindecode.DecodeConfig(text, format, newConfig); err != nil {
 		status.ReportErrorf("unable to decode configuration: %v", err)
 		return nil
 	}
@@ -149,8 +149,7 @@ func (p *SecretsManagerPlugin) PutX509SVID(ctx context.Context, req *svidstorev1
 		SecretId: aws.String(secretID),
 	})
 	if err != nil {
-		var resourceNorFoundErr *types.ResourceNotFoundException
-		if errors.As(err, &resourceNorFoundErr) {
+		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
 			// Secret not found, creating one with provided `name`
 			resp, err := createSecret(ctx, p.smClient, secretBinary, opt)
 			if err != nil {
@@ -209,8 +208,7 @@ func (p *SecretsManagerPlugin) DeleteX509SVID(ctx context.Context, req *svidstor
 		SecretId: aws.String(secretID),
 	})
 	if err != nil {
-		var resourceNotFoundErr *types.ResourceNotFoundException
-		if errors.As(err, &resourceNotFoundErr) {
+		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
 			p.log.With("secret_id", secretID).Warn("Secret not found")
 			return &svidstorev1.DeleteX509SVIDResponse{}, nil
 		}

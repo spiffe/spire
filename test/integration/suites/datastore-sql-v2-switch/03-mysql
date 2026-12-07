@@ -1,0 +1,12 @@
+#!/bin/bash
+
+source ./switch-lib
+
+conn="spire:test@tcp(mysql:3306)/spire?parseTime=true"
+for order in "sql sql_v2 sql" "sql_v2 sql sql_v2"; do
+    docker-up mysql
+    wait-for-database mysql "mysql -h 127.0.0.1 -uspire -ptest -e 'SELECT 1' spire"
+    # shellcheck disable=SC2086
+    run-switch mysql "${conn}" ${order}
+    docker compose rm -sf mysql
+done

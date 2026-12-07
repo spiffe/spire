@@ -1,0 +1,36 @@
+#!/bin/bash
+
+source ./awskms-helpers
+
+SERVER=spire-server-legacy
+TRUST_DOMAIN=legacy.test
+SERVER_ID=legacy-server
+
+# The first rotation generates a key for the unused slot B, which gets a new
+# alias.
+rotate-x509-authority "${SERVER}"
+check-log-line "${SERVER}" "Alias created.*x509-CA-B"
+check-signing "${SERVER}" "${TRUST_DOMAIN}"
+assert-equal "JWT-Signer-A x509-CA-A x509-CA-B" "$(alias-key-ids "${SERVER_ID}" | xargs)" "aliases of ${SERVER}"
+
+# The second rotation generates a new key for slot A. Its alias is updated to
+# point to the new key and the previous key is scheduled for deletion.
+rotate-x509-authority "${SERVER}"
+check-log-line "${SERVER}" "Alias updated.*x509-CA-A"
+check-log-line "${SERVER}" "Key deleted"
+check-signing "${SERVER}" "${TRUST_DOMAIN}"
+assert-equal "JWT-Signer-A x509-CA-A x509-CA-B" "$(alias-key-ids "${SERVER_ID}" | xargs)" "aliases of ${SERVER}"
+
+DELETED_KEY_ARN=$(docker compose logs "${SERVER}" \
+    | grep "Key deleted" | grep -o 'arn:aws:kms:[^ "]*' | head -n1)
+assert-equal "PendingDeletion" \
+    "$(aws-cli kms describe-key --key-id "${DELETED_KEY_ARN}" --query KeyMetadata.KeyState --output text)" \
+    "state of the rotated key ${DELETED_KEY_ARN}"
+
+# The rotated keys are found through their aliases after a restart.
+log-info "checking that the rotated keys are recovered after a restart..."
+BUNDLE=$(fetch-bundle "${SERVER}")
+docker-spire-server-restart "${SERVER}"
+check-log-line "${SERVER}" "Key loaded.*x509-CA-B"
+assert-equal "${BUNDLE}" "$(fetch-bundle "${SERVER}")" "bundle of ${SERVER} after rotation and restart"
+check-signing "${SERVER}" "${TRUST_DOMAIN}"
