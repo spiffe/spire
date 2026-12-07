@@ -59,6 +59,8 @@ Specifying the value of `agent_path_template` provides a way of customizing the 
 /{{ .PluginName }}/{{ .AccountID }}/{{ .Region }}/{{ .InstanceID }}
 ```
 
+The rendered template is appended to `/spire/agent`. It must start with `/{{ .PluginName }}/` so the agent ID stays under `/spire/agent/aws_iid/`; otherwise the server rejects the attestation unless the `allow_nonconforming_agent_ids` [experimental server setting](spire_server.md) is enabled.
+
 The following fields are available to the template:
 
 | Field          | Description                                                                                                  |
