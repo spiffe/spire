@@ -3,7 +3,6 @@
 package k8s
 
 import (
-	"context"
 	"errors"
 	"testing"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -31,21 +29,12 @@ func createOSConfig() *osConfig {
 }
 
 type fakeContainerHelper struct {
-	cIDs        map[int32]string
-	err         error
-	osSelectors []string
-	osError     error
+	cIDs map[int32]string
+	err  error
 }
 
 func (h *fakeContainerHelper) Configure(*HCLConfig, hclog.Logger) error {
 	return h.err
-}
-
-func (h *fakeContainerHelper) GetOSSelectors(context.Context, hclog.Logger, *corev1.ContainerStatus) ([]string, error) {
-	if h.osError != nil {
-		return nil, h.osError
-	}
-	return h.osSelectors, nil
 }
 
 func (h *fakeContainerHelper) GetPodUIDAndContainerID(pID int32, _ hclog.Logger) (types.UID, string, error) {
