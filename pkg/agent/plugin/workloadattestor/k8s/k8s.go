@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"sync"
@@ -57,15 +58,17 @@ func init() {
 }
 
 const (
-	pluginName                    = "k8s"
-	brokerImpersonationReviewVerb = "impersonate-via-spire"
-	defaultMaxPollAttempts        = 60
-	defaultPollRetryInterval      = time.Millisecond * 500
-	defaultSecureKubeletPort      = 10250
-	defaultKubeletCAPath          = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-	defaultTokenPath              = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint: gosec // false positive
-	defaultNodeNameEnv            = "MY_NODE_NAME"
-	defaultReloadInterval         = time.Minute
+	pluginName                           = "k8s"
+	brokerImpersonationReviewVerb        = "impersonate-via-spire"
+	defaultMaxPollAttempts               = 60
+	defaultPollRetryInterval             = time.Millisecond * 500
+	defaultSecureKubeletPort             = 10250
+	defaultKubeletCAPath                 = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	defaultTokenPath                     = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint: gosec // false positive
+	defaultNodeNameEnv                   = "MY_NODE_NAME"
+	defaultReloadInterval                = time.Minute
+	defaultAPIServerCacheRefreshInterval = 5 * time.Minute
+	minAPIServerCacheRefreshInterval     = time.Minute
 
 	workloadPIDReferenceTypeURL      = "type.googleapis.com/spiffe.broker.WorkloadPIDReference"
 	kubernetesObjectReferenceTypeURL = "type.googleapis.com/spiffe.broker.KubernetesObjectReference"
@@ -235,21 +238,27 @@ type k8sAPIServerHCLConfig struct {
 type k8sAPIServerCacheHCLConfig struct {
 	Enabled bool `hcl:"enabled" yaml:"enabled"`
 
+	// RestMapperRefreshInterval controls how often the REST mapper is refreshed
+	// for object-reference lookups. Refreshing picks up API version changes
+	// that would otherwise leave the cache pointing at a stale informer.
+	RestMapperRefreshInterval string `hcl:"rest_mapper_refresh_interval" yaml:"rest_mapper_refresh_interval"`
+
 	UnusedKeyPositions map[string][]hcltoken.Pos `hcl:",unusedKeyPositions" yaml:"-"`
 }
 
 // k8sConfig holds the configuration distilled from HCL
 type k8sConfig struct {
-	MaxPollAttempts           int
-	PollRetryInterval         time.Duration
-	DisableKubeletClient      bool
-	DisableContainerSelectors bool
-	EnableNamespaceLabels     bool
-	ContainerHelper           ContainerHelper
-	sigstoreConfig            *sigstore.Config
-	APIServerCacheEnabled     bool
-	Broker                    *k8sBrokerConfig
-	podListFetcherConfig      podListFetcherConfig
+	MaxPollAttempts               int
+	PollRetryInterval             time.Duration
+	DisableKubeletClient          bool
+	DisableContainerSelectors     bool
+	EnableNamespaceLabels         bool
+	ContainerHelper               ContainerHelper
+	sigstoreConfig                *sigstore.Config
+	APIServerCacheEnabled         bool
+	APIServerCacheRefreshInterval time.Duration
+	Broker                        *k8sBrokerConfig
+	podListFetcherConfig          podListFetcherConfig
 }
 
 func (p *Plugin) buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.ConfigFormat, status *pluginconf.Status) *k8sConfig {
@@ -262,6 +271,7 @@ func (p *Plugin) buildConfig(coreConfig catalog.CoreConfig, text string, format 
 
 	pluginconf.ReportUnusedKeys(status, newConfig.UnusedKeyPositions)
 	var apiServerCacheEnabled bool
+	var apiServerCacheRefreshInterval time.Duration
 	var brokerConfig *k8sBrokerConfig
 	if newConfig.Experimental != nil {
 		pluginconf.ReportUnusedKeys(status, newConfig.Experimental.UnusedKeyPositions)
@@ -270,9 +280,23 @@ func (p *Plugin) buildConfig(coreConfig catalog.CoreConfig, text string, format 
 			if newConfig.Experimental.APIServer.Cache != nil {
 				pluginconf.ReportUnusedKeys(status, newConfig.Experimental.APIServer.Cache.UnusedKeyPositions)
 				apiServerCacheEnabled = newConfig.Experimental.APIServer.Cache.Enabled
+				if newConfig.Experimental.APIServer.Cache.RestMapperRefreshInterval != "" {
+					parsed, parseErr := time.ParseDuration(newConfig.Experimental.APIServer.Cache.RestMapperRefreshInterval)
+					switch {
+					case parseErr != nil:
+						status.ReportErrorf("unable to parse REST mapper refresh interval: %v", parseErr)
+					case parsed < minAPIServerCacheRefreshInterval:
+						status.ReportErrorf("REST mapper refresh interval must be at least %s", minAPIServerCacheRefreshInterval)
+					default:
+						apiServerCacheRefreshInterval = parsed
+					}
+				}
 			}
 		}
 		brokerConfig = buildBrokerConfig("experimental.broker", newConfig.Experimental.Broker, status)
+	}
+	if apiServerCacheRefreshInterval <= 0 {
+		apiServerCacheRefreshInterval = defaultAPIServerCacheRefreshInterval
 	}
 	validateDisableKubeletClientConfig(newConfig, brokerConfig, status)
 
@@ -353,15 +377,16 @@ func (p *Plugin) buildConfig(coreConfig catalog.CoreConfig, text string, format 
 
 	// Return the plugin and pod list fetcher configuration.
 	return &k8sConfig{
-		MaxPollAttempts:           maxPollAttempts,
-		PollRetryInterval:         pollRetryInterval,
-		DisableKubeletClient:      newConfig.DisableKubeletClient,
-		DisableContainerSelectors: newConfig.DisableContainerSelectors,
-		EnableNamespaceLabels:     newConfig.EnableNamespaceLabels,
-		ContainerHelper:           containerHelper,
-		sigstoreConfig:            sigstoreConfig,
-		APIServerCacheEnabled:     apiServerCacheEnabled,
-		Broker:                    brokerConfig,
+		MaxPollAttempts:               maxPollAttempts,
+		PollRetryInterval:             pollRetryInterval,
+		DisableKubeletClient:          newConfig.DisableKubeletClient,
+		DisableContainerSelectors:     newConfig.DisableContainerSelectors,
+		EnableNamespaceLabels:         newConfig.EnableNamespaceLabels,
+		ContainerHelper:               containerHelper,
+		sigstoreConfig:                sigstoreConfig,
+		APIServerCacheEnabled:         apiServerCacheEnabled,
+		APIServerCacheRefreshInterval: apiServerCacheRefreshInterval,
+		Broker:                        brokerConfig,
 		podListFetcherConfig: podListFetcherConfig{
 			pollRetryInterval:          pollRetryInterval,
 			secure:                     secure,
@@ -512,6 +537,22 @@ type ContainerHelper interface {
 	GetPodUIDAndContainerID(pID int32, log hclog.Logger) (types.UID, string, error)
 }
 
+// kubeInformerRemover removes a cached informer. It is implemented by the
+// controller-runtime cache and kept narrow for testing.
+type kubeInformerRemover interface {
+	RemoveInformer(ctx context.Context, obj client.Object) error
+}
+
+// kubeInformerState tracks the informers created for one Kubernetes resource.
+// mu serializes informer transitions and the stale-read bookkeeping for the
+// resource. Cache reads happen outside the lock; a read that races with a
+// mapper refresh is retried and its informer is tracked for removal.
+type kubeInformerState struct {
+	mu         sync.Mutex
+	generation uint64
+	gvks       map[schema.GroupVersionKind]struct{}
+}
+
 type Plugin struct {
 	workloadattestorv1.UnsafeWorkloadAttestorServer
 	configv1.UnsafeConfigServer
@@ -538,8 +579,13 @@ type Plugin struct {
 	kubeMu             sync.RWMutex
 	kubeClient         client.Client
 	kubeMetadataClient client.Client
+	kubeCache          kubeInformerRemover
+	kubeInformers      map[schema.GroupResource]*kubeInformerState
 	kubeCacheCancel    context.CancelFunc
 	kubeCacheDone      chan struct{}
+
+	kubeMapperRefreshCancel context.CancelFunc
+	kubeMapperRefreshDone   chan struct{}
 
 	podListFetcher *podListFetcher
 }
@@ -547,8 +593,9 @@ type Plugin struct {
 func New() *Plugin {
 	pluginClock := clock.New()
 	p := &Plugin{
-		clock:  pluginClock,
-		getenv: os.Getenv,
+		clock:         pluginClock,
+		getenv:        os.Getenv,
+		kubeInformers: make(map[schema.GroupResource]*kubeInformerState),
 	}
 	p.podListFetcher = newPodListFetcher(pluginClock, p.rootDir)
 	return p
@@ -1127,19 +1174,23 @@ func (p *Plugin) attestByObjectReference(ctx context.Context, objRef *broker.Kub
 	// API version that no longer serves the resource. Refresh the mapper and
 	// retry only if it was actually replaced, so a CRD that started serving a
 	// new version is picked up without restarting the agent.
-	//
-	// This covers the uncached path. With experimental.api_server.cache.enabled,
-	// an object already in the informer store can keep resolving at the old
-	// version, so NotFound may never fire; removing the stale informer is a
-	// follow-up.
-	if refreshErr := refreshRESTMapperAfterMiss(mapper); refreshErr != nil {
+	if refreshErr := refreshRESTMapperAfterMiss(ctx, mapper); refreshErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 		return nil, status.Errorf(codes.Internal, "unable to refresh Kubernetes REST mapper: %v", refreshErr)
 	}
-	if newGeneration, _ := restMapperGeneration(mapper); newGeneration == generation {
+	p.pruneKubeInformers(ctx, mapper)
+	newGeneration, _ := restMapperGeneration(mapper)
+	if newGeneration == generation {
 		return nil, err
 	}
 	return p.attestObjectReference(ctx, kubeClient, objRef)
 }
+
+// maxKubeMappingAttempts bounds retries when a REST mapper refresh races with
+// an in-flight lookup.
+const maxKubeMappingAttempts = 3
 
 func (p *Plugin) attestObjectReference(ctx context.Context, kubeClient client.Client, objRef *broker.KubernetesObjectReference) (*attestReferenceResult, error) {
 	r := objRef.GetType()
@@ -1155,54 +1206,91 @@ func (p *Plugin) attestObjectReference(ctx context.Context, kubeClient client.Cl
 	// empty string on the wire — translate before mapping.
 	group := kubernetesAPIGroup(r.GetGroup())
 	gvr := schema.GroupVersionResource{Group: group, Resource: r.GetPlural()}
-	gvk, err := mapper.KindFor(gvr)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "unknown Kubernetes resource %s.%s: %v", r.GetPlural(), r.GetGroup(), err)
-	}
-	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "no REST mapping for %s.%s: %v", r.GetPlural(), r.GetGroup(), err)
-	}
 
-	namespaced := mapping.Scope.Name() == meta.RESTScopeNameNamespace
-	switch {
-	case namespaced && name != "" && namespace == "":
-		return nil, ErrNamespaceRequired
-	case !namespaced && namespace != "":
-		return nil, status.Error(codes.InvalidArgument, "namespace must be empty for cluster-scoped resource")
-	}
+	// With the cache enabled, the informer transition is serialized per
+	// resource. The cache read itself happens outside the lock so slow reads do
+	// not serialize attestations; if the mapper refreshes while the read is in
+	// flight, the read is retried and the informer it may have created is
+	// tracked for removal.
+	state := p.kubeInformerState(gvr.GroupResource())
 
-	obj, err := p.findObject(ctx, kubeClient, gvk, namespace, name, uid)
-	if err != nil {
-		return nil, err
-	}
+	for range maxKubeMappingAttempts {
+		generation, _ := restMapperGeneration(mapper)
 
-	if uid != "" && obj.UID != uid {
-		return nil, status.Errorf(codes.NotFound, "%s.%s %s/%s has UID %s, expected %s",
-			r.GetPlural(), r.GetGroup(), obj.Namespace, obj.Name, obj.UID, uid)
-	}
-
-	selectorValues := getSelectorValuesFromObjectMeta(r, gvk, obj)
-	config, _, _, err := p.getConfig()
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "unable to get config: %v", err)
-	}
-	if config.EnableNamespaceLabels && namespaced && obj.Namespace != "" {
-		nsLabels, err := p.getNamespaceLabels(ctx, obj.Namespace)
+		gvk, err := mapper.KindFor(gvr)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "unable to get namespace labels for %q: %v", obj.Namespace, err)
+			if restMapperGenerationChanged(mapper, generation) {
+				continue
+			}
+			return nil, status.Errorf(codes.InvalidArgument, "unknown Kubernetes resource %s.%s: %v", r.GetPlural(), r.GetGroup(), err)
 		}
-		selectorValues = append(selectorValues, getSelectorValuesFromNamespaceLabels(nsLabels)...)
+		mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if err != nil {
+			if restMapperGenerationChanged(mapper, generation) {
+				continue
+			}
+			return nil, status.Errorf(codes.Internal, "no REST mapping for %s.%s: %v", r.GetPlural(), r.GetGroup(), err)
+		}
+
+		if state != nil {
+			state.mu.Lock()
+			current := p.transitionKubeInformer(ctx, state, gvk, generation)
+			state.mu.Unlock()
+			if !current {
+				// The mapper advanced while this request was resolving the
+				// resource. Resolve it again with the current mapping.
+				continue
+			}
+		}
+
+		namespaced := mapping.Scope.Name() == meta.RESTScopeNameNamespace
+		switch {
+		case namespaced && name != "" && namespace == "":
+			return nil, ErrNamespaceRequired
+		case !namespaced && namespace != "":
+			return nil, status.Error(codes.InvalidArgument, "namespace must be empty for cluster-scoped resource")
+		}
+
+		obj, err := p.findObject(ctx, kubeClient, gvk, namespace, name, uid)
+		if p.kubeInformerReadIsStale(state, mapper, gvk, generation) {
+			// The mapper was refreshed while the object was being read, so the
+			// result may come from the previous version. Track any informer the
+			// read created and retry with the current mapping.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		if uid != "" && obj.UID != uid {
+			return nil, status.Errorf(codes.NotFound, "%s.%s %s/%s has UID %s, expected %s",
+				r.GetPlural(), r.GetGroup(), obj.Namespace, obj.Name, obj.UID, uid)
+		}
+
+		selectorValues := getSelectorValuesFromObjectMeta(r, gvk, obj)
+		config, _, _, err := p.getConfig()
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "unable to get config: %v", err)
+		}
+		if config.EnableNamespaceLabels && namespaced && obj.Namespace != "" {
+			nsLabels, err := p.getNamespaceLabels(ctx, obj.Namespace)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "unable to get namespace labels for %q: %v", obj.Namespace, err)
+			}
+			selectorValues = append(selectorValues, getSelectorValuesFromNamespaceLabels(nsLabels)...)
+		}
+
+		return &attestReferenceResult{
+			Response: &workloadattestorv1.AttestReferenceResponse{
+				SelectorValues: selectorValues,
+			},
+			ObjectReference: objRef,
+			Namespace:       obj.Namespace,
+			Name:            obj.Name,
+		}, nil
 	}
 
-	return &attestReferenceResult{
-		Response: &workloadattestorv1.AttestReferenceResponse{
-			SelectorValues: selectorValues,
-		},
-		ObjectReference: objRef,
-		Namespace:       obj.Namespace,
-		Name:            obj.Name,
-	}, nil
+	return nil, status.Error(codes.Internal, "Kubernetes REST mapping kept changing while resolving the object")
 }
 
 // restMapperGeneration returns the mapper's refresh generation and whether the
@@ -1220,14 +1308,239 @@ func restMapperGeneration(mapper meta.RESTMapper) (uint64, bool) {
 
 // refreshRESTMapperAfterMiss refreshes a mapper that supports discovery
 // invalidation.
-func refreshRESTMapperAfterMiss(mapper meta.RESTMapper) error {
+func refreshRESTMapperAfterMiss(ctx context.Context, mapper meta.RESTMapper) error {
 	refresher, ok := mapper.(interface {
-		refreshAfterMiss() error
+		refreshAfterMiss(context.Context) error
 	})
 	if !ok {
 		return nil
 	}
-	return refresher.refreshAfterMiss()
+	return refresher.refreshAfterMiss(ctx)
+}
+
+// refreshRESTMapper replaces a mapper that supports discovery invalidation.
+func refreshRESTMapper(ctx context.Context, mapper meta.RESTMapper) error {
+	refresher, ok := mapper.(interface {
+		refresh(context.Context) error
+	})
+	if !ok {
+		return nil
+	}
+	return refresher.refresh(ctx)
+}
+
+// startKubeRESTMapperRefresh starts the background refresher for the cached
+// object-reference mapper. The caller must hold kubeMu.
+func (p *Plugin) startKubeRESTMapperRefresh(mapper meta.RESTMapper) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.runKubeRESTMapperRefresh(ctx, mapper)
+	}()
+	p.kubeMapperRefreshCancel = cancel
+	p.kubeMapperRefreshDone = done
+}
+
+// runKubeRESTMapperRefresh refreshes discovery independently of attestations.
+// It re-reads the configured interval each cycle so configuration changes take
+// effect without restarting the refresher.
+func (p *Plugin) runKubeRESTMapperRefresh(ctx context.Context, mapper meta.RESTMapper) {
+	for {
+		timer := p.clock.Timer(p.kubeRESTMapperRefreshInterval())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			p.refreshKubeRESTMapper(ctx, mapper)
+		}
+	}
+}
+
+func (p *Plugin) kubeRESTMapperRefreshInterval() time.Duration {
+	config, _, _, err := p.getConfig()
+	if err != nil || !config.APIServerCacheEnabled || config.APIServerCacheRefreshInterval < minAPIServerCacheRefreshInterval {
+		return defaultAPIServerCacheRefreshInterval
+	}
+	return config.APIServerCacheRefreshInterval
+}
+
+func (p *Plugin) refreshKubeRESTMapper(ctx context.Context, mapper meta.RESTMapper) {
+	config, _, _, err := p.getConfig()
+	if err != nil || !config.APIServerCacheEnabled {
+		return
+	}
+	if err := refreshRESTMapper(ctx, mapper); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if p.log != nil {
+			p.log.Warn("Unable to refresh Kubernetes REST mapper", telemetry.Error, err)
+		}
+		return
+	}
+	p.pruneKubeInformers(ctx, mapper)
+}
+
+func restMapperGenerationChanged(mapper meta.RESTMapper, generation uint64) bool {
+	current, ok := restMapperGeneration(mapper)
+	return ok && current != generation
+}
+
+// kubeInformerState returns the tracking state for the resource, or nil when
+// the API server cache is disabled.
+func (p *Plugin) kubeInformerState(gr schema.GroupResource) *kubeInformerState {
+	p.kubeMu.Lock()
+	defer p.kubeMu.Unlock()
+
+	if p.kubeCache == nil {
+		return nil
+	}
+	if p.kubeInformers == nil {
+		p.kubeInformers = make(map[schema.GroupResource]*kubeInformerState)
+	}
+	state, ok := p.kubeInformers[gr]
+	if !ok {
+		state = &kubeInformerState{gvks: make(map[schema.GroupVersionKind]struct{})}
+		p.kubeInformers[gr] = state
+	}
+	return state
+}
+
+// transitionKubeInformer records the informer for the resolved API version and
+// removes informers for other versions of the resource. The caller must hold
+// state.mu. It reports false when a newer mapper generation has already been
+// recorded, in which case the caller must resolve the resource again instead
+// of reading through an obsolete version.
+func (p *Plugin) transitionKubeInformer(ctx context.Context, state *kubeInformerState, gvk schema.GroupVersionKind, generation uint64) bool {
+	if state == nil {
+		return true
+	}
+	if generation < state.generation {
+		// A request that resolved its mapping before the mapper was refreshed
+		// must not move the cache back to the previous version.
+		return false
+	}
+	if state.gvks == nil {
+		state.gvks = make(map[schema.GroupVersionKind]struct{})
+	}
+	state.generation = generation
+	state.gvks[gvk] = struct{}{}
+
+	p.kubeMu.RLock()
+	cache := p.kubeCache
+	p.kubeMu.RUnlock()
+	if cache == nil {
+		return true
+	}
+
+	for tracked := range state.gvks {
+		if tracked == gvk {
+			continue
+		}
+		obj := &metav1.PartialObjectMetadata{}
+		obj.SetGroupVersionKind(tracked)
+		if err := cache.RemoveInformer(ctx, obj); err != nil {
+			// Keep tracking the informer so a later lookup retries removal.
+			if p.log != nil {
+				p.log.Warn("Unable to remove stale Kubernetes informer",
+					telemetry.Error, err,
+					"kind", tracked.Kind,
+					"version", tracked.Version)
+			}
+			continue
+		}
+		delete(state.gvks, tracked)
+	}
+	return true
+}
+
+// pruneKubeInformers removes informers for resources that are no longer
+// present in discovery, for example after a CRD is deleted. Discovery
+// refreshes install a new mapper; informers whose GVK the new mapper no longer
+// resolves can never be used again, and leaving them running keeps watches
+// alive and stale objects cached. The tracking state is kept even when it
+// becomes empty so requests already holding it can record informers created by
+// reads that race with the refresh.
+func (p *Plugin) pruneKubeInformers(ctx context.Context, mapper meta.RESTMapper) {
+	p.kubeMu.RLock()
+	cache := p.kubeCache
+	states := make([]*kubeInformerState, 0, len(p.kubeInformers))
+	for _, state := range p.kubeInformers {
+		states = append(states, state)
+	}
+	p.kubeMu.RUnlock()
+	if cache == nil {
+		return
+	}
+
+	for _, state := range states {
+		p.pruneKubeInformerState(ctx, cache, mapper, state)
+	}
+}
+
+func (p *Plugin) pruneKubeInformerState(ctx context.Context, cache kubeInformerRemover, mapper meta.RESTMapper, state *kubeInformerState) {
+	// Resolve mappings without holding state.mu: a miss can trigger discovery,
+	// which should not block attestations for the resource.
+	state.mu.Lock()
+	gvks := make([]schema.GroupVersionKind, 0, len(state.gvks))
+	for gvk := range state.gvks {
+		gvks = append(gvks, gvk)
+	}
+	state.mu.Unlock()
+
+	var missing []schema.GroupVersionKind
+	for _, gvk := range gvks {
+		if _, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); meta.IsNoMatchError(err) {
+			missing = append(missing, gvk)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	for _, gvk := range missing {
+		if _, ok := state.gvks[gvk]; !ok {
+			continue
+		}
+		obj := &metav1.PartialObjectMetadata{}
+		obj.SetGroupVersionKind(gvk)
+		if err := cache.RemoveInformer(ctx, obj); err != nil {
+			// Keep tracking the informer so a later refresh retries removal.
+			if p.log != nil {
+				p.log.Warn("Unable to remove stale Kubernetes informer",
+					telemetry.Error, err,
+					"kind", gvk.Kind,
+					"version", gvk.Version)
+			}
+			continue
+		}
+		delete(state.gvks, gvk)
+	}
+}
+
+// kubeInformerReadIsStale reports whether the mapper advanced while the object
+// was being read. When it did, the read may have created an informer for an
+// obsolete version after a newer lookup removed it, so the informer is recorded
+// again and will be removed by the retry or the next transition.
+func (p *Plugin) kubeInformerReadIsStale(state *kubeInformerState, mapper meta.RESTMapper, gvk schema.GroupVersionKind, generation uint64) bool {
+	if !restMapperGenerationChanged(mapper, generation) {
+		return false
+	}
+	if state == nil {
+		return true
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.gvks == nil {
+		state.gvks = make(map[schema.GroupVersionKind]struct{})
+	}
+	state.gvks[gvk] = struct{}{}
+	return true
 }
 
 func kubernetesAPIGroup(group string) string {
@@ -1461,8 +1774,11 @@ func (p *Plugin) getOrCreateKubeMetadataClient(ctx context.Context) (client.Clie
 		p.kubeClient = liveClient
 	}
 	p.kubeMetadataClient = c
+	p.kubeCache = kubeCache
+	p.kubeInformers = make(map[schema.GroupResource]*kubeInformerState)
 	p.kubeCacheCancel = cacheCancel
 	p.kubeCacheDone = cacheDone
+	p.startKubeRESTMapperRefresh(c.RESTMapper())
 	return c, nil
 }
 
@@ -1475,12 +1791,12 @@ func buildKubeClientOptions() (*rest.Config, client.Options, error) {
 	if err != nil {
 		return nil, client.Options{}, fmt.Errorf("unable to build Kubernetes HTTP client: %w", err)
 	}
-	mapper, err := apiutil.NewDynamicRESTMapper(restConfig, httpClient)
+	mapper, err := newDynamicRESTMapper(restConfig, httpClient)
 	if err != nil {
-		return nil, client.Options{}, fmt.Errorf("unable to build Kubernetes REST mapper: %w", err)
+		return nil, client.Options{}, err
 	}
 	mapper = newRefreshableRESTMapper(mapper, func() (meta.RESTMapper, error) {
-		return apiutil.NewDynamicRESTMapper(restConfig, httpClient)
+		return newDynamicRESTMapper(restConfig, httpClient)
 	})
 
 	return restConfig, client.Options{
@@ -1490,17 +1806,45 @@ func buildKubeClientOptions() (*rest.Config, client.Options, error) {
 	}, nil
 }
 
+// newDynamicRESTMapper builds a lazy mapper that discovers API resources on
+// demand, so CRDs installed after a refresh are still resolvable. It forces an
+// initial discovery round before the mapper can replace the current one: if
+// the API server is unavailable, the caller keeps the previous mapper instead
+// of swapping in an empty one.
+func newDynamicRESTMapper(restConfig *rest.Config, httpClient *http.Client) (meta.RESTMapper, error) {
+	mapper, err := apiutil.NewDynamicRESTMapper(restConfig, httpClient)
+	if err != nil {
+		return nil, fmt.Errorf("unable to build Kubernetes REST mapper: %w", err)
+	}
+	// Looking up a core kind triggers discovery. With aggregated discovery the
+	// discovery data for the whole cluster is cached in one round.
+	if _, err := mapper.RESTMappings(schema.GroupKind{Kind: "Pod"}); err != nil {
+		return nil, fmt.Errorf("unable to discover Kubernetes API resources: %w", err)
+	}
+	return mapper, nil
+}
+
 func (p *Plugin) Close() error {
 	p.podListFetcher.close()
 	p.kubeMu.Lock()
 	cacheCancel := p.kubeCacheCancel
 	cacheDone := p.kubeCacheDone
+	mapperRefreshCancel := p.kubeMapperRefreshCancel
+	mapperRefreshDone := p.kubeMapperRefreshDone
 	p.kubeClient = nil
 	p.kubeMetadataClient = nil
+	p.kubeCache = nil
+	p.kubeInformers = nil
 	p.kubeCacheCancel = nil
 	p.kubeCacheDone = nil
+	p.kubeMapperRefreshCancel = nil
+	p.kubeMapperRefreshDone = nil
 	p.kubeMu.Unlock()
 
+	if mapperRefreshCancel != nil {
+		mapperRefreshCancel()
+		<-mapperRefreshDone
+	}
 	if cacheCancel != nil {
 		cacheCancel()
 		<-cacheDone
