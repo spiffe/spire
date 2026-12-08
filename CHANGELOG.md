@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.16.1] - 2026-12-10
+## [1.16.1] - 2026-12-12
 
 ### Added
 
@@ -8,6 +8,8 @@
 - Experimental `sql_v2` DataStore plugin, a GORM v2 implementation of the `sql` datastore that uses the same database schema (#7350, #7385, #7420, #7457, #7472, #7473)
 - Experimental support for YAML configuration files in SPIRE Server and SPIRE Agent (#7421)
 - `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types for `ca_key_type`, `jwt_key_type` and `workload_x509_svid_key_type`, supported by the `disk` and `memory` KeyManager plugins (#7436)
+- `agent_svid_key_type` agent option to configure the key type of the agent X.509-SVID (#7503)
+- `rsa-4096` key type for the `workload_x509_svid_key_type` agent option (#7505)
 - `windows:service_name` selector and `enable_service_discovery` option in the `windows` workload attestor to attest workloads running as Windows services (#7204, #7451)
 - `partitions` option in the `aws_iid` node attestor to attest nodes from more than one AWS partition, and support for web identity credentials (#7388)
 - `hash_algorithm` option in the `x509pop` node attestor to use SHA-384 in the challenge (#7403)
@@ -16,6 +18,7 @@
 - Verification of sigstore bundles stored as OCI 1.1 referrers in the `k8s` and `docker` workload attestors, along with a `trusted_root_path` option (#7394)
 - Warnings, marked with the `shortened_lifetime` alert type, when requested SVID TTLs or CA lifetimes exceed what the signing authority can support (#7382, #7386)
 - `agent_identity` alert type on the agent log records emitted when the agent loses its identity (#7417)
+- `synchronize` alert type on the agent log records emitted when synchronization with the server keeps failing (#7495)
 
 ### Changed
 
