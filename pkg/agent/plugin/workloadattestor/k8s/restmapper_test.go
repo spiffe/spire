@@ -84,12 +84,10 @@ func TestRefreshableRESTMapperSerializesMissRefreshes(t *testing.T) {
 	const concurrentLookups = 8
 	errs := make(chan error, concurrentLookups)
 	var wg sync.WaitGroup
-	for i := 0; i < concurrentLookups; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range concurrentLookups {
+		wg.Go(func() {
 			errs <- mapper.refreshAfterMiss(t.Context())
-		}()
+		})
 	}
 
 	select {

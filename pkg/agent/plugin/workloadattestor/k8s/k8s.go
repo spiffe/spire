@@ -1214,7 +1214,7 @@ func (p *Plugin) attestObjectReference(ctx context.Context, kubeClient client.Cl
 	// tracked for removal.
 	state := p.kubeInformerState(gvr.GroupResource())
 
-	for attempt := 0; attempt < maxKubeMappingAttempts; attempt++ {
+	for range maxKubeMappingAttempts {
 		generation, _ := restMapperGeneration(mapper)
 
 		gvk, err := mapper.KindFor(gvr)
