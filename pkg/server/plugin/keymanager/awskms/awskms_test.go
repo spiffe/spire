@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/andres-erbsen/clock"
@@ -3036,45 +3037,50 @@ func TestConfigureReconcilesExistingMultiRegionKeys(t *testing.T) {
 	require.Len(t, replicas[newRegion].store.ListAliases(), 1)
 }
 
-func TestRefreshReplicaMetadata(t *testing.T) {
+func TestReplicaRefreshWorker(t *testing.T) {
 	const replicaRegion = "ap-northeast-1"
 
 	for _, tagBased := range []bool{false, true} {
 		t.Run(fmt.Sprintf("tag-based=%v", tagBased), func(t *testing.T) {
-			ts, replicas := setupReplicaTest(t, replicaRegion)
-			req := configureReplicaRequest(t, replicaRegion)
-			if !tagBased {
-				req.HclConfiguration = strings.Replace(req.HclConfiguration, `"enable_tag_based_key_discovery": true`, `"enable_tag_based_key_discovery": false`, 1)
-			}
-			_, err := ts.plugin.Configure(ctx, req)
-			require.NoError(t, err)
-			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
-				KeyId:   spireKeyID,
-				KeyType: keymanagerv1.KeyType_EC_P256,
+			synctest.Test(t, func(t *testing.T) {
+				ts, replicas := setupReplicaTest(t, replicaRegion)
+				req := configureReplicaRequest(t, replicaRegion)
+				if !tagBased {
+					req.HclConfiguration = strings.Replace(req.HclConfiguration, `"enable_tag_based_key_discovery": true`, `"enable_tag_based_key_discovery": false`, 1)
+				}
+				_, err := ts.plugin.Configure(ctx, req)
+				require.NoError(t, err)
+				defer ts.plugin.cancelTasks()
+
+				_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+					KeyId:   spireKeyID,
+					KeyType: keymanagerv1.KeyType_EC_P256,
+				})
+				require.NoError(t, err)
+				require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+				replica := replicas[replicaRegion]
+				refreshedAt := ts.clockHook.Now().Add(refreshAliasesFrequency)
+				ts.clockHook.Add(refreshAliasesFrequency)
+				synctest.Wait()
+				aliases := replica.store.ListAliases()
+				require.Len(t, aliases, 1)
+				require.Equal(t, refreshedAt, *aliases[0].KeyEntry.AliasLastUpdatedDate)
+
+				replica.mu.RLock()
+				calls := append([]kms.TagResourceInput(nil), replica.tagResourceCalls...)
+				replica.mu.RUnlock()
+				if tagBased {
+					require.Len(t, calls, 1)
+					require.Equal(t, aliases[0].KeyEntry.Arn, calls[0].KeyId)
+					require.Equal(t, []types.Tag{{
+						TagKey:   aws.String(tagKeyLastUpdate),
+						TagValue: aws.String(strconv.FormatInt(refreshedAt.Unix(), 10)),
+					}}, calls[0].Tags)
+				} else {
+					require.Empty(t, calls)
+				}
 			})
-			require.NoError(t, err)
-			require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
-
-			replica := replicas[replicaRegion]
-			ts.clockHook.Add(time.Hour)
-			ts.plugin.refreshReplicaMetadata(ctx, replicaRegion, replica)
-			aliases := replica.store.ListAliases()
-			require.Len(t, aliases, 1)
-			require.Equal(t, ts.clockHook.Now(), *aliases[0].KeyEntry.AliasLastUpdatedDate)
-
-			replica.mu.RLock()
-			calls := append([]kms.TagResourceInput(nil), replica.tagResourceCalls...)
-			replica.mu.RUnlock()
-			if tagBased {
-				require.Len(t, calls, 1)
-				require.Equal(t, aliases[0].KeyEntry.Arn, calls[0].KeyId)
-				require.Equal(t, []types.Tag{{
-					TagKey:   aws.String(tagKeyLastUpdate),
-					TagValue: aws.String(strconv.FormatInt(ts.clockHook.Now().Unix(), 10)),
-				}}, calls[0].Tags)
-			} else {
-				require.Empty(t, calls)
-			}
 		})
 	}
 }
