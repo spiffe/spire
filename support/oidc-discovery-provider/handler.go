@@ -34,7 +34,6 @@ type Handler struct {
 	jwtIssuer           *url.URL
 	jwksURI             *url.URL
 	serverPathPrefix    string
-	spiffeBundleEnabled bool
 
 	http.Handler
 }
@@ -52,7 +51,6 @@ func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSo
 		jwtIssuer:           jwtIssuer,
 		jwksURI:             jwksURI,
 		serverPathPrefix:    serverPathPrefix,
-		spiffeBundleEnabled: spiffeBundleEnabled,
 	}
 
 	mux := http.NewServeMux()
