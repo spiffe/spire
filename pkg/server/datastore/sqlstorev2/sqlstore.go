@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
@@ -151,6 +152,21 @@ func (ds *Plugin) ConfigureFormat(ctx context.Context, configuration string, for
 	return ds.openConnections(ctx, config)
 }
 
+// Validate checks the configuration without connecting.
+func (ds *Plugin) Validate(_ context.Context, _ catalog.CoreConfig, configuration string, format catalog.ConfigFormat) (*configv1.ValidateResponse, error) {
+	config, err := sqlcommon.BuildConfig(configuration, format)
+	if err == nil {
+		err = sqlcommon.ConfigValidate(config)
+	}
+	if err == nil {
+		err = validatePostgresConfig(config)
+	}
+	if err != nil {
+		return &configv1.ValidateResponse{Notes: []string{err.Error()}}, err
+	}
+	return &configv1.ValidateResponse{Valid: true}, nil
+}
+
 // openConnections prepares the read-write and, when configured, read-only
 // connections for config, and swaps them in only once both succeed, so a
 // failed Configure leaves the current connections untouched.
@@ -248,7 +264,7 @@ func (ds *Plugin) prepareConnection(ctx context.Context, config *sqlcommon.Confi
 	// The read-only connection points at the same schema and must not
 	// attempt DDL, so only the read-write connection is migrated.
 	if !isReadOnly {
-		if err := migrateDB(gdb, config.DBTypeConfig.DatabaseType, config.DisableMigration, ds.log); err != nil {
+		if err := migrateDB(gdb.WithContext(ctx), config.DBTypeConfig.DatabaseType, config.DisableMigration, ds.log); err != nil {
 			return nil, errors.Join(err, raw.Close())
 		}
 	}

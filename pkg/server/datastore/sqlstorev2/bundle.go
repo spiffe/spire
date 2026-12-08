@@ -310,9 +310,6 @@ func deleteBundle(tx *gorm.DB, trustDomainID string, mode datastore.DeleteMode) 
 		return sqlcommon.NewWrappedSQLError(err)
 	}
 
-	// TODO: no test reaches the branches below yet. The shared suite's
-	// TestDeleteBundle*RegistrationEntries tests cover them, but they stay
-	// skipped until this datastore implements registration entries.
 	if entriesCount > 0 {
 		switch mode {
 		case datastore.Delete:
