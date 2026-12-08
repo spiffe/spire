@@ -47,7 +47,7 @@ Some log records include fields identifying conditions that may require operator
 | --- | --- |
 | `alert` | Set to `true` on records marked for operator attention. |
 | `alert_type` | Identifies the category of the condition. |
-| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity`. |
+| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity` and `federation`. |
 
 Filter on `alert=true` to find marked records, and use `alert_type` to distinguish the conditions you want to monitor. The fields are present in both text and JSON output, and normal `log_level` filtering applies.
 
@@ -58,6 +58,7 @@ The following alert types are currently emitted:
 | `agent_identity` | Agent | A condition affecting the agent's own identity. The `alert_condition` field names which one; see [agent identity conditions](#agent-identity-conditions). |
 | `deprecated_config` | Server and Agent | A deprecated configuration setting or behavior is in use. See [upgrade guidance](upgrading.md#configuration-and-behavior-compatibility). |
 | `deprecated_service` | Server and Agent | A plugin implements a deprecated service interface. See [plugin interface compatibility](upgrading.md#interface-compatibility). |
+| `federation` | Server | A problem with federation with another trust domain. The `alert_condition` field names which one; see [federation conditions](#federation-conditions). |
 | `shortened_lifetime` | Server | Requested credential lifetimes may be shortened, or CA rotation is constrained by usable certificate lifetimes. See [CA and SVID lifetimes](spire_server.md#ca-and-svid-lifetimes). |
 | `synchronize` | Agent | The agent has failed to synchronize with the server for at least the maximum sync retry interval (the `max_interval` of [`sync_retry_backoff`](spire_agent.md#sync-retry-backoff)). The record includes `last_sync`, the time of the last successful synchronization. Single failures within that interval are logged without the alert fields. |
 
@@ -72,3 +73,11 @@ Records with `alert_type=agent_identity` carry one of these `alert_condition` va
 | `reattestation_required` | The server asked the agent to re-attest while the agent was starting up. The agent removes its SVID and shuts down without attempting re-attestation. |
 | `reattestation_failed` | The server asked the running agent to re-attest and re-attestation failed. The agent removes its SVID and shuts down. |
 | `rebootstrap` | The agent's trust bundle and the server have disagreed for longer than `rebootstrap_delay`, so the agent is rebootstrapping its trust bundle on its own, as allowed by `rebootstrap_mode`. No action is needed unless this repeats. |
+
+### Federation conditions
+
+Records with `alert_type=federation` carry one of these `alert_condition` values:
+
+| Alert condition | Meaning |
+| --- | --- |
+| `bundle_refresh_overdue` | The server failed to refresh a federated trust bundle from its bundle endpoint, and no refresh has succeeded for at least the bundle's refresh hint (four polling attempts, or five minutes when the bundle has none). The record includes `trust_domain` and `last_refresh`, the time of the last successful refresh or of when polling started. Failures within that window are logged without the alert fields. |
