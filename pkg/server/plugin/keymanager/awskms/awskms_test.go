@@ -831,17 +831,28 @@ func TestGenerateKeyFailureDeletesUnusedKey(t *testing.T) {
 		getPublicKeyErr        error
 		getPublicKeyMalformed  bool
 		scheduleKeyDeletionErr error
+		requestCanceled        bool
 		expectDeleted          bool
 		logs                   []spiretest.LogEntry
 	}{
 		{
 			name:           "create alias denied",
-			createAliasErr: accessDenied,
+			createAliasErr: &smithy.OperationError{ServiceID: "KMS", OperationName: "CreateAlias", Err: accessDenied},
 			expectDeleted:  true,
 		},
 		{
 			name:           "create alias target not found",
 			createAliasErr: &types.NotFoundException{Message: aws.String("key not found")},
+			expectDeleted:  true,
+		},
+		{
+			name:           "create alias invalid name",
+			createAliasErr: &types.InvalidAliasNameException{Message: aws.String("invalid alias name")},
+			expectDeleted:  true,
+		},
+		{
+			name:           "create alias target in invalid state",
+			createAliasErr: &types.KMSInvalidStateException{Message: aws.String("invalid state")},
 			expectDeleted:  true,
 		},
 		{
@@ -895,6 +906,12 @@ func TestGenerateKeyFailureDeletesUnusedKey(t *testing.T) {
 			expectDeleted:         true,
 		},
 		{
+			name:            "get public key error after the request is canceled",
+			getPublicKeyErr: context.Canceled,
+			requestCanceled: true,
+			expectDeleted:   true,
+		},
+		{
 			name:                   "schedule key deletion error",
 			createAliasErr:         accessDenied,
 			scheduleKeyDeletionErr: errors.New("schedule key deletion error"),
@@ -936,11 +953,24 @@ func TestGenerateKeyFailureDeletesUnusedKey(t *testing.T) {
 			ts.fakeKMSClient.scheduleKeyDeletionErr = tt.scheduleKeyDeletionErr
 			ts.fakeKMSClient.mu.Unlock()
 
-			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if tt.requestCanceled {
+				cancel()
+			}
+			_, err = ts.plugin.GenerateKey(requestCtx, &keymanagerv1.GenerateKeyRequest{
 				KeyId:   spireKeyID,
 				KeyType: keymanagerv1.KeyType_EC_P256,
 			})
 			require.Error(t, err)
+
+			resp, err := ts.plugin.GetPublicKey(ctx, &keymanagerv1.GetPublicKeyRequest{KeyId: spireKeyID})
+			if len(tt.fakeEntries) == 0 {
+				spiretest.RequireGRPCStatusContains(t, err, codes.NotFound, "not found")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, existingKey.PublicKey, resp.PublicKey.PkixData)
+			}
 
 			ts.fakeKMSClient.mu.RLock()
 			deleteCalls := ts.fakeKMSClient.scheduleKeyDeletionCalls

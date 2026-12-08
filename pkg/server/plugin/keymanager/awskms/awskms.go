@@ -63,6 +63,7 @@ const (
 	keyThresholdForTagDiscovery = time.Hour * 24 * 14 // two weeks for tagged keys
 
 	keyDeletionPendingWindowDays = 7
+	unusedKeyDeletionTimeout     = 30 * time.Second
 )
 
 var (
@@ -617,6 +618,10 @@ func (p *Plugin) aliasTargetsOtherKey(ctx context.Context, entry *keyEntry) bool
 
 // deleteUnusedKey schedules deletion of a key that was created but never put into use.
 func (p *Plugin) deleteUnusedKey(ctx context.Context, keyArn string) {
+	// The request may already be canceled, and the key is left behind if this call fails.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unusedKeyDeletionTimeout)
+	defer cancel()
+
 	_, err := p.kmsClient.ScheduleKeyDeletion(ctx, &kms.ScheduleKeyDeletionInput{
 		KeyId:               aws.String(keyArn),
 		PendingWindowInDays: aws.Int32(keyDeletionPendingWindowDays),
