@@ -339,6 +339,10 @@ const (
 	// the server has failed to refresh for longer than its refresh hint.
 	BundleRefreshOverdueAlertCondition = "bundle_refresh_overdue"
 
+	// RotationFailedAlertCondition marks a server that keeps failing to rotate
+	// its X509 CA, JWT key or WIT key.
+	RotationFailedAlertCondition = "rotation_failed"
+
 	// DeprecatedServiceName tags the deprecated service name
 	DeprecatedServiceName = "deprecated_service_name"
 

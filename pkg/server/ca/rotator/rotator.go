@@ -325,9 +325,10 @@ func (r *Rotator) rotationFailureLog(err error) logrus.FieldLogger {
 	log := r.c.Log.WithError(err)
 	if failures > failedRotationThreshold {
 		log = log.WithFields(logrus.Fields{
-			telemetry.Alert:     true,
-			telemetry.AlertType: telemetry.CAAlertType,
-			telemetry.Failures:  failures,
+			telemetry.Alert:          true,
+			telemetry.AlertType:      telemetry.CAAlertType,
+			telemetry.AlertCondition: telemetry.RotationFailedAlertCondition,
+			telemetry.Failures:       failures,
 		})
 	}
 	return log
