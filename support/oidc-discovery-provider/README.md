@@ -41,6 +41,12 @@ federation {
 }
 ```
 
+The endpoint is for SPIFFE federation only. It must never be used for OIDC, or as
+a JWKS for JWT validation; use `/keys` for that. The document carries the X.509
+authorities as `x5c` entries, so a verifier that builds trust from `x5c` entries
+could accept tokens signed by any X509-SVID holder. That risk is why the endpoint
+is served from its own path, apart from `/keys`.
+
 When enabled, the endpoint honors `server_path_prefix` like the others. The
 `set_key_use` option does not apply to it, since the `use` parameter carries SPIFFE
 meaning here. When it is not enabled, requests for it are answered with
