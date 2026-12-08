@@ -150,7 +150,7 @@ func writeCertsPEMFile(t *testing.T, certs ...*x509.Certificate) string {
 
 // createEKCertificate issues a certificate for key from a new self-signed CA.
 func createEKCertificate(t *testing.T, key any) *x509.Certificate {
-	caKey := testkey.NewRSA2048(t)
+	caKey := testkey.NewEC256(t)
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "file endorsement CA"},
