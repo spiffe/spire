@@ -197,7 +197,7 @@ func (s *WorkloadAPISource) pollOnce(ctx context.Context, client *workloadapi.Cl
 // setBundle combines the JWT and X.509 authorities fetched from the Workload
 // API into the SPIFFE trust bundle served by the SPIFFE bundle endpoint. The
 // Workload API conveys neither a refresh hint nor a sequence number, so both
-// are left unset and the refresh hint is derived when the bundle is served.
+// are left unset and a default refresh hint is used when the bundle is served.
 func (s *WorkloadAPISource) setBundle(jwtBundle *jwtbundle.Bundle, x509Bundle *x509bundle.Bundle) {
 	bundle := spiffebundle.FromX509Bundle(x509Bundle)
 	bundle.SetJWTAuthorities(jwtBundle.JWTAuthorities())

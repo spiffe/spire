@@ -1307,10 +1307,6 @@ func TestHandlerSPIFFEBundle(t *testing.T) {
 	td := spiffeid.RequireTrustDomainFromString("domain.test")
 	ca := testca.New(t, td)
 
-	// testca issues authorities with a one hour lifetime, so a derived refresh
-	// hint is a tenth of that.
-	const derivedRefreshHint = 360
-
 	fullBundle := spiffebundle.New(td)
 	fullBundle.SetX509Authorities(ca.X509Authorities())
 	require.NoError(t, fullBundle.AddJWTAuthority("KID", ec256Pubkey))
@@ -1373,24 +1369,24 @@ func TestHandlerSPIFFEBundle(t *testing.T) {
 			sequenceNumber:  42,
 		},
 		{
-			name:            "X.509 authorities only, refresh hint derived",
+			name:            "X.509 authorities only, refresh hint defaulted",
 			method:          "GET",
 			path:            "/spiffe/bundle",
 			bundle:          x509OnlyBundle,
 			code:            http.StatusOK,
 			x509Authorities: ca.X509Authorities(),
 			jwtAuthorities:  map[string]crypto.PublicKey{},
-			refreshHint:     derivedRefreshHint,
+			refreshHint:     300,
 		},
 		{
-			name:            "JWT authorities only, refresh hint floored",
+			name:            "JWT authorities only, refresh hint defaulted",
 			method:          "GET",
 			path:            "/spiffe/bundle",
 			bundle:          jwtOnlyBundle,
 			code:            http.StatusOK,
 			x509Authorities: []*x509.Certificate{},
 			jwtAuthorities:  map[string]crypto.PublicKey{"KID": ec256Pubkey},
-			refreshHint:     int(bundleutil.MinimumRefreshHint / time.Second),
+			refreshHint:     300,
 		},
 		{
 			// set_key_use only applies to the keys endpoint. Overwriting the

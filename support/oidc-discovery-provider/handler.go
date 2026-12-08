@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/gorilla/handlers"
@@ -18,6 +19,10 @@ import (
 
 const (
 	keyUse = "sig"
+
+	// defaultSPIFFEBundleRefreshHint is the refresh hint served by the SPIFFE
+	// bundle endpoint when the source does not provide one.
+	defaultSPIFFEBundleRefreshHint = 5 * time.Minute
 )
 
 type Handler struct {
@@ -226,8 +231,13 @@ func (h *Handler) serveSPIFFEBundle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The refresh hint conveyed by the source is used when it provides one,
-	// otherwise it is derived from the lifetime of the X.509 authorities.
-	bundleBytes, err := bundleutil.Marshal(bundle, bundleutil.OverrideRefreshHint(bundleutil.CalculateRefreshHint(bundle)))
+	// otherwise a default is served.
+	refreshHint, ok := bundle.RefreshHint()
+	if !ok || refreshHint <= 0 {
+		refreshHint = defaultSPIFFEBundleRefreshHint
+	}
+
+	bundleBytes, err := bundleutil.Marshal(bundle, bundleutil.OverrideRefreshHint(refreshHint))
 	if err != nil {
 		http.Error(w, "failed to marshal bundle", http.StatusInternalServerError)
 		return

@@ -49,8 +49,8 @@ as it does for the `/keys` endpoint.
 
 The refresh hint served is the one provided by the configured source, if any. The
 `server_api` and `file` sources convey a refresh hint and a sequence number; the
-`workload_api` source conveys neither, in which case the refresh hint is derived from
-the lifetime of the X.509 authorities.
+`workload_api` source conveys neither. When the source provides no refresh hint, a
+refresh hint of 5 minutes is served.
 
 The endpoint returns http.NotImplemented (501) when the trust bundle contains no
 authorities at all, and http.InternalServerError (500) when the source has not yet
