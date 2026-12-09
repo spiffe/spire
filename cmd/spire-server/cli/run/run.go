@@ -494,9 +494,20 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 
 	if c.Server.Federation != nil {
 		if c.Server.Federation.BundleEndpoint != nil {
+			// An empty address listens on all interfaces. Any other value
+			// must be an IP address: net.ParseIP returns nil for anything
+			// else, which would also make the endpoint listen on all
+			// interfaces instead of the one the operator asked for.
+			var ip net.IP
+			if address := c.Server.Federation.BundleEndpoint.Address; address != "" {
+				ip = net.ParseIP(strings.Trim(address, "[]"))
+				if ip == nil {
+					return nil, fmt.Errorf("federation.bundle_endpoint.address %q is not a valid IP address", address)
+				}
+			}
 			sc.Federation.BundleEndpoint = &bundle.EndpointConfig{
 				Address: &net.TCPAddr{
-					IP:   net.ParseIP(c.Server.Federation.BundleEndpoint.Address),
+					IP:   ip,
 					Port: c.Server.Federation.BundleEndpoint.Port,
 				},
 			}

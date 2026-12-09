@@ -1061,6 +1061,57 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "bundle endpoint without an address listens on all interfaces",
+			input: func(c *Config) {
+				c.Server.Federation = &federationConfig{
+					BundleEndpoint: bundleEndpointProfileHTTPSSPIFFETest(t),
+				}
+				c.Server.Federation.BundleEndpoint.Address = ""
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c.Federation.BundleEndpoint.Address.IP)
+				require.Equal(t, ":8443", c.Federation.BundleEndpoint.Address.String())
+			},
+		},
+		{
+			msg: "bundle endpoint accepts a bracketed IPv6 address",
+			input: func(c *Config) {
+				c.Server.Federation = &federationConfig{
+					BundleEndpoint: bundleEndpointProfileHTTPSSPIFFETest(t),
+				}
+				c.Server.Federation.BundleEndpoint.Address = "[::1]"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, "::1", c.Federation.BundleEndpoint.Address.IP.String())
+			},
+		},
+		{
+			msg:         "bundle endpoint address that is a hostname should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Federation = &federationConfig{
+					BundleEndpoint: bundleEndpointProfileHTTPSSPIFFETest(t),
+				}
+				c.Server.Federation.BundleEndpoint.Address = "localhost"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "bundle endpoint address that is not an IP address should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Federation = &federationConfig{
+					BundleEndpoint: bundleEndpointProfileHTTPSSPIFFETest(t),
+				}
+				c.Server.Federation.BundleEndpoint.Address = "127.0.0.256"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg: "bundle endpoint has acme",
 			input: func(c *Config) {
 				c.Server.Federation = &federationConfig{
