@@ -526,9 +526,7 @@ func (k *kmsClientFake) setUpdateAliasErr(fakeError string) {
 func (k *kmsClientFake) setScheduleKeyDeletionErr(fakeError error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if fakeError != nil {
-		k.scheduleKeyDeletionErr = fakeError
-	}
+	k.scheduleKeyDeletionErr = fakeError
 }
 
 func (k *kmsClientFake) setSignDataErr(fakeError string) {

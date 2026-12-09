@@ -2592,12 +2592,12 @@ func configureTagBasedRequest(t *testing.T) *configv1.ConfigureRequest {
 
 // makeTaggedResource builds a ResourceTagMapping representing a KMS key that
 // is actively managed by the given server, with spire-key-id set.
-func makeTaggedResource(keyArn, spireKeyID, serverID, trustDomain string) rgtatypes.ResourceTagMapping {
+func makeTaggedResource(keyArn, spireKeyID string) rgtatypes.ResourceTagMapping {
 	return rgtatypes.ResourceTagMapping{
 		ResourceARN: aws.String(keyArn),
 		Tags: []rgtatypes.Tag{
-			{Key: aws.String(tagKeyServerTD), Value: aws.String(trustDomain)},
-			{Key: aws.String(tagKeyServerID), Value: aws.String(serverID)},
+			{Key: aws.String(tagKeyServerTD), Value: aws.String("test.example.org")},
+			{Key: aws.String(tagKeyServerID), Value: aws.String(validServerID)},
 			{Key: aws.String(tagKeyActive), Value: aws.String("true")},
 			{Key: aws.String(tagKeySPIREKeyID), Value: aws.String(spireKeyID)},
 		},
@@ -2633,7 +2633,7 @@ func TestConfigureWithTagBasedDiscovery(t *testing.T) {
 				},
 			},
 			taggedResources: []rgtatypes.ResourceTagMapping{
-				makeTaggedResource(tagKeyArn, tagSpireKey, validServerID, "test.example.org"),
+				makeTaggedResource(tagKeyArn, tagSpireKey),
 			},
 			expectEntryCount:       1,
 			expectTagResourceCalls: 0,
@@ -2666,7 +2666,7 @@ func TestConfigureWithTagBasedDiscovery(t *testing.T) {
 			},
 			// tagging fake already has the key — no migration needed
 			taggedResources: []rgtatypes.ResourceTagMapping{
-				makeTaggedResource(KeyArn, spireKeyID, validServerID, "test.example.org"),
+				makeTaggedResource(KeyArn, spireKeyID),
 			},
 			expectEntryCount:       1,
 			expectTagResourceCalls: 0,
@@ -2699,7 +2699,7 @@ func TestConfigureWithTagBasedDiscovery(t *testing.T) {
 				},
 			},
 			taggedResources: []rgtatypes.ResourceTagMapping{
-				makeTaggedResource(tagKeyArn, tagSpireKey, validServerID, "test.example.org"),
+				makeTaggedResource(tagKeyArn, tagSpireKey),
 			},
 			expectEntryCount:       0,
 			expectTagResourceCalls: 0,
@@ -2949,6 +2949,119 @@ func TestReplicateKeyDeletesSupersededReplica(t *testing.T) {
 	replicaAliases := replica.store.ListAliases()
 	require.Len(t, replicaAliases, 1)
 	require.NotEqual(t, deletions[0], *replicaAliases[0].KeyEntry.KeyID)
+}
+
+func TestReplicaCleanupResumesAfterRestart(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	const trustDomain = "test.example.org"
+
+	for _, restartInStandby := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart-in-standby=%v", restartInStandby), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts, replicas := setupReplicaTest(t, replicaRegion)
+				req := configureReplicaRequest(t, replicaRegion)
+				_, err := ts.plugin.Configure(ctx, req)
+				require.NoError(t, err)
+				cancelOriginal := ts.plugin.cancelTasks
+				defer cancelOriginal()
+
+				generate := func() *keymanagerv1.PublicKey {
+					resp, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+						KeyId:   spireKeyID,
+						KeyType: keymanagerv1.KeyType_EC_P256,
+					})
+					require.NoError(t, err)
+					return resp.PublicKey
+				}
+
+				generate()
+				require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+				replica := replicas[replicaRegion]
+				oldKey, err := replica.store.FetchKeyEntry(aliasName)
+				require.NoError(t, err)
+				replica.setScheduleKeyDeletionErr(errors.New("replica deletion interrupted"))
+				current := generate()
+				require.ErrorContains(t, waitForSignal(t, ts.plugin.hooks.replicateSignal), "replica deletion interrupted")
+				cancelOriginal()
+				synctest.Wait()
+
+				newKey, err := replica.store.FetchKeyEntry(aliasName)
+				require.NoError(t, err)
+				require.NotEqual(t, oldKey.KeyID, newKey.KeyID)
+				require.Len(t, replica.store.ListKeyEntries(), 2)
+				replica.setScheduleKeyDeletionErr(nil)
+
+				restart := newPlugin(ts.plugin.hooks.newKMSClient, ts.plugin.hooks.newTaggingClient, ts.plugin.hooks.newSTSClient)
+				restart.SetLogger(ts.plugin.log)
+				restart.hooks.clk = ts.clockHook
+
+				if restartInStandby {
+					req = configureTagBasedRequest(t)
+					req.Configuration = strings.Replace(req.Configuration, validRegion, replicaRegion, 1)
+					ts.fakeTaggingClient.setResources([]rgtatypes.ResourceTagMapping{
+						makeTaggedResource(*oldKey.Arn, spireKeyID),
+						makeTaggedResource(*newKey.Arn, spireKeyID),
+					})
+
+					fetcher := &keyFetcher{
+						log:           restart.log,
+						kmsClient:     replica,
+						taggingClient: ts.fakeTaggingClient,
+						serverID:      validServerID,
+						trustDomain:   trustDomain,
+					}
+					entries, err := fetcher.fetchKeyEntriesWithMigration(ctx, nil, "")
+					require.NoError(t, err)
+					require.Len(t, entries, 1)
+					require.Equal(t, *newKey.Arn, entries[0].Arn)
+				}
+
+				_, err = restart.Configure(ctx, req)
+				require.NoError(t, err)
+				defer restart.cancelTasks()
+				synctest.Wait()
+
+				resp, err := restart.GetPublicKey(ctx, &keymanagerv1.GetPublicKeyRequest{KeyId: spireKeyID})
+				require.NoError(t, err)
+				require.Equal(t, current.Fingerprint, resp.PublicKey.Fingerprint)
+
+				_, err = replica.store.FetchKeyEntry(*oldKey.KeyID)
+				require.Error(t, err, "the superseded replica should be scheduled for deletion after restart")
+				aliases := replica.store.ListAliases()
+				require.Len(t, aliases, 1)
+				require.Equal(t, aliasName, *aliases[0].AliasName)
+				require.Equal(t, newKey.KeyID, aliases[0].KeyEntry.KeyID)
+			})
+		})
+	}
+}
+
+func TestReplicaCleanupPreservesCurrentAlias(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+	defer ts.plugin.cancelTasks()
+
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	replica := replicas[replicaRegion]
+	current, err := replica.store.FetchKeyEntry(aliasName)
+	require.NoError(t, err)
+	require.NoError(t, recordReplicaCleanup(ctx, replica, aliasName, *current.Arn))
+
+	ts.plugin.reconcileReplicaCleanup(ctx, replica, replicaRegion, path.Dir(aliasName)+"/")
+
+	aliased, err := replica.store.FetchKeyEntry(aliasName)
+	require.NoError(t, err)
+	require.Equal(t, current.KeyID, aliased.KeyID)
+	require.Len(t, replica.store.ListAliases(), 2)
+	require.Empty(t, replica.scheduleKeyDeletionCalls)
 }
 
 func TestDeleteSupersededReplicaRetriesWhileCreating(t *testing.T) {

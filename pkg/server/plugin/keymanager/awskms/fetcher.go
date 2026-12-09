@@ -319,10 +319,23 @@ func (kf *keyFetcher) fetchKeyEntriesWithMigration(ctx context.Context, spireTag
 		return nil, err
 	}
 
-	taggedIDs := make(map[string]bool, len(taggedEntries))
-	for _, e := range taggedEntries {
-		taggedIDs[e.PublicKey.Id] = true
+	aliasesByID := make(map[string]*keyEntry, len(aliasEntries))
+	for _, entry := range aliasEntries {
+		aliasesByID[entry.PublicKey.Id] = entry
 	}
+
+	taggedIDs := make(map[string]bool, len(taggedEntries))
+	currentEntries := taggedEntries[:0]
+	for _, entry := range taggedEntries {
+		id := entry.PublicKey.Id
+		aliased := aliasesByID[id]
+		if aliased != nil && (entry.MultiRegion || aliased.MultiRegion) && entry.Arn != aliased.Arn {
+			continue
+		}
+		taggedIDs[id] = true
+		currentEntries = append(currentEntries, entry)
+	}
+	taggedEntries = currentEntries
 
 	var migratedCount int
 	for _, entry := range aliasEntries {
