@@ -950,6 +950,11 @@ func configToDiskCertManager(serviceCertFile *bundleEndpointServingCertFile, log
 		if err != nil {
 			return nil, err
 		}
+		// A negative interval would make the file watcher panic when it
+		// starts its ticker, so reject it here instead.
+		if fileSyncInterval < 0 {
+			return nil, fmt.Errorf("file_sync_interval must not be negative: %q", serviceCertFile.RawFileSyncInterval)
+		}
 		serviceCertFile.FileSyncInterval = fileSyncInterval
 	}
 

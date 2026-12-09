@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509/pkix"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -2765,9 +2766,10 @@ func TestAgentTTL(t *testing.T) {
 
 func TestBundleEndpointServingCertFileSyncInterval(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		config   *bundleEndpointConfig
-		expected string
+		name      string
+		config    *bundleEndpointConfig
+		expected  string
+		expectErr string
 	}{
 		{
 			name:     "file_sync_interval is used when set",
@@ -2779,11 +2781,32 @@ func TestBundleEndpointServingCertFileSyncInterval(t *testing.T) {
 			config:   bundleEndpointProfileHTTPSWebServingCertFileNoSyncIntervalTest(t),
 			expected: "1h0m0s",
 		},
+		{
+			name:     "file_sync_interval defaults to 1h when zero",
+			config:   bundleEndpointProfileHTTPSWebServingCertFileSyncIntervalTest(t, "0s"),
+			expected: "1h0m0s",
+		},
+		{
+			name:      "file_sync_interval is negative",
+			config:    bundleEndpointProfileHTTPSWebServingCertFileSyncIntervalTest(t, "-5m"),
+			expectErr: `file_sync_interval must not be negative: "-5m"`,
+		},
+		{
+			name:      "file_sync_interval is invalid",
+			config:    bundleEndpointProfileHTTPSWebServingCertFileSyncIntervalTest(t, "five minutes"),
+			expectErr: `time: invalid duration "five minutes"`,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			log, hook := test.NewNullLogger()
 			federationConfig := &server.FederationConfig{BundleEndpoint: &bundle.EndpointConfig{}}
-			require.NoError(t, setBundleEndpointConfigProfile(tt.config, t.TempDir(), log, federationConfig))
+			err := setBundleEndpointConfigProfile(tt.config, t.TempDir(), log, federationConfig)
+			if tt.expectErr != "" {
+				require.EqualError(t, err, tt.expectErr)
+				require.Nil(t, federationConfig.BundleEndpoint.DiskCertManager)
+				return
+			}
+			require.NoError(t, err)
 			certManager := federationConfig.BundleEndpoint.DiskCertManager
 			require.NotNil(t, certManager)
 
@@ -2836,6 +2859,23 @@ func bundleEndpointProfileHTTPSWebServingCertFileTest(t *testing.T) *bundleEndpo
         		file_sync_interval = "5m"
         	}
         }`
+	config := new(bundleEndpointConfig)
+	require.NoError(t, hcl.Decode(config, configString))
+
+	return config
+}
+
+func bundleEndpointProfileHTTPSWebServingCertFileSyncIntervalTest(t *testing.T, fileSyncInterval string) *bundleEndpointConfig {
+	configString := fmt.Sprintf(`address = "0.0.0.0"
+        port = 8443
+        refresh_hint = "10m"
+        profile "https_web" {
+        	serving_cert_file {
+        		cert_file_path = "../../../../test/fixture/certs/svid.pem"
+        		key_file_path = "../../../../test/fixture/certs/svid_key.pem"
+        		file_sync_interval = %q
+        	}
+        }`, fileSyncInterval)
 	config := new(bundleEndpointConfig)
 	require.NoError(t, hcl.Decode(config, configString))
 
