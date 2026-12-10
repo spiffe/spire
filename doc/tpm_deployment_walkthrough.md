@@ -23,15 +23,22 @@ and agents running on hardware with TPM 2.0 support.
   device allows a single client at a time, so the agent competes with any other
   TPM consumer on the host. Whichever is used, the account running the agent
   needs read/write access to it, typically by way of the `tss` group.
-- **An endorsement certificate in the TPM**: Proof-of-residency requires the
-  server to chain the TPM's endorsement key to a manufacturer CA. Discrete TPMs
-  are generally shipped with an EK certificate in NV storage, but some firmware
-  TPMs (fTPM/PTT) are not, in which case the `tpm_devid` attestor cannot be
-  used. Verify before rolling out:
+- **An endorsement certificate the server can verify**: Proof-of-residency
+  requires the server to chain the TPM's endorsement key to a CA it trusts,
+  normally the manufacturer CA. Discrete TPMs are generally shipped with an EK
+  certificate in NV storage, but some firmware TPMs (fTPM/PTT) are not, and some
+  virtual TPMs carry one that cannot be verified: Hyper-V Generation 2 virtual
+  machines, for example, have a certificate issued by a per-host CA that cannot
+  be exported. Verify before rolling out:
 
   ```shell
   tpm2_nvread 0x1c00002 | openssl x509 -inform DER -noout -subject -issuer
   ```
+
+  A node without a certificate that chains to a CA you can obtain can only use
+  the `tpm_devid` attestor with an endorsement certificate that you issue for
+  it. That changes what the proof-of-residency shows; see
+  [Nodes without a verifiable endorsement certificate](#nodes-without-a-verifiable-endorsement-certificate).
 
 - **Provisioning tooling**: [`tpm2-tools`](https://github.com/tpm2-software/tpm2-tools)
   and [`tpm2-openssl`](https://github.com/tpm2-software/tpm2-openssl), which
@@ -192,6 +199,51 @@ what the SPIRE Agent configuration requires.
 These artifacts establish the initial hardware-bound identity that the SPIRE
 Agent will use to attest to the Server.
 
+#### Nodes without a verifiable endorsement certificate
+
+Skip this section for nodes whose endorsement certificate chains to a
+manufacturer CA.
+
+For a node whose TPM has no endorsement certificate, or one the server cannot
+verify, issue an endorsement certificate for its endorsement key while
+provisioning it. Read
+[what the proof of residency means with an issued certificate](plugin_agent_nodeattestor_tpm_devid.md#what-the-proof-of-residency-means-with-an-issued-certificate)
+first: the certificate replaces the manufacturer's statement about the TPM with
+your own.
+
+**a. Read the public part of the endorsement key:**
+
+```shell
+tpm2_createek -G rsa -c /tmp/ek.ctx -u /tmp/ek.pub.pem -f pem
+```
+
+This creates the endorsement key from the default TCG RSA 2048 template, which
+is the key the agent regenerates on every attestation. Add `-P` with the
+endorsement hierarchy authorization if one is set, and set the same value as
+`endorsement_hierarchy_password` in the agent configuration.
+
+**b. Issue a certificate for that public key from a dedicated CA:**
+
+Use a CA reserved for endorsement certificates, not the CA that signs the
+LDevIDs. The CA-specific signing step is out of scope here; with OpenSSL and the
+CA key at hand it is:
+
+```shell
+openssl x509 -new -force_pubkey ek.pub.pem \
+  -subj "/CN=node-01.example.org endorsement key" \
+  -CA endorsement-ca.crt.pem -CAkey endorsement-ca.key \
+  -days 1095 -out ek.crt.pem
+```
+
+Place the certificate on the node at `/opt/spire/conf/agent/ek.crt.pem`. The
+file must contain that single certificate in PEM format.
+
+> [!IMPORTANT]
+> The server checks the validity period of the endorsement certificate on every
+> attestation, and the agent reads the file only when it starts. Choose a
+> lifetime that covers the node's expected life or renew the certificate before
+> it expires, and restart the agent after replacing the file.
+
 ### 2. SPIRE Server Configuration
 
 Configure the `tpm_devid` attestor in the SPIRE Server configuration file
@@ -213,6 +265,13 @@ generate. Each TPM's endorsement certificate is issued by its manufacturer, so
 the trust bundle has to be assembled from the vendors' published roots and
 intermediates, and it must cover every TPM model in the fleet — a bundle that
 omits one vendor rejects those nodes at the proof-of-residency step.
+
+The exception is a node provisioned with an endorsement certificate of your own
+(see [Nodes without a verifiable endorsement certificate](#nodes-without-a-verifiable-endorsement-certificate)):
+add the CA that issued it to the same bundle. The agent sends only the
+endorsement certificate, so the certificate of the CA that signed it must be in
+the bundle. Every CA in the bundle is trusted for every agent, including agents
+with a hardware TPM.
 
 To determine what a given node needs, read its endorsement certificate and
 inspect the issuer:
@@ -249,6 +308,10 @@ If the owner hierarchy is protected, set `owner_hierarchy_password` to the same
 value used during provisioning; the agent authorizes against that hierarchy each
 time it recreates the primary key. Set `devid_password` as well if the DevID key
 was created with one.
+
+If the node was provisioned with an endorsement certificate of your own, set
+`endorsement_cert_path` to that file so the agent sends it instead of the
+certificate in the TPM.
 
 For full configuration details and a sample configuration block, please see
 the [Agent `tpm_devid` plugin documentation](plugin_agent_nodeattestor_tpm_devid.md).
