@@ -222,7 +222,7 @@ On Linux, the agent checks that the owner UID and GID of `/proc/<pid>` match the
 
 Set `allow_pidfd_uid_gid_mismatch = true` to skip the owner check on connections tracked by pidfd. For example, a gVisor gofer can connect on a workload's behalf with credentials that differ from the owner of the gofer's proc directory. The setting applies to every workload using that agent's public socket. On kernels without `SO_PEERPIDFD`, the agent always performs the owner check.
 
-Enabling this option is unsafe with the `unix` workload attestor or any external attestor that derives user or group selectors from live process credentials. These attestors can report IDs different from those recorded at connection time. With the check disabled, such a workload can receive an identity selected using those IDs even when the proc directory owner differs from the socket credentials.
+Enabling this option is unsafe with the `unix` workload attestor or any external attestor that derives user or group selectors from live process credentials. These attestors can report IDs different from those recorded at connection time.
 
 ### Workload API Rate Limiting
 
