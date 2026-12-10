@@ -5,6 +5,7 @@ package peertracker
 import (
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 
 	"github.com/sirupsen/logrus"
@@ -30,7 +31,7 @@ func (Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	}, nil
 }
 
-func (t *windowsTracker) NewWatcher(info CallerInfo) (Watcher, error) {
+func (t *windowsTracker) NewWatcher(_ net.Conn, info CallerInfo) (Watcher, error) {
 	ww, err := t.newWindowsWatcher(info, t.log)
 	if err != nil {
 		return nil, err

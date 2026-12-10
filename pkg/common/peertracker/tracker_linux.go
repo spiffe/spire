@@ -33,10 +33,6 @@ func (c Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	}, nil
 }
 
-func (l *linuxTracker) NewWatcher(info CallerInfo) (Watcher, error) {
-	return l.newSocketWatcher(nil, info)
-}
-
 func (*linuxTracker) Close() {
 }
 
@@ -53,7 +49,7 @@ type linuxWatcher struct {
 	log            logrus.FieldLogger
 }
 
-func (l *linuxTracker) newSocketWatcher(conn net.Conn, info CallerInfo) (Watcher, error) {
+func (l *linuxTracker) NewWatcher(conn net.Conn, info CallerInfo) (Watcher, error) {
 	// If PID == 0, something is wrong...
 	if info.PID == 0 {
 		return nil, errors.New("could not resolve caller information")
@@ -73,17 +69,15 @@ func (l *linuxTracker) newSocketWatcher(conn net.Conn, info CallerInfo) (Watcher
 			telemetry.CallerUID: info.UID,
 		}),
 	}
-	if conn != nil {
-		fd, err := l.peerPIDFD(conn)
-		switch {
-		case err == nil:
-			w.fd = fd
-			w.usesPIDFD = true
-			w.skipOwnerCheck = l.config.AllowPIDFDUIDGIDMismatch
-			return w, nil
-		case !errors.Is(err, unix.ENOPROTOOPT):
-			return nil, fmt.Errorf("could not get caller pidfd: %w", err)
-		}
+	fd, err := l.peerPIDFD(conn)
+	switch {
+	case err == nil:
+		w.fd = fd
+		w.usesPIDFD = true
+		w.skipOwnerCheck = l.config.AllowPIDFDUIDGIDMismatch
+		return w, nil
+	case !errors.Is(err, unix.ENOPROTOOPT):
+		return nil, fmt.Errorf("could not get caller pidfd: %w", err)
 	}
 
 	procfd, err := unix.Open(procPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)

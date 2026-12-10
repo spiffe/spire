@@ -81,7 +81,7 @@ func TestLinuxWatcherCredentials(t *testing.T) {
 						return pipe[0], err
 					}
 					caller := CallerInfo{PID: int32(os.Getpid()), UID: ids.uid, GID: ids.gid}
-					watcher, err := listener.newWatcher(conn, caller)
+					watcher, err := tracker.NewWatcher(conn, caller)
 					require.NoError(t, err)
 					defer watcher.Close()
 					if ids.wantErr == "" || (tc.pidfd && tc.allowMismatch) {
@@ -111,7 +111,7 @@ func TestLinuxWatcherPIDFDError(t *testing.T) {
 	conn, client := net.Pipe()
 	defer conn.Close()
 	defer client.Close()
-	w, err := tracker.newSocketWatcher(conn, CallerInfo{PID: int32(os.Getpid())})
+	w, err := tracker.NewWatcher(conn, CallerInfo{PID: int32(os.Getpid())})
 	require.ErrorIs(t, err, unix.EPERM)
 	require.Nil(t, w)
 }

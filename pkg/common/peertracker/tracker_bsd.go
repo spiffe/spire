@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -61,7 +62,7 @@ func (b *bsdTracker) Close() {
 	unix.Close(b.kqfd)
 }
 
-func (b *bsdTracker) NewWatcher(info CallerInfo) (Watcher, error) {
+func (b *bsdTracker) NewWatcher(_ net.Conn, info CallerInfo) (Watcher, error) {
 	// If PID == 0, something is wrong...
 	if info.PID == 0 {
 		return nil, errors.New("could not resolve caller information")

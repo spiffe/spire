@@ -54,7 +54,7 @@ func TestTrackerClose(t *testing.T) {
 	test := setupTest(t)
 
 	test.listener.Tracker.Close()
-	_, err := test.listener.Tracker.NewWatcher(CallerInfo{})
+	_, err := test.listener.Tracker.NewWatcher(nil, CallerInfo{})
 	require.Error(t, err)
 }
 

@@ -53,7 +53,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 			continue
 		}
 
-		watcher, err := l.newWatcher(conn, caller)
+		watcher, err := l.Tracker.NewWatcher(conn, caller)
 		if err != nil {
 			l.log.WithError(err).Warn("Connection failed during accept")
 			conn.Close()
@@ -70,16 +70,6 @@ func (l *Listener) Accept() (net.Conn, error) {
 
 		return wrappedConn, nil
 	}
-}
-
-// A socket-aware tracker can pin the connecting process using the accepted connection.
-func (l *Listener) newWatcher(conn net.Conn, caller CallerInfo) (Watcher, error) {
-	if tracker, ok := l.Tracker.(interface {
-		newSocketWatcher(net.Conn, CallerInfo) (Watcher, error)
-	}); ok {
-		return tracker.newSocketWatcher(conn, caller)
-	}
-	return l.Tracker.NewWatcher(caller)
 }
 
 func (l *Listener) Close() error {

@@ -18,6 +18,8 @@
 package peertracker
 
 import (
+	"net"
+
 	"github.com/sirupsen/logrus"
 )
 
@@ -29,7 +31,9 @@ type Config struct {
 
 type PeerTracker interface {
 	Close()
-	NewWatcher(CallerInfo) (Watcher, error)
+
+	// NewWatcher takes the accepted connection and the caller information obtained from it.
+	NewWatcher(conn net.Conn, caller CallerInfo) (Watcher, error)
 }
 
 type Watcher interface {
