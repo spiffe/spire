@@ -91,6 +91,7 @@ type agentConfig struct {
 	ServerAddress                 string              `hcl:"server_address" yaml:"server_address"`
 	ServerPort                    int                 `hcl:"server_port" yaml:"server_port"`
 	SocketPath                    string              `hcl:"socket_path" yaml:"socket_path"`
+	AllowPIDFDUIDGIDMismatch      bool                `hcl:"allow_pidfd_uid_gid_mismatch" yaml:"allow_pidfd_uid_gid_mismatch"`
 	DisableWorkloadAPI            bool                `hcl:"disable_workload_api" yaml:"disable_workload_api"`
 	DisableSDSAPI                 bool                `hcl:"disable_sds_api" yaml:"disable_sds_api"`
 	WorkloadX509SVIDKeyType       string              `hcl:"workload_x509_svid_key_type" yaml:"workload_x509_svid_key_type"`
@@ -110,8 +111,9 @@ type agentConfig struct {
 
 	TLSConfig *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
 
-	ConfigPath string `yaml:"-"`
-	ExpandEnv  bool   `yaml:"-"`
+	AllowPIDFDUIDGIDMismatchFlag *bool  `hcl:"-" yaml:"-"`
+	ConfigPath                   string `yaml:"-"`
+	ExpandEnv                    bool   `yaml:"-"`
 
 	// Undocumented configurables
 	ProfilingEnabled bool               `hcl:"profiling_enabled" yaml:"profiling_enabled"`
@@ -627,6 +629,13 @@ func parseFlags(name string, args []string, output io.Writer) (*agentConfig, err
 	flags.StringVar(&c.ServerAddress, "serverAddress", "", "IP address or DNS name of the SPIRE server")
 	flags.IntVar(&c.ServerPort, "serverPort", 0, "Port number of the SPIRE server")
 	flags.StringVar(&c.TrustDomain, "trustDomain", "", "The trust domain that this agent belongs to")
+	flags.BoolFunc("allowPIDFDUIDGIDMismatch", "Skip the UID/GID check for Linux workload connections tracked by socket peer pidfd", func(value string) error {
+		b, err := strconv.ParseBool(value)
+		if err == nil {
+			c.AllowPIDFDUIDGIDMismatchFlag = &b
+		}
+		return err
+	})
 	flags.BoolVar(&c.DisableWorkloadAPI, "disableWorkloadAPI", false, "Disable the SPIFFE Workload API")
 	flags.BoolVar(&c.DisableSDSAPI, "disableSDSAPI", false, "Disable the Envoy SDS API")
 	flags.StringVar(&c.TrustBundlePath, "trustBundle", "", "Path to the SPIRE server CA bundle")
@@ -667,6 +676,10 @@ func mergeInput(fileInput *Config, cliInput *agentConfig) (*Config, error) {
 		return nil, err
 	}
 
+	// An explicit false on the command line must also override the file.
+	if cliInput.AllowPIDFDUIDGIDMismatchFlag != nil {
+		c.Agent.AllowPIDFDUIDGIDMismatch = *cliInput.AllowPIDFDUIDGIDMismatchFlag
+	}
 	return c, nil
 }
 
@@ -871,6 +884,7 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 	}
 	ac.TrustDomain = td
 
+	ac.AllowPIDFDUIDGIDMismatch = c.Agent.AllowPIDFDUIDGIDMismatch
 	ac.DisableWorkloadAPI = c.Agent.DisableWorkloadAPI
 	ac.DisableSDSAPI = c.Agent.DisableSDSAPI
 	if c.Agent.endpointEnabled() {

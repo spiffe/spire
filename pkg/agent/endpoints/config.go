@@ -62,6 +62,9 @@ type Config struct {
 
 	DisableWorkloadAPI bool
 
+	// AllowPIDFDUIDGIDMismatch skips the proc directory owner check for Linux workload peers tracked by pidfd.
+	AllowPIDFDUIDGIDMismatch bool
+
 	DisableSDSAPI bool
 
 	// WorkloadAPIRateLimit configures per-selector-set rate limiting for Workload API and SDS methods.

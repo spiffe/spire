@@ -16,9 +16,10 @@ type ListenerFactory struct {
 }
 
 type Listener struct {
-	l       net.Listener
-	log     logrus.FieldLogger
-	Tracker PeerTracker
+	l                        net.Listener
+	log                      logrus.FieldLogger
+	Tracker                  PeerTracker
+	allowPIDFDUIDGIDMismatch bool
 }
 
 func newNoopLogger() *logrus.Logger {
@@ -53,10 +54,9 @@ func (l *Listener) Accept() (net.Conn, error) {
 			continue
 		}
 
-		watcher, err := l.Tracker.NewWatcher(caller)
+		watcher, err := l.newWatcher(conn, caller)
 		if err != nil {
 			l.log.WithError(err).Warn("Connection failed during accept")
-			_ = caller.Close()
 			conn.Close()
 			continue
 		}
@@ -65,12 +65,22 @@ func (l *Listener) Accept() (net.Conn, error) {
 			Conn: conn,
 			Info: AuthInfo{
 				Caller:  caller,
-				Watcher: closeOnIsAliveErr{Watcher: watcher, conn: conn, caller: caller},
+				Watcher: closeOnIsAliveErr{Watcher: watcher, conn: conn},
 			},
 		}
 
 		return wrappedConn, nil
 	}
+}
+
+// A socket-aware tracker can pin the connecting process using the accepted connection.
+func (l *Listener) newWatcher(conn net.Conn, caller CallerInfo) (Watcher, error) {
+	if tracker, ok := l.Tracker.(interface {
+		newSocketWatcher(net.Conn, CallerInfo, bool) (Watcher, error)
+	}); ok {
+		return tracker.newSocketWatcher(conn, caller, l.allowPIDFDUIDGIDMismatch)
+	}
+	return l.Tracker.NewWatcher(caller)
 }
 
 func (l *Listener) Close() error {
@@ -84,14 +94,12 @@ func (l *Listener) Addr() net.Addr {
 
 type closeOnIsAliveErr struct {
 	Watcher
-	conn   io.Closer
-	caller io.Closer
+	conn io.Closer
 }
 
 func (w closeOnIsAliveErr) IsAlive() error {
 	err := w.Watcher.IsAlive()
 	if err != nil {
-		_ = w.caller.Close()
 		_ = w.conn.Close()
 	}
 	return err

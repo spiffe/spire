@@ -597,6 +597,7 @@ func (a *Agent) newEndpoints(metrics telemetry.Metrics, mgr manager.Manager, att
 		AllowedForeignJWTClaims:       a.c.AllowedForeignJWTClaims,
 		LogSelectors:                  a.c.LogSelectors,
 		TrustDomain:                   a.c.TrustDomain,
+		AllowPIDFDUIDGIDMismatch:      a.c.AllowPIDFDUIDGIDMismatch,
 		DisableWorkloadAPI:            a.c.DisableWorkloadAPI,
 		DisableSDSAPI:                 a.c.DisableSDSAPI,
 		WorkloadAPIRateLimit:          a.c.WorkloadAPIRateLimit,
