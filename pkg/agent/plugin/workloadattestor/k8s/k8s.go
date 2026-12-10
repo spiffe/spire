@@ -776,12 +776,9 @@ func (p *Plugin) attestByPIDReference(ctx context.Context, pid int32) (*attestRe
 					selectorValues = append(selectorValues, getSelectorValuesFromWorkloadContainerStatus(containerStatus)...)
 				}
 
-				if config.EnableNamespaceLabels {
-					nsLabels, err := p.getNamespaceLabels(ctx, pod.Namespace)
-					if err != nil {
-						return nil, status.Errorf(codes.Internal, "unable to get namespace labels for %q: %v", pod.Namespace, err)
-					}
-					selectorValues = append(selectorValues, getSelectorValuesFromNamespaceLabels(nsLabels)...)
+				selectorValues, err = p.appendNamespaceLabelSelectors(ctx, config, selectorValues, pod.Namespace)
+				if err != nil {
+					return nil, err
 				}
 
 				if sigstoreVerifier != nil {
@@ -802,12 +799,9 @@ func (p *Plugin) attestByPIDReference(ctx context.Context, pid int32) (*attestRe
 				// disabled, then allow the pod selectors to be used.
 				selectorValues = append(selectorValues, getSelectorValuesFromPodInfo(pod)...)
 
-				if config.EnableNamespaceLabels {
-					nsLabels, err := p.getNamespaceLabels(ctx, pod.Namespace)
-					if err != nil {
-						return nil, status.Errorf(codes.Internal, "unable to get namespace labels for %q: %v", pod.Namespace, err)
-					}
-					selectorValues = append(selectorValues, getSelectorValuesFromNamespaceLabels(nsLabels)...)
+				selectorValues, err = p.appendNamespaceLabelSelectors(ctx, config, selectorValues, pod.Namespace)
+				if err != nil {
+					return nil, err
 				}
 			}
 
@@ -981,12 +975,9 @@ func (p *Plugin) attestByPodReference(ctx context.Context, brokerEntry *k8sBroke
 	}
 
 	selectorValues := getSelectorValuesFromPodInfo(pod)
-	if config.EnableNamespaceLabels {
-		nsLabels, err := p.getNamespaceLabels(ctx, pod.Namespace)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "unable to get namespace labels for %q: %v", pod.Namespace, err)
-		}
-		selectorValues = append(selectorValues, getSelectorValuesFromNamespaceLabels(nsLabels)...)
+	selectorValues, err = p.appendNamespaceLabelSelectors(ctx, config, selectorValues, pod.Namespace)
+	if err != nil {
+		return nil, err
 	}
 
 	return &attestReferenceResult{
@@ -1272,12 +1263,11 @@ func (p *Plugin) attestObjectReference(ctx context.Context, kubeClient client.Cl
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "unable to get config: %v", err)
 		}
-		if config.EnableNamespaceLabels && namespaced && obj.Namespace != "" {
-			nsLabels, err := p.getNamespaceLabels(ctx, obj.Namespace)
+		if namespaced && obj.Namespace != "" {
+			selectorValues, err = p.appendNamespaceLabelSelectors(ctx, config, selectorValues, obj.Namespace)
 			if err != nil {
-				return nil, status.Errorf(codes.Internal, "unable to get namespace labels for %q: %v", obj.Namespace, err)
+				return nil, err
 			}
-			selectorValues = append(selectorValues, getSelectorValuesFromNamespaceLabels(nsLabels)...)
 		}
 
 		return &attestReferenceResult{
@@ -1922,44 +1912,26 @@ func (p *Plugin) getNodeName(name string, env string) string {
 	}
 }
 
-func lookUpContainerInPod(containerID string, status corev1.PodStatus, log hclog.Logger) (*corev1.ContainerStatus, bool) {
-	for _, status := range status.ContainerStatuses {
-		// TODO: should we be keying off of the status or is the lack of a
-		// container id sufficient to know the container is not ready?
-		if status.ContainerID == "" {
-			continue
-		}
+func lookUpContainerInPod(containerID string, podStatus corev1.PodStatus, log hclog.Logger) (*corev1.ContainerStatus, bool) {
+	for _, statuses := range [][]corev1.ContainerStatus{podStatus.ContainerStatuses, podStatus.InitContainerStatuses} {
+		for _, status := range statuses {
+			// TODO: should we be keying off of the status or is the lack of a
+			// container id sufficient to know the container is not ready?
+			if status.ContainerID == "" {
+				continue
+			}
 
-		containerURL, err := url.Parse(status.ContainerID)
-		if err != nil {
-			log.With(telemetry.Error, err).
-				With(telemetry.ContainerID, status.ContainerID).
-				Error("Malformed container id")
-			continue
-		}
+			containerURL, err := url.Parse(status.ContainerID)
+			if err != nil {
+				log.With(telemetry.Error, err).
+					With(telemetry.ContainerID, status.ContainerID).
+					Error("Malformed container id")
+				continue
+			}
 
-		if containerID == containerURL.Host {
-			return &status, true
-		}
-	}
-
-	for _, status := range status.InitContainerStatuses {
-		// TODO: should we be keying off of the status or is the lack of a
-		// container id sufficient to know the container is not ready?
-		if status.ContainerID == "" {
-			continue
-		}
-
-		containerURL, err := url.Parse(status.ContainerID)
-		if err != nil {
-			log.With(telemetry.Error, err).
-				With(telemetry.ContainerID, status.ContainerID).
-				Error("Malformed container id")
-			continue
-		}
-
-		if containerID == containerURL.Host {
-			return &status, true
+			if containerID == containerURL.Host {
+				return &status, true
+			}
 		}
 	}
 
@@ -2002,6 +1974,19 @@ func (p *Plugin) getNamespaceLabels(ctx context.Context, namespace string) (map[
 	}
 
 	return obj.Labels, nil
+}
+
+// appendNamespaceLabelSelectors appends the namespace label selectors for the
+// given namespace when namespace labels are enabled.
+func (p *Plugin) appendNamespaceLabelSelectors(ctx context.Context, config *k8sConfig, selectorValues []string, namespace string) ([]string, error) {
+	if !config.EnableNamespaceLabels {
+		return selectorValues, nil
+	}
+	nsLabels, err := p.getNamespaceLabels(ctx, namespace)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "unable to get namespace labels for %q: %v", namespace, err)
+	}
+	return append(selectorValues, getSelectorValuesFromNamespaceLabels(nsLabels)...), nil
 }
 
 func getSelectorValuesFromNamespaceLabels(labels map[string]string) []string {
