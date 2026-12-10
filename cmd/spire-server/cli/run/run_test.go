@@ -1569,6 +1569,27 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "x509_ca_preparation_window is correctly parsed",
+			input: func(c *Config) {
+				c.Server.CATTL = "2400h"
+				c.Server.X509CAPreparationWindow = "1080h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, 1080*time.Hour, c.X509CAPreparationWindow)
+			},
+		},
+		{
+			msg:         "x509_ca_preparation_window cannot equal ca_ttl",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.CATTL = "24h"
+				c.Server.X509CAPreparationWindow = "24h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg: "ca_subject is defaulted when unset",
 			input: func(c *Config) {
 				c.Server.CASubject = nil

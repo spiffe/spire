@@ -77,6 +77,8 @@ type AuthorityManager interface {
 }
 
 type Config struct {
+	X509CAPreparationWindow time.Duration
+
 	CredBuilder     *credtemplate.Builder
 	CredValidator   *credvalidator.Validator
 	CA              ManagedCA
@@ -169,6 +171,7 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 	m.journal = journal
 	if currentX509CA, ok := slots[CurrentX509CASlot]; ok {
 		m.currentX509CA = currentX509CA.(*x509CASlot)
+		m.currentX509CA.preparationWindow = c.X509CAPreparationWindow
 
 		if !currentX509CA.IsEmpty() && !currentX509CA.ShouldActivateNext(now) {
 			// activate the X509 CA immediately if it is set and not within
@@ -179,6 +182,7 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 
 	if nextX509CA, ok := slots[NextX509CASlot]; ok {
 		m.nextX509CA = nextX509CA.(*x509CASlot)
+		m.nextX509CA.preparationWindow = c.X509CAPreparationWindow
 	}
 
 	if currentJWTKey, ok := slots[CurrentJWTKeySlot]; ok {
