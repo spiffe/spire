@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/spire/pkg/common/health"
+	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/server/ca/manager"
 	"github.com/spiffe/spire/proto/private/server/journal"
 	"github.com/spiffe/spire/test/clock"
@@ -101,6 +103,78 @@ func TestHealthCheckRecoversAfterSuccessfulRotation(t *testing.T) {
 
 	require.Zero(t, test.rotator.failedRotationResult())
 	require.Equal(t, healthy, test.healthChecker.RunChecks())
+}
+
+func TestRotationFailureAlert(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		message string
+		setErr  func(m *fakeCAManager, err error)
+	}{
+		{
+			name:    "X509 CA",
+			message: "Unable to rotate X509 CA",
+			setErr:  func(m *fakeCAManager, err error) { m.prepareX509CAErr = err },
+		},
+		{
+			name:    "JWT key",
+			message: "Unable to rotate JWT key",
+			setErr:  func(m *fakeCAManager, err error) { m.prepareJWTKeyErr = err },
+		},
+		{
+			name:    "WIT key",
+			message: "Unable to rotate WIT key",
+			setErr:  func(m *fakeCAManager, err error) { m.prepareWITKeyErr = err },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			test := setupTest(t)
+
+			// Move past the preparation mark so every authority attempts to
+			// prepare its next slot.
+			test.clock.Add(time.Minute + time.Second)
+			tt.setErr(test.fakeCAManager, errors.New("oh no"))
+
+			lastFailure := func() *logrus.Entry {
+				var last *logrus.Entry
+				for _, entry := range test.logHook.AllEntries() {
+					if entry.Message == tt.message {
+						last = entry
+					}
+				}
+				require.NotNil(t, last)
+				return last
+			}
+
+			// Failures up to the health threshold are logged without the
+			// alert fields.
+			for range failedRotationThreshold {
+				require.EqualError(t, test.rotator.rotate(ctx), "oh no")
+			}
+			entry := lastFailure()
+			assert.Equal(t, logrus.ErrorLevel, entry.Level)
+			assert.NotContains(t, entry.Data, telemetry.Alert)
+			assert.NotContains(t, entry.Data, telemetry.AlertType)
+			assert.NotContains(t, entry.Data, telemetry.AlertCondition)
+
+			// The failure that makes the rotator unhealthy is marked as a ca
+			// alert.
+			require.EqualError(t, test.rotator.rotate(ctx), "oh no")
+			entry = lastFailure()
+			assert.Equal(t, logrus.ErrorLevel, entry.Level)
+			assert.Equal(t, true, entry.Data[telemetry.Alert])
+			assert.Equal(t, telemetry.CAAlertType, entry.Data[telemetry.AlertType])
+			assert.Equal(t, telemetry.RotationFailedAlertCondition, entry.Data[telemetry.AlertCondition])
+			assert.Equal(t, uint64(failedRotationThreshold+1), entry.Data[telemetry.Failures])
+
+			// A fully successful rotation resets the count the alert is based
+			// on.
+			tt.setErr(test.fakeCAManager, nil)
+			require.NoError(t, test.rotator.rotate(ctx))
+			require.Zero(t, test.rotator.failedRotationResult())
+		})
+	}
 }
 
 func TestInitialize(t *testing.T) {

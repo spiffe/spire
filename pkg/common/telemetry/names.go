@@ -298,6 +298,10 @@ const (
 	// with the server for a while.
 	SynchronizeAlertType = "synchronize"
 
+	// CAAlertType tags alerts about the server failing to rotate its X509 CA,
+	// JWT key or WIT key repeatedly.
+	CAAlertType = "ca"
+
 	// LastSync tags the time of the last successful synchronization.
 	LastSync = "last_sync"
 
@@ -334,6 +338,10 @@ const (
 	// BundleRefreshOverdueAlertCondition marks a federated trust bundle that
 	// the server has failed to refresh for longer than its refresh hint.
 	BundleRefreshOverdueAlertCondition = "bundle_refresh_overdue"
+
+	// RotationFailedAlertCondition marks a server that keeps failing to rotate
+	// its X509 CA, JWT key or WIT key.
+	RotationFailedAlertCondition = "rotation_failed"
 
 	// DeprecatedServiceName tags the deprecated service name
 	DeprecatedServiceName = "deprecated_service_name"
