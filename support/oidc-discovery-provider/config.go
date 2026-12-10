@@ -47,6 +47,11 @@ type Config struct {
 	// Set the 'use' field on all keys. Required for some non-conformant JWKS clients.
 	SetKeyUse bool `hcl:"set_key_use"`
 
+	// EnableSPIFFEBundleEndpoint, if true, serves the full trust bundle, in
+	// the SPIFFE bundle format, from the /spiffe/bundle endpoint. The endpoint
+	// is disabled by default.
+	EnableSPIFFEBundleEndpoint bool `hcl:"enable_spiffe_bundle_endpoint"`
+
 	// AllowInsecureScheme, if true, causes HTTP URLs to be rendered in the
 	// returned discovery document. This option should only be used for testing purposes as HTTP does
 	// not provide the security guarantees necessary for conveying trusted public key material. In general this
