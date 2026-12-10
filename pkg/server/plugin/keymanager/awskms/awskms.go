@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
 	rgtatypes "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	"github.com/gofrs/uuid/v5"
 	"github.com/hashicorp/go-hclog"
 	keymanagerv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/keymanager/v1"
@@ -60,6 +61,9 @@ const (
 	keepActiveKeysFrequency     = time.Hour * 6
 	disposeKeysViaTagsFrequency = time.Hour * 48
 	keyThresholdForTagDiscovery = time.Hour * 24 * 14 // two weeks for tagged keys
+
+	keyDeletionPendingWindowDays = 7
+	unusedKeyDeletionTimeout     = 30 * time.Second
 )
 
 var (
@@ -387,7 +391,10 @@ func (p *Plugin) GenerateKey(ctx context.Context, req *keymanagerv1.GenerateKeyR
 
 	err = p.assignAlias(ctx, newKeyEntry)
 	if err != nil {
-		return nil, err
+		if p.aliasCallMissedKey(ctx, newKeyEntry, err) {
+			p.deleteUnusedKey(ctx, newKeyEntry.Arn)
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	p.entries[spireKeyID] = *newKeyEntry
@@ -526,9 +533,11 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 
 	pub, err := p.kmsClient.GetPublicKey(ctx, &kms.GetPublicKeyInput{KeyId: key.KeyMetadata.Arn})
 	if err != nil {
+		p.deleteUnusedKey(ctx, *key.KeyMetadata.Arn)
 		return nil, status.Errorf(codes.Internal, "failed to get public key: %v", err)
 	}
 	if pub == nil || pub.KeyId == nil || len(pub.PublicKey) == 0 {
+		p.deleteUnusedKey(ctx, *key.KeyMetadata.Arn)
 		return nil, status.Error(codes.Internal, "malformed get public key response")
 	}
 
@@ -554,7 +563,7 @@ func (p *Plugin) assignAlias(ctx context.Context, entry *keyEntry) error {
 			TargetKeyId: &entry.Arn,
 		})
 		if err != nil {
-			return status.Errorf(codes.Internal, "failed to create alias: %v", err)
+			return fmt.Errorf("failed to create alias: %w", err)
 		}
 		p.log.Debug("Alias created", aliasNameTag, entry.AliasName, keyArnTag, entry.Arn)
 	} else {
@@ -564,7 +573,7 @@ func (p *Plugin) assignAlias(ctx context.Context, entry *keyEntry) error {
 			TargetKeyId: &entry.Arn,
 		})
 		if err != nil {
-			return status.Errorf(codes.Internal, "failed to update alias: %v", err)
+			return fmt.Errorf("failed to update alias: %w", err)
 		}
 		p.log.Debug("Alias updated", aliasNameTag, entry.AliasName, keyArnTag, entry.Arn)
 
@@ -576,6 +585,52 @@ func (p *Plugin) assignAlias(ctx context.Context, entry *keyEntry) error {
 		}
 	}
 	return nil
+}
+
+// aliasCallMissedKey reports whether a failed alias call certainly left the alias
+// off the entry's key. A call can take effect even when its response is lost, and
+// alias reads are eventually consistent, so any doubt keeps the key.
+func (p *Plugin) aliasCallMissedKey(ctx context.Context, entry *keyEntry, aliasErr error) bool {
+	var apiErr smithy.APIError
+	if !errors.As(aliasErr, &apiErr) {
+		return false
+	}
+
+	// KMS rejected the call, and the SDK does not retry these errors.
+	switch apiErr.(type) {
+	case *types.InvalidAliasNameException, *types.KMSInvalidStateException, *types.NotFoundException:
+		return true
+	case *types.AlreadyExistsException:
+		return p.aliasTargetsOtherKey(ctx, entry)
+	default:
+		return apiErr.ErrorCode() == "AccessDeniedException"
+	}
+}
+
+// aliasTargetsOtherKey reports whether the entry's alias points at a key other than the entry's key.
+func (p *Plugin) aliasTargetsOtherKey(ctx context.Context, entry *keyEntry) bool {
+	resp, err := p.kmsClient.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: aws.String(entry.AliasName)})
+	if err != nil || resp == nil || resp.KeyMetadata == nil || resp.KeyMetadata.Arn == nil {
+		return false
+	}
+	return *resp.KeyMetadata.Arn != entry.Arn
+}
+
+// deleteUnusedKey schedules deletion of a key that was created but never put into use.
+func (p *Plugin) deleteUnusedKey(ctx context.Context, keyArn string) {
+	// The request may already be canceled, and the key is left behind if this call fails.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unusedKeyDeletionTimeout)
+	defer cancel()
+
+	_, err := p.kmsClient.ScheduleKeyDeletion(ctx, &kms.ScheduleKeyDeletionInput{
+		KeyId:               aws.String(keyArn),
+		PendingWindowInDays: aws.Int32(keyDeletionPendingWindowDays),
+	})
+	if err != nil {
+		p.log.Warn("Failed to schedule deletion of unused key", keyArnTag, keyArn, reasonTag, err)
+		return
+	}
+	p.log.Debug("Unused key scheduled for deletion", keyArnTag, keyArn)
 }
 
 func (p *Plugin) setCache(keyEntries []*keyEntry) {
@@ -603,7 +658,7 @@ func (p *Plugin) scheduleDeleteTask(ctx context.Context) {
 			log := p.log.With(keyArnTag, keyArn)
 			_, err := p.kmsClient.ScheduleKeyDeletion(ctx, &kms.ScheduleKeyDeletionInput{
 				KeyId:               aws.String(keyArn),
-				PendingWindowInDays: aws.Int32(7),
+				PendingWindowInDays: aws.Int32(keyDeletionPendingWindowDays),
 			})
 
 			if err == nil {
@@ -815,7 +870,7 @@ func (p *Plugin) disposeAliases(ctx context.Context) error {
 // It will delete keys that have a CreationDate value older than 48hs.
 // It will only delete keys belonging to the current trust domain and without an alias.
 // disposeKeysTask relies on how the keys description is built to do all this.
-// Key description example: `SPIRE_SERVER/{TRUST_DOMAIN}`
+// Key description example: `SPIRE_SERVER_KEY/{TRUST_DOMAIN}/{KEY_ID}`
 // Keys belonging to a server should never be without an alias.
 // The goal of this task is to remove keys that ended in this invalid state during a failure on alias assignment.
 func (p *Plugin) disposeKeysTask(ctx context.Context) {
@@ -1417,7 +1472,7 @@ func (p *Plugin) disposeKeysViaTags(ctx context.Context) error {
 			// legacy alias path does.
 			_, err := p.kmsClient.ScheduleKeyDeletion(ctx, &kms.ScheduleKeyDeletionInput{
 				KeyId:               &keyArn,
-				PendingWindowInDays: aws.Int32(7),
+				PendingWindowInDays: aws.Int32(keyDeletionPendingWindowDays),
 			})
 			// A key that is already pending deletion (for example, scheduled on
 			// a previous cycle that stopped before marking it inactive) is

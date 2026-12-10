@@ -39,8 +39,10 @@ type kmsClientFake struct {
 	describeKeyErr           error
 	describeKeyMalformed     bool
 	getPublicKeyErr          error
+	getPublicKeyMalformed    bool
 	listAliasesErr           error
 	createAliasErr           error
+	createAliasAppliedOnErr  bool
 	updateAliasErr           error
 	scheduleKeyDeletionErr   error
 	signErr                  error
@@ -224,6 +226,9 @@ func (k *kmsClientFake) GetPublicKey(_ context.Context, input *kms.GetPublicKeyI
 	if k.getPublicKeyErr != nil {
 		return nil, k.getPublicKeyErr
 	}
+	if k.getPublicKeyMalformed {
+		return &kms.GetPublicKeyOutput{}, nil
+	}
 
 	keyEntry, err := k.store.FetchKeyEntry(*input.KeyId)
 	if err != nil {
@@ -274,9 +279,12 @@ func (k *kmsClientFake) ListAliases(_ context.Context, input *kms.ListAliasesInp
 	return &kms.ListAliasesOutput{Aliases: aliasesResp}, nil
 }
 
-func (k *kmsClientFake) ScheduleKeyDeletion(_ context.Context, input *kms.ScheduleKeyDeletionInput, _ ...func(*kms.Options)) (*kms.ScheduleKeyDeletionOutput, error) {
+func (k *kmsClientFake) ScheduleKeyDeletion(ctx context.Context, input *kms.ScheduleKeyDeletionInput, _ ...func(*kms.Options)) (*kms.ScheduleKeyDeletionOutput, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if k.scheduleKeyDeletionErr != nil {
 		return nil, k.scheduleKeyDeletionErr
 	}
@@ -351,6 +359,11 @@ func (k *kmsClientFake) CreateAlias(_ context.Context, input *kms.CreateAliasInp
 	k.mu.RLock()
 	defer k.mu.RUnlock()
 	if k.createAliasErr != nil {
+		if k.createAliasAppliedOnErr {
+			if err := k.store.SaveAlias(*input.TargetKeyId, *input.AliasName); err != nil {
+				return nil, err
+			}
+		}
 		return nil, k.createAliasErr
 	}
 
