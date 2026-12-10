@@ -306,7 +306,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	var apiReadyChannels []chan struct{}
 
 	if a.c.BindAddress != nil {
-		agentEndpoints := a.newEndpoints(metrics, mgr, workloadAttestor)
+		agentEndpoints := endpoints.New(a.workloadEndpointsConfig(metrics, mgr, workloadAttestor))
 		listening := make(chan struct{})
 		apiReadyChannels = append(apiReadyChannels, listening)
 		go agentEndpoints.WaitForListening(listening)
@@ -583,8 +583,8 @@ func (a *Agent) newSVIDStoreService(cache *storecache.Cache, cat catalog.Catalog
 	return store.New(config)
 }
 
-func (a *Agent) newEndpoints(metrics telemetry.Metrics, mgr manager.Manager, attestor workload_attestor.Attestor) endpoints.Server {
-	return endpoints.New(endpoints.Config{
+func (a *Agent) workloadEndpointsConfig(metrics telemetry.Metrics, mgr manager.Manager, attestor workload_attestor.Attestor) endpoints.Config {
+	return endpoints.Config{
 		ListenerFactory:               peertracker.ListenerFactory{NewTracker: a.c.WorkloadPeerTracker.NewTracker},
 		BindAddr:                      a.c.BindAddress,
 		Attestor:                      attestor,
@@ -602,7 +602,7 @@ func (a *Agent) newEndpoints(metrics telemetry.Metrics, mgr manager.Manager, att
 		DisableWorkloadAPI:            a.c.DisableWorkloadAPI,
 		DisableSDSAPI:                 a.c.DisableSDSAPI,
 		WorkloadAPIRateLimit:          a.c.WorkloadAPIRateLimit,
-	})
+	}
 }
 
 func (a *Agent) newAdminEndpoints(metrics telemetry.Metrics, mgr manager.Manager, attestor workload_attestor.Attestor, authorizedDelegates []string) admin_api.Server {

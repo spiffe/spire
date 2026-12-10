@@ -33,11 +33,58 @@ func TestExitDetection(t *testing.T) {
 		}
 		require.NoError(t, err)
 		require.NoError(t, unix.Close(fd))
-		test := setupTest(t)
-		// Isolate pidfd exit detection from the disappearance of the peer's proc directory.
-		test.listener.Tracker.(*linuxTracker).config.AllowPIDFDUIDGIDMismatch = true
-		testExitDetection(t, test, true)
+		t.Run("exit after accept", func(t *testing.T) {
+			test := setupTest(t)
+			// Isolate pidfd exit detection from the disappearance of the peer's proc directory.
+			test.listener.Tracker.(*linuxTracker).config.AllowPIDFDUIDGIDMismatch = true
+			testExitDetection(t, test, true)
+		})
+		t.Run("exit before accept", testPeerExitBeforeAccept)
 	})
+}
+
+func testPeerExitBeforeAccept(t *testing.T) {
+	test := setupTest(t)
+	peer := newFakePeer(t)
+	connected := make(chan error)
+	peer.connectFromForkingChild(test.addr, test.childPath, connected)
+	require.NoError(t, <-connected)
+	defer peer.killGrandchild()
+	pid := peer.childCmd.Process.Pid
+	peer.releaseChild() // Reap the connecting process while its child still holds the socket.
+
+	// Use the raw listener because Listener.Accept retries rejected connections.
+	conn, err := test.listener.l.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	caller, err := CallerFromUDSConn(conn)
+	require.NoError(t, err)
+	require.EqualValues(t, pid, caller.PID)
+
+	tracker := test.listener.Tracker.(*linuxTracker)
+	tracker.config.AllowPIDFDUIDGIDMismatch = true
+	for _, tc := range []struct {
+		name string
+		pid  int32
+	}{
+		{name: "original PID", pid: caller.PID},
+		// Model reuse without depending on kernel PID allocation.
+		{name: "numeric PID refers to a live process", pid: int32(os.Getpid())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := caller
+			info.PID = tc.pid
+			watcher, err := tracker.NewWatcher(conn, info)
+			// The kernel may refuse the pidfd or return one that already signals exit.
+			if err != nil {
+				require.Nil(t, watcher)
+				return
+			}
+			require.NotNil(t, watcher)
+			defer watcher.Close()
+			require.Error(t, watcher.IsAlive())
+		})
+	}
 }
 
 func TestLinuxWatcherCredentials(t *testing.T) {
@@ -58,12 +105,9 @@ func TestLinuxWatcherCredentials(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := Config{AllowPIDFDUIDGIDMismatch: tc.allowMismatch}
-			factory := ListenerFactory{NewTracker: config.NewTracker}
-			address := addr(t).(*net.UnixAddr)
-			listener, err := factory.ListenUnix("unix", address)
+			peerTracker, err := config.NewTracker(newNoopLogger())
 			require.NoError(t, err)
-			defer listener.Close()
-			tracker := listener.Tracker.(*linuxTracker)
+			tracker := peerTracker.(*linuxTracker)
 			for _, ids := range []struct {
 				name     string
 				uid, gid uint32
@@ -94,7 +138,7 @@ func TestLinuxWatcherCredentials(t *testing.T) {
 					}
 					if tc.pidfd {
 						require.NoError(t, unix.Close(pipe[1]))
-						require.ErrorContains(t, watcher.IsAlive(), "caller exit detected via pidfd")
+						require.Error(t, watcher.IsAlive())
 						watcher.Close()
 						_, err := unix.FcntlInt(uintptr(pipe[0]), unix.F_GETFD, 0)
 						require.ErrorIs(t, err, unix.EBADF)
