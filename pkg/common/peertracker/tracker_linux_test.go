@@ -33,7 +33,10 @@ func TestExitDetection(t *testing.T) {
 		}
 		require.NoError(t, err)
 		require.NoError(t, unix.Close(fd))
-		testExitDetection(t, setupTest(t), true)
+		test := setupTest(t)
+		// Isolate pidfd exit detection from the disappearance of the peer's proc directory.
+		test.listener.Tracker.(*linuxTracker).config.AllowPIDFDUIDGIDMismatch = true
+		testExitDetection(t, test, true)
 	})
 }
 

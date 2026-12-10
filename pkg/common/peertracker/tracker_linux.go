@@ -140,39 +140,39 @@ func (l *linuxWatcher) IsAlive() error {
 			return err
 		}
 	}
-	// In addition to mitigating PID reuse on the procfs path, this check
-	// detects owner changes relevant to UID/GID-based workload attestation.
 	var stat unix.Stat_t
-	var statErr error
 	if !l.skipOwnerCheck {
-		statErr = unix.Stat(l.procPath, &stat)
+		// Call stat() before checking liveness with pidfd to ensure we
+		// are not racing with a PID reuse.
+		if err := unix.Stat(l.procPath, &stat); err != nil {
+			l.log.WithError(err).Warn("Caller exit suspected due to failed proc stat")
+			return errors.New("caller exit suspected due to failed proc stat")
+		}
 	}
 	if l.usesPIDFD {
 		// Poll after any PID-based lookup to verify it was the original caller.
 		if err := l.checkPIDFD(); err != nil {
 			return err
 		}
-		if l.skipOwnerCheck {
-			return nil
+	}
+	if !l.skipOwnerCheck {
+		// In addition to mitigating PID reuse on the procfs path -- if the PID got
+		// reused, at least we know it is by a process under the same user -- this
+		// check detects owner changes relevant to UID/GID-based workload attestation.
+		if stat.Uid != l.uid {
+			l.log.WithFields(logrus.Fields{
+				telemetry.ExpectUID:   l.uid,
+				telemetry.ReceivedUID: stat.Uid,
+			}).Warn("New process detected: process uid does not match original caller")
+			return fmt.Errorf("new process detected: process uid %v does not match original caller %v", stat.Uid, l.uid)
 		}
-	}
-	if statErr != nil {
-		l.log.WithError(statErr).Warn("Caller exit suspected due to failed proc stat")
-		return errors.New("caller exit suspected due to failed proc stat")
-	}
-	if stat.Uid != l.uid {
-		l.log.WithFields(logrus.Fields{
-			telemetry.ExpectUID:   l.uid,
-			telemetry.ReceivedUID: stat.Uid,
-		}).Warn("New process detected: process uid does not match original caller")
-		return fmt.Errorf("new process detected: process uid %v does not match original caller %v", stat.Uid, l.uid)
-	}
-	if stat.Gid != l.gid {
-		l.log.WithFields(logrus.Fields{
-			telemetry.ExpectGID:   l.gid,
-			telemetry.ReceivedGID: stat.Gid,
-		}).Warn("New process detected: process gid does not match original caller")
-		return fmt.Errorf("new process detected: process gid %v does not match original caller %v", stat.Gid, l.gid)
+		if stat.Gid != l.gid {
+			l.log.WithFields(logrus.Fields{
+				telemetry.ExpectGID:   l.gid,
+				telemetry.ReceivedGID: stat.Gid,
+			}).Warn("New process detected: process gid does not match original caller")
+			return fmt.Errorf("new process detected: process gid %v does not match original caller %v", stat.Gid, l.gid)
+		}
 	}
 
 	return nil
