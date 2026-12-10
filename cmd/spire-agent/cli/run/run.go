@@ -884,7 +884,7 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 	}
 	ac.TrustDomain = td
 
-	ac.AllowPIDFDUIDGIDMismatch = c.Agent.AllowPIDFDUIDGIDMismatch
+	ac.WorkloadPeerTracker.AllowPIDFDUIDGIDMismatch = c.Agent.AllowPIDFDUIDGIDMismatch
 	ac.DisableWorkloadAPI = c.Agent.DisableWorkloadAPI
 	ac.DisableSDSAPI = c.Agent.DisableSDSAPI
 	if c.Agent.endpointEnabled() {

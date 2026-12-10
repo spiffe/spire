@@ -20,19 +20,21 @@ const (
 )
 
 type linuxTracker struct {
+	config    Config
 	peerPIDFD func(net.Conn) (int, error)
 	log       logrus.FieldLogger
 }
 
-func newTracker(log logrus.FieldLogger) (*linuxTracker, error) {
+func (c Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	return &linuxTracker{
+		config:    c,
 		peerPIDFD: getPeerPIDFD,
 		log:       log.WithField(telemetry.Type, linuxType),
 	}, nil
 }
 
 func (l *linuxTracker) NewWatcher(info CallerInfo) (Watcher, error) {
-	return l.newSocketWatcher(nil, info, false)
+	return l.newSocketWatcher(nil, info)
 }
 
 func (*linuxTracker) Close() {
@@ -51,7 +53,7 @@ type linuxWatcher struct {
 	log            logrus.FieldLogger
 }
 
-func (l *linuxTracker) newSocketWatcher(conn net.Conn, info CallerInfo, allowMismatch bool) (Watcher, error) {
+func (l *linuxTracker) newSocketWatcher(conn net.Conn, info CallerInfo) (Watcher, error) {
 	// If PID == 0, something is wrong...
 	if info.PID == 0 {
 		return nil, errors.New("could not resolve caller information")
@@ -77,7 +79,7 @@ func (l *linuxTracker) newSocketWatcher(conn net.Conn, info CallerInfo, allowMis
 		case err == nil:
 			w.fd = fd
 			w.usesPIDFD = true
-			w.skipOwnerCheck = allowMismatch
+			w.skipOwnerCheck = l.config.AllowPIDFDUIDGIDMismatch
 			return w, nil
 		case !errors.Is(err, unix.ENOPROTOOPT):
 			return nil, fmt.Errorf("could not get caller pidfd: %w", err)

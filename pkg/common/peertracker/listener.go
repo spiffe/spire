@@ -16,10 +16,9 @@ type ListenerFactory struct {
 }
 
 type Listener struct {
-	l                        net.Listener
-	log                      logrus.FieldLogger
-	Tracker                  PeerTracker
-	allowPIDFDUIDGIDMismatch bool
+	l       net.Listener
+	log     logrus.FieldLogger
+	Tracker PeerTracker
 }
 
 func newNoopLogger() *logrus.Logger {
@@ -76,9 +75,9 @@ func (l *Listener) Accept() (net.Conn, error) {
 // A socket-aware tracker can pin the connecting process using the accepted connection.
 func (l *Listener) newWatcher(conn net.Conn, caller CallerInfo) (Watcher, error) {
 	if tracker, ok := l.Tracker.(interface {
-		newSocketWatcher(net.Conn, CallerInfo, bool) (Watcher, error)
+		newSocketWatcher(net.Conn, CallerInfo) (Watcher, error)
 	}); ok {
-		return tracker.newSocketWatcher(conn, caller, l.allowPIDFDUIDGIDMismatch)
+		return tracker.newSocketWatcher(conn, caller)
 	}
 	return l.Tracker.NewWatcher(caller)
 }

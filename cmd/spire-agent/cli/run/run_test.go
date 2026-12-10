@@ -90,7 +90,7 @@ func TestAllowPIDFDUIDGIDMismatch(t *testing.T) {
 			require.NoError(t, err)
 			config, err := NewAgentConfig(merged, nil, false)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, config.AllowPIDFDUIDGIDMismatch)
+			require.Equal(t, tc.want, config.WorkloadPeerTracker.AllowPIDFDUIDGIDMismatch)
 		})
 	}
 }

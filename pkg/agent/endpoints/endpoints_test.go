@@ -19,6 +19,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/endpoints/workload"
 	"github.com/spiffe/spire/pkg/agent/manager"
 	"github.com/spiffe/spire/pkg/common/api/middleware"
+	"github.com/spiffe/spire/pkg/common/peertracker"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/util"
 	"github.com/spiffe/spire/proto/spire/common"
@@ -159,7 +160,14 @@ func TestEndpoints(t *testing.T) {
 			log, hook := test.NewNullLogger()
 			metrics := fakemetrics.New()
 			addr := getTestAddr(t)
+			var trackerCreated bool
 			endpoints := New(Config{
+				ListenerFactory: peertracker.ListenerFactory{
+					NewTracker: func(log logrus.FieldLogger) (peertracker.PeerTracker, error) {
+						trackerCreated = true
+						return peertracker.NewTracker(log)
+					},
+				},
 				BindAddr:                    addr,
 				Log:                         log,
 				Metrics:                     metrics,
@@ -218,6 +226,7 @@ func TestEndpoints(t *testing.T) {
 				assert.NoError(t, <-errCh)
 			}()
 			waitForListening(t, endpoints, errCh)
+			require.True(t, trackerCreated)
 			target, err := util.GetTargetName(endpoints.addr)
 			require.NoError(t, err)
 

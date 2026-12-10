@@ -30,7 +30,7 @@ type bsdTracker struct {
 	log         logrus.FieldLogger
 }
 
-func newTracker(log logrus.FieldLogger) (*bsdTracker, error) {
+func (Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	kqfd, err := unix.Kqueue()
 	if err != nil {
 		return nil, err

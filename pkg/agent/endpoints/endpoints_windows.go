@@ -12,10 +12,7 @@ import (
 )
 
 func (e *Endpoints) createPipeListener() (net.Listener, error) {
-	pipeListener := &peertracker.ListenerFactory{
-		Log: e.log,
-	}
-	l, err := pipeListener.ListenPipe(e.addr.String(), &winio.PipeConfig{SecurityDescriptor: sddl.PublicListener})
+	l, err := e.listenerFactory.ListenPipe(e.addr.String(), &winio.PipeConfig{SecurityDescriptor: sddl.PublicListener})
 	if err != nil {
 		return nil, fmt.Errorf("create named pipe listener: %w", err)
 	}

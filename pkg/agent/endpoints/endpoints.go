@@ -31,14 +31,14 @@ type Server interface {
 }
 
 type Endpoints struct {
-	allowPIDFDUIDGIDMismatch bool
-	addr                     net.Addr
-	log                      logrus.FieldLogger
-	metrics                  telemetry.Metrics
-	workloadAPIServer        workload_pb.SpiffeWorkloadAPIServer
-	sdsv3Server              secret_v3.SecretDiscoveryServiceServer
-	healthServer             grpc_health_v1.HealthServer
-	apiNames                 string
+	listenerFactory   peertracker.ListenerFactory
+	addr              net.Addr
+	log               logrus.FieldLogger
+	metrics           telemetry.Metrics
+	workloadAPIServer workload_pb.SpiffeWorkloadAPIServer
+	sdsv3Server       secret_v3.SecretDiscoveryServiceServer
+	healthServer      grpc_health_v1.HealthServer
+	apiNames          string
 
 	hooks struct {
 		listening chan struct{} // Hook to signal when the server starts listening
@@ -102,15 +102,18 @@ func New(c Config) *Endpoints {
 		DisableWorkloadAPI: c.DisableWorkloadAPI,
 	})
 
+	if c.ListenerFactory.Log == nil {
+		c.ListenerFactory.Log = c.Log
+	}
 	return &Endpoints{
-		allowPIDFDUIDGIDMismatch: c.AllowPIDFDUIDGIDMismatch,
-		addr:                     c.BindAddr,
-		log:                      c.Log,
-		metrics:                  c.Metrics,
-		workloadAPIServer:        workloadAPIServer,
-		sdsv3Server:              sdsv3Server,
-		healthServer:             healthServer,
-		apiNames:                 apiNames(c.DisableWorkloadAPI, c.DisableSDSAPI),
+		listenerFactory:   c.ListenerFactory,
+		addr:              c.BindAddr,
+		log:               c.Log,
+		metrics:           c.Metrics,
+		workloadAPIServer: workloadAPIServer,
+		sdsv3Server:       sdsv3Server,
+		healthServer:      healthServer,
+		apiNames:          apiNames(c.DisableWorkloadAPI, c.DisableSDSAPI),
 		hooks: struct {
 			listening chan struct{}
 		}{

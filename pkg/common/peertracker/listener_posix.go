@@ -5,8 +5,7 @@ package peertracker
 import "net"
 
 type ListenerFactoryOS struct {
-	AllowPIDFDUIDGIDMismatch bool
-	NewUnixListener          func(network string, laddr *net.UnixAddr) (*net.UnixListener, error)
+	NewUnixListener func(network string, laddr *net.UnixAddr) (*net.UnixListener, error)
 }
 
 func (lf *ListenerFactory) ListenUnix(network string, laddr *net.UnixAddr) (*Listener, error) {
@@ -35,9 +34,8 @@ func (lf *ListenerFactory) listenUnix(network string, laddr *net.UnixAddr) (*Lis
 	}
 
 	return &Listener{
-		l:                        l,
-		Tracker:                  tracker,
-		allowPIDFDUIDGIDMismatch: lf.AllowPIDFDUIDGIDMismatch,
-		log:                      lf.Log,
+		l:       l,
+		Tracker: tracker,
+		log:     lf.Log,
 	}, nil
 }

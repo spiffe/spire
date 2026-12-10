@@ -54,7 +54,8 @@ func TestLinuxWatcherCredentials(t *testing.T) {
 		{name: "procfs with mismatch allowed", allowMismatch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			factory := ListenerFactory{AllowPIDFDUIDGIDMismatch: tc.allowMismatch}
+			config := Config{AllowPIDFDUIDGIDMismatch: tc.allowMismatch}
+			factory := ListenerFactory{NewTracker: config.NewTracker}
 			address := addr(t).(*net.UnixAddr)
 			listener, err := factory.ListenUnix("unix", address)
 			require.NoError(t, err)
@@ -102,13 +103,15 @@ func TestLinuxWatcherCredentials(t *testing.T) {
 }
 
 func TestLinuxWatcherPIDFDError(t *testing.T) {
-	tracker, err := newTracker(newNoopLogger())
+	config := Config{AllowPIDFDUIDGIDMismatch: true}
+	peerTracker, err := config.NewTracker(newNoopLogger())
 	require.NoError(t, err)
+	tracker := peerTracker.(*linuxTracker)
 	tracker.peerPIDFD = func(net.Conn) (int, error) { return -1, unix.EPERM }
 	conn, client := net.Pipe()
 	defer conn.Close()
 	defer client.Close()
-	w, err := tracker.newSocketWatcher(conn, CallerInfo{PID: int32(os.Getpid())}, true)
+	w, err := tracker.newSocketWatcher(conn, CallerInfo{PID: int32(os.Getpid())})
 	require.ErrorIs(t, err, unix.EPERM)
 	require.Nil(t, w)
 }
