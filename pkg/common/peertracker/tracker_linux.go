@@ -135,9 +135,6 @@ func (l *linuxWatcher) IsAlive() error {
 		return errors.New("caller is no longer being watched")
 	}
 
-	if l.skipOwnerCheck {
-		return l.checkPIDFD()
-	}
 	if !l.usesPIDFD {
 		if err := l.checkProc(); err != nil {
 			return err
@@ -146,11 +143,17 @@ func (l *linuxWatcher) IsAlive() error {
 	// In addition to mitigating PID reuse on the procfs path, this check
 	// detects owner changes relevant to UID/GID-based workload attestation.
 	var stat unix.Stat_t
-	statErr := unix.Stat(l.procPath, &stat)
-	// Poll after the PID-based lookup to verify it was the original caller.
+	var statErr error
+	if !l.skipOwnerCheck {
+		statErr = unix.Stat(l.procPath, &stat)
+	}
 	if l.usesPIDFD {
+		// Poll after any PID-based lookup to verify it was the original caller.
 		if err := l.checkPIDFD(); err != nil {
 			return err
+		}
+		if l.skipOwnerCheck {
+			return nil
 		}
 	}
 	if statErr != nil {
