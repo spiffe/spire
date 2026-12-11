@@ -494,22 +494,21 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 
 	if c.Server.Federation != nil {
 		if c.Server.Federation.BundleEndpoint != nil {
-			// An empty address listens on all interfaces. Any other value
-			// must be an IP address: net.ParseIP returns nil for anything
-			// else, which would also make the endpoint listen on all
-			// interfaces instead of the one the operator asked for.
-			var ip net.IP
-			if address := c.Server.Federation.BundleEndpoint.Address; address != "" {
-				ip = net.ParseIP(strings.Trim(address, "[]"))
-				if ip == nil {
-					return nil, fmt.Errorf("federation.bundle_endpoint.address %q is not a valid IP address", address)
-				}
+			address := c.Server.Federation.BundleEndpoint.Address
+			host := address
+			if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+				host = host[1 : len(host)-1]
+			}
+			addr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, strconv.Itoa(c.Server.Federation.BundleEndpoint.Port)))
+			if err != nil {
+				return nil, fmt.Errorf("could not resolve federation.bundle_endpoint.address %q: %w", address, err)
+			}
+			// Only an empty address may implicitly listen on all interfaces.
+			if address != "" && addr.IP == nil {
+				return nil, fmt.Errorf("could not resolve federation.bundle_endpoint.address %q: no IP address", address)
 			}
 			sc.Federation.BundleEndpoint = &bundle.EndpointConfig{
-				Address: &net.TCPAddr{
-					IP:   ip,
-					Port: c.Server.Federation.BundleEndpoint.Port,
-				},
+				Address: addr,
 			}
 
 			if c.Server.Federation.BundleEndpoint.RefreshHint != "" {

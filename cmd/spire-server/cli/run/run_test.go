@@ -42,11 +42,12 @@ type mergeInputCase struct {
 }
 
 type newServerConfigCase struct {
-	msg         string
-	expectError bool
-	input       func(*Config)
-	logOptions  func(t *testing.T) []log.Option
-	test        func(*testing.T, *server.Config)
+	msg                 string
+	expectError         bool
+	expectErrorContains string
+	input               func(*Config)
+	logOptions          func(t *testing.T) []log.Option
+	test                func(*testing.T, *server.Config)
 }
 
 func TestParseConfigGood(t *testing.T) {
@@ -1086,8 +1087,7 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
-			msg:         "bundle endpoint address that is a hostname should return an error",
-			expectError: true,
+			msg: "bundle endpoint resolves localhost to a loopback address",
 			input: func(c *Config) {
 				c.Server.Federation = &federationConfig{
 					BundleEndpoint: bundleEndpointProfileHTTPSSPIFFETest(t),
@@ -1095,17 +1095,31 @@ func TestNewServerConfig(t *testing.T) {
 				c.Server.Federation.BundleEndpoint.Address = "localhost"
 			},
 			test: func(t *testing.T, c *server.Config) {
-				require.Nil(t, c)
+				require.True(t, c.Federation.BundleEndpoint.Address.IP.IsLoopback())
+				require.Equal(t, 8443, c.Federation.BundleEndpoint.Address.Port)
 			},
 		},
 		{
-			msg:         "bundle endpoint address that is not an IP address should return an error",
-			expectError: true,
+			msg:                 "bundle endpoint rejects an unresolvable address",
+			expectErrorContains: `could not resolve federation.bundle_endpoint.address "127.0.0.256":`,
 			input: func(c *Config) {
 				c.Server.Federation = &federationConfig{
 					BundleEndpoint: bundleEndpointProfileHTTPSSPIFFETest(t),
 				}
 				c.Server.Federation.BundleEndpoint.Address = "127.0.0.256"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                 "bundle endpoint rejects an empty bracketed address",
+			expectErrorContains: `could not resolve federation.bundle_endpoint.address "[]": no IP address`,
+			input: func(c *Config) {
+				c.Server.Federation = &federationConfig{
+					BundleEndpoint: bundleEndpointProfileHTTPSSPIFFETest(t),
+				}
+				c.Server.Federation.BundleEndpoint.Address = "[]"
 			},
 			test: func(t *testing.T, c *server.Config) {
 				require.Nil(t, c)
@@ -2012,9 +2026,12 @@ func TestNewServerConfig(t *testing.T) {
 			}
 
 			sc, err := NewServerConfig(input, logOpts, false)
-			if testCase.expectError {
+			switch {
+			case testCase.expectErrorContains != "":
+				require.ErrorContains(t, err, testCase.expectErrorContains)
+			case testCase.expectError:
 				require.Error(t, err)
-			} else {
+			default:
 				require.NoError(t, err)
 			}
 
