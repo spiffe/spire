@@ -1,0 +1,192 @@
+#!/bin/bash
+
+# The key types that ca_key_type, agent_svid_key_type and
+# workload_x509_svid_key_type accept.
+KEY_TYPES=(ec-p256 ec-p384 rsa-2048 rsa-4096 ml-dsa-44 ml-dsa-65 ml-dsa-87)
+
+# The key type that a step gives to the keys that it is not about. The suite
+# always configures all three key types, so this does not have to be the
+# default of any of them.
+BASELINE_KEY_TYPE=ec-p256
+
+TRUST_DOMAIN_ID=spiffe://domain.test
+WORKLOAD_ID="${TRUST_DOMAIN_ID}/workload"
+NODE_ID="${TRUST_DOMAIN_ID}/node"
+
+AGENT_DATA_PATH=/opt/spire/data/agent/agent-data.json
+
+spire-server() {
+    docker compose exec -T spire-server /opt/spire/bin/spire-server "$@"
+}
+
+spire-agent() {
+    docker compose exec -T spire-agent /opt/spire/bin/spire-agent "$@"
+}
+
+# Starts a SPIRE server that has no state, with the given CA key type, and
+# registers the workload. The container is recreated, which is what discards
+# the state of the previous server.
+start-server() {
+    local ca_key_type=$1
+
+    log-info "starting server with ca_key_type=${ca_key_type}..."
+    sed "s#CA_KEY_TYPE#${ca_key_type}#" templates/server.conf > conf/server/server.conf
+    docker-up --force-recreate spire-server
+    check-server-started spire-server
+
+    spire-server bundle show > conf/agent/bootstrap.crt
+    spire-server bundle show -format spiffe > bundle.json
+
+    # Agents attest with a join token that makes them a member of
+    # the node ID, so the entry applies to every agent that the
+    # suite starts against this server.
+    spire-server entry create \
+        -parentID "${NODE_ID}" \
+        -spiffeID "${WORKLOAD_ID}" \
+        -selector "unix:uid:0"
+}
+
+write-agent-conf() {
+    local agent_svid_key_type=$1
+    local workload_x509_svid_key_type=$2
+
+    sed -e "s#JOIN_TOKEN#$(cat join-token)#" \
+        -e "s#AGENT_SVID_KEY_TYPE#${agent_svid_key_type}#" \
+        -e "s#WORKLOAD_X509_SVID_KEY_TYPE#${workload_x509_svid_key_type}#" \
+        templates/agent.conf > conf/agent/agent.conf
+}
+
+# Starts a SPIRE agent that has no state, with the given key types, and waits
+# until it can hand out the workload SVID. The container is recreated, which
+# is what discards the state of the previous agent, so the agent attests with
+# a new join token.
+start-agent() {
+    local agent_svid_key_type=$1
+    local workload_x509_svid_key_type=$2
+
+    log-info "starting agent with agent_svid_key_type=${agent_svid_key_type} and workload_x509_svid_key_type=${workload_x509_svid_key_type}..."
+    spire-server token generate -spiffeID "${NODE_ID}" \
+        | awk '{print $2}' | tr -d '\r' > join-token
+    write-agent-conf "${agent_svid_key_type}" "${workload_x509_svid_key_type}"
+    docker-up --force-recreate spire-agent
+    wait-for-workload-svid
+}
+
+# Restarts the SPIRE agent with the given key types. Unlike start-agent, the
+# agent keeps its state, including its SVID and the key of its SVID.
+restart-agent() {
+    local agent_svid_key_type=$1
+    local workload_x509_svid_key_type=$2
+
+    log-info "restarting agent with agent_svid_key_type=${agent_svid_key_type} and workload_x509_svid_key_type=${workload_x509_svid_key_type}..."
+    write-agent-conf "${agent_svid_key_type}" "${workload_x509_svid_key_type}"
+    docker compose restart spire-agent
+    wait-for-workload-svid
+}
+
+wait-for-workload-svid() {
+    local maxchecks=30
+    local interval=1
+    local i
+    for ((i=1;i<=maxchecks;i++)); do
+        if spire-agent api fetch x509 > /dev/null 2>&1; then
+            return 0
+        fi
+        sleep "${interval}"
+    done
+
+    docker compose logs spire-agent
+    fail-now "timed out waiting for the agent to hand out the workload SVID"
+}
+
+# Prints the agent SVID that the agent has stored, as PEM, with the leaf
+# certificate first. Prints nothing if it cannot be read, e.g. because the
+# agent is replacing it right now.
+agent-svid() {
+    docker compose cp "spire-agent:${AGENT_DATA_PATH}" agent-data.json > /dev/null 2>&1 || return 0
+    local cert
+    for cert in $(jq -r '.svid[]?' agent-data.json 2> /dev/null); do
+        echo "${cert}" | base64 -d 2> /dev/null || true
+    done
+}
+
+# Validates the agent SVID that the agent has stored and prints the type of
+# its key. Fails if the agent SVID cannot be read or is not valid.
+agent-svid-key-type() {
+    # The agent ID ends with the join token that the agent attested with.
+    local agent_id
+    agent_id="${TRUST_DOMAIN_ID}/spire/agent/join_token/$(cat join-token)"
+
+    agent-svid | ./keytype x509 -bundle conf/agent/bootstrap.crt -id "${agent_id}"
+}
+
+# Waits until the agent has stored an agent SVID with a key of the given type,
+# which is the case once the agent has rotated its SVID into a key of that
+# type.
+wait-for-agent-svid-key-type() {
+    local key_type=$1
+
+    local maxchecks=60
+    local interval=1
+    local i
+    for ((i=1;i<=maxchecks;i++)); do
+        if [ "$(agent-svid-key-type 2> /dev/null)" == "${key_type}" ]; then
+            log-info "agent rotated its SVID into a ${key_type} key"
+            return 0
+        fi
+        sleep "${interval}"
+    done
+
+    docker compose logs spire-agent
+    fail-now "timed out waiting for the agent to rotate its SVID into a ${key_type} key"
+}
+
+# Validates the X509 authority, the agent SVID and the SVIDs that the workload
+# fetches, and checks the type of their keys against the given key types:
+#
+# * The X509 authority is a self-signed CA certificate for the trust domain.
+# * The agent SVID and the workload X509-SVID chain up to the X509 authority
+#   and are for the expected SPIFFE ID. The private key that the workload gets
+#   belongs to its X509-SVID.
+# * The workload JWT-SVID is signed by a JWT authority in the bundle, has not
+#   expired, and is for the expected SPIFFE ID and audience. The agent also
+#   validates it through the Workload API.
+#
+# The agent has to ask the server for the JWT-SVID, since the audience has not
+# been used before, which shows that the agent and the server can still talk
+# to each other with the keys that they have.
+check-key-types() {
+    local ca_key_type=$1
+    local agent_svid_key_type=$2
+    local workload_x509_svid_key_type=$3
+
+    local got
+
+    got=$(agent-svid-key-type) || fail-now "failed to validate the agent SVID"
+    assert-equal "${agent_svid_key_type}" "${got}" "agent SVID key type"
+
+    spire-agent api fetch x509 -output json > workload-x509-svid.json \
+        || fail-now "failed to fetch the workload X509-SVID"
+    jq -r '.svids[0].x509_svid_key' workload-x509-svid.json > workload-x509-svid-key
+    got=$(jq -r '.svids[0].x509_svid' workload-x509-svid.json \
+        | ./keytype x509 -bundle conf/agent/bootstrap.crt -id "${WORKLOAD_ID}" -key workload-x509-svid-key) \
+        || fail-now "failed to validate the workload X509-SVID"
+    assert-equal "${workload_x509_svid_key_type}" "${got}" "workload X509-SVID key type"
+
+    JWT_AUDIENCE_COUNT=$((JWT_AUDIENCE_COUNT + 1))
+    local audience="audience-${JWT_AUDIENCE_COUNT}"
+    spire-agent api fetch jwt -audience "${audience}" -output json > workload-jwt-svid.json \
+        || fail-now "failed to fetch the workload JWT-SVID"
+    local token
+    token=$(jq -r '.[0].svids[0].svid' workload-jwt-svid.json)
+    got=$(echo "${token}" | ./keytype jwt -bundle bundle.json -id "${WORKLOAD_ID}" -audience "${audience}") \
+        || fail-now "failed to validate the workload JWT-SVID"
+    assert-equal "${ca_key_type}" "${got}" "JWT authority key type"
+    spire-agent api validate jwt -audience "${audience}" -svid "${token}" > /dev/null \
+        || fail-now "the agent failed to validate the workload JWT-SVID"
+
+    got=$(./keytype ca -bundle conf/agent/bootstrap.crt -id "${TRUST_DOMAIN_ID}" < /dev/null) || fail-now "failed to validate the X509 authority"
+    assert-equal "${ca_key_type}" "${got}" "X509 authority key type"
+
+    log-success "SVIDs are valid and key types are as expected: CA ${ca_key_type}, agent SVID ${agent_svid_key_type}, workload X509-SVID ${workload_x509_svid_key_type}"
+}
