@@ -5,6 +5,7 @@ package peertracker
 import (
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 
 	"github.com/sirupsen/logrus"
@@ -23,14 +24,14 @@ type windowsTracker struct {
 	sc  systemCaller
 }
 
-func newTracker(log logrus.FieldLogger) (*windowsTracker, error) {
+func (Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	return &windowsTracker{
 		log: log.WithField(telemetry.Type, windowsType),
 		sc:  &systemCall{},
 	}, nil
 }
 
-func (t *windowsTracker) NewWatcher(info CallerInfo) (Watcher, error) {
+func (t *windowsTracker) NewWatcher(_ net.Conn, info CallerInfo) (Watcher, error) {
 	ww, err := t.newWindowsWatcher(info, t.log)
 	if err != nil {
 		return nil, err

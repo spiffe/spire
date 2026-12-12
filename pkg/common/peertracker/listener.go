@@ -53,7 +53,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 			continue
 		}
 
-		watcher, err := l.Tracker.NewWatcher(caller)
+		watcher, err := l.Tracker.NewWatcher(conn, caller)
 		if err != nil {
 			l.log.WithError(err).Warn("Connection failed during accept")
 			conn.Close()

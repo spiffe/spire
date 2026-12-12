@@ -12,6 +12,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/endpoints/sdsv3"
 	"github.com/spiffe/spire/pkg/agent/endpoints/workload"
 	"github.com/spiffe/spire/pkg/agent/manager"
+	"github.com/spiffe/spire/pkg/common/peertracker"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -30,7 +31,8 @@ type WorkloadAPIRateLimitConfig struct {
 }
 
 type Config struct {
-	BindAddr net.Addr
+	BindAddr        net.Addr
+	ListenerFactory peertracker.ListenerFactory
 
 	Attestor attestor.Attestor
 

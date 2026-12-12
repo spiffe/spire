@@ -18,12 +18,22 @@
 package peertracker
 
 import (
+	"net"
+
 	"github.com/sirupsen/logrus"
 )
 
+// Config configures a peer tracker. Its zero value uses the platform defaults.
+type Config struct {
+	// AllowPIDFDUIDGIDMismatch skips the proc directory owner check for Linux peers tracked by pidfd.
+	AllowPIDFDUIDGIDMismatch bool
+}
+
 type PeerTracker interface {
 	Close()
-	NewWatcher(CallerInfo) (Watcher, error)
+
+	// NewWatcher takes the accepted connection and the caller information obtained from it.
+	NewWatcher(conn net.Conn, caller CallerInfo) (Watcher, error)
 }
 
 type Watcher interface {
@@ -35,5 +45,5 @@ type Watcher interface {
 // NewTracker creates a new platform-specific peer tracker. Close() must
 // be called when done to release associated resources.
 func NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
-	return newTracker(log)
+	return Config{}.NewTracker(log)
 }

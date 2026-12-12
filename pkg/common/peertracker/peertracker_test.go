@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -53,7 +54,7 @@ func TestTrackerClose(t *testing.T) {
 	test := setupTest(t)
 
 	test.listener.Tracker.Close()
-	_, err := test.listener.Tracker.NewWatcher(CallerInfo{})
+	_, err := test.listener.Tracker.NewWatcher(nil, CallerInfo{})
 	require.Error(t, err)
 }
 
@@ -85,9 +86,7 @@ func TestListener(t *testing.T) {
 	conn.Close()
 }
 
-func TestExitDetection(t *testing.T) {
-	test := setupTest(t)
-
+func testExitDetection(t *testing.T, test *peertrackerTest, wantPIDFD bool) {
 	// First, just test against ourselves
 	doneCh := make(chan error)
 	peer := newFakePeer(t)
@@ -147,15 +146,19 @@ func TestExitDetection(t *testing.T) {
 		require.Equal(t, logrus.WarnLevel, secondEntry.Level)
 		require.Equal(t, "Caller exit detected via kevent notification", secondEntry.Message)
 	case "linux":
-		require.EqualError(t, conn.Info.Watcher.IsAlive(), "caller exit suspected due to failed readdirent")
+		wantErr, wantLog := "caller exit suspected due to failed readdirent", "Caller exit suspected due to failed readdirent"
+		if wantPIDFD {
+			wantErr, wantLog = "caller exit detected via pidfd", "Caller exit detected via pidfd"
+		}
+		require.EqualError(t, conn.Info.Watcher.IsAlive(), wantErr)
 		require.Len(t, test.logHook.Entries, 2)
-		firstEntry := test.logHook.Entries[0]
-		require.Equal(t, logrus.WarnLevel, firstEntry.Level)
-		require.Equal(t, "Caller is no longer being watched", firstEntry.Message)
+		require.Equal(t, "Caller is no longer being watched", test.logHook.Entries[0].Message)
 		secondEntry := test.logHook.Entries[1]
 		require.Equal(t, logrus.WarnLevel, secondEntry.Level)
-		require.Equal(t, "Caller exit suspected due to failed readdirent", secondEntry.Message)
-		requireCallerExitFailedDirent(t, secondEntry.Data["error"])
+		require.Equal(t, wantLog, secondEntry.Message)
+		if !wantPIDFD {
+			require.Equal(t, syscall.ENOENT, secondEntry.Data["error"])
+		}
 	case "windows":
 		require.EqualError(t, conn.Info.Watcher.IsAlive(), "caller exit detected: exit code: 0")
 		require.Len(t, test.logHook.Entries, 2)
