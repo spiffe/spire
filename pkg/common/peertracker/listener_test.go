@@ -21,7 +21,7 @@ var errMockWatcherFailed = errors.New("create new watcher failed")
 type failingMockTracker struct{}
 
 func (failingMockTracker) Close() {}
-func (failingMockTracker) NewWatcher(CallerInfo) (Watcher, error) {
+func (failingMockTracker) NewWatcher(net.Conn, CallerInfo) (Watcher, error) {
 	return nil, errMockWatcherFailed
 }
 

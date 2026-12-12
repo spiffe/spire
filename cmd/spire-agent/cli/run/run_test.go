@@ -63,6 +63,39 @@ func TestParseFile_YAML(t *testing.T) {
 	}
 }
 
+func TestAllowPIDFDUIDGIDMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		filename, file string
+		args           []string
+		want           bool
+	}{
+		{name: "default"},
+		{name: "HCL", filename: "agent.conf", file: "agent { allow_pidfd_uid_gid_mismatch = true }", want: true},
+		{name: "YAML", filename: "agent.yaml", file: "agent:\n  allow_pidfd_uid_gid_mismatch: true\n", want: true},
+		{name: "CLI", args: []string{"-allowPIDFDUIDGIDMismatch"}, want: true},
+		{name: "CLI overrides file", filename: "agent.conf", file: "agent { allow_pidfd_uid_gid_mismatch = true }", args: []string{"-allowPIDFDUIDGIDMismatch=false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := defaultValidConfig()
+			if tc.file != "" {
+				path := filepath.Join(t.TempDir(), tc.filename)
+				require.NoError(t, os.WriteFile(path, []byte(tc.file), 0o600))
+				parsed, err := ParseFile(path, false)
+				require.NoError(t, err)
+				input.Agent.AllowPIDFDUIDGIDMismatch = parsed.Agent.AllowPIDFDUIDGIDMismatch
+			}
+			cli, err := parseFlags("run", tc.args, io.Discard)
+			require.NoError(t, err)
+			merged, err := mergeInput(input, cli)
+			require.NoError(t, err)
+			config, err := NewAgentConfig(merged, nil, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, config.WorkloadPeerTracker.AllowPIDFDUIDGIDMismatch)
+		})
+	}
+}
+
 func TestParseFile_YAMLUnknownKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(path, []byte("agent:\n  trustDomain: example.org\n"), 0o600))

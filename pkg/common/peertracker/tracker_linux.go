@@ -5,6 +5,7 @@ package peertracker
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -19,34 +20,36 @@ const (
 )
 
 type linuxTracker struct {
-	log logrus.FieldLogger
+	config    Config
+	peerPIDFD func(net.Conn) (int, error)
+	log       logrus.FieldLogger
 }
 
-func newTracker(log logrus.FieldLogger) (*linuxTracker, error) {
+func (c Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	return &linuxTracker{
-		log: log.WithField(telemetry.Type, linuxType),
+		config:    c,
+		peerPIDFD: getPeerPIDFD,
+		log:       log.WithField(telemetry.Type, linuxType),
 	}, nil
-}
-
-func (l *linuxTracker) NewWatcher(info CallerInfo) (Watcher, error) {
-	return newLinuxWatcher(info, l.log)
 }
 
 func (*linuxTracker) Close() {
 }
 
 type linuxWatcher struct {
-	gid       uint32
-	pid       int32
-	mtx       sync.Mutex
-	procPath  string
-	procfd    int
-	starttime string
-	uid       uint32
-	log       logrus.FieldLogger
+	gid            uint32
+	pid            int32
+	mtx            sync.Mutex
+	procPath       string
+	fd             int
+	usesPIDFD      bool
+	skipOwnerCheck bool
+	starttime      string
+	uid            uint32
+	log            logrus.FieldLogger
 }
 
-func newLinuxWatcher(info CallerInfo, log logrus.FieldLogger) (*linuxWatcher, error) {
+func (l *linuxTracker) NewWatcher(conn net.Conn, info CallerInfo) (Watcher, error) {
 	// If PID == 0, something is wrong...
 	if info.PID == 0 {
 		return nil, errors.New("could not resolve caller information")
@@ -54,63 +57,153 @@ func newLinuxWatcher(info CallerInfo, log logrus.FieldLogger) (*linuxWatcher, er
 
 	procPath := fmt.Sprintf("/proc/%v", info.PID)
 
-	// Grab a handle to proc first since that's the fastest thing we can do
-	procfd, err := unix.Open(procPath, unix.O_RDONLY, 0)
+	w := &linuxWatcher{
+		pid:      info.PID,
+		uid:      info.UID,
+		gid:      info.GID,
+		procPath: procPath,
+		log: l.log.WithFields(logrus.Fields{
+			telemetry.CallerGID: info.GID,
+			telemetry.PID:       info.PID,
+			telemetry.Path:      procPath,
+			telemetry.CallerUID: info.UID,
+		}),
+	}
+	fd, err := l.peerPIDFD(conn)
+	switch {
+	case err == nil:
+		w.fd = fd
+		w.usesPIDFD = true
+		w.skipOwnerCheck = l.config.AllowPIDFDUIDGIDMismatch
+		return w, nil
+	case !errors.Is(err, unix.ENOPROTOOPT):
+		return nil, fmt.Errorf("could not get caller pidfd: %w", err)
+	}
+
+	procfd, err := unix.Open(procPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("could not open caller's proc directory: %w", err)
 	}
-
 	starttime, err := getStarttime(info.PID)
 	if err != nil {
 		unix.Close(procfd)
 		return nil, err
 	}
+	w.fd = procfd
+	w.starttime = starttime
+	w.log = w.log.WithField(telemetry.StartTime, starttime)
+	return w, nil
+}
 
-	log = log.WithFields(logrus.Fields{
-		telemetry.CallerGID: info.GID,
-		telemetry.PID:       info.PID,
-		telemetry.Path:      procPath,
-		telemetry.CallerUID: info.UID,
-		telemetry.StartTime: starttime,
-	})
-
-	return &linuxWatcher{
-		gid:       info.GID,
-		pid:       info.PID,
-		procPath:  procPath,
-		procfd:    procfd,
-		starttime: starttime,
-		uid:       info.UID,
-		log:       log,
-	}, nil
+func getPeerPIDFD(conn net.Conn) (int, error) {
+	socket, ok := conn.(*net.UnixConn)
+	if !ok {
+		return -1, ErrInvalidConnection
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return -1, err
+	}
+	var pidfd int
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		pidfd, sockErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+	}); err != nil {
+		return -1, err
+	}
+	return pidfd, sockErr
 }
 
 func (l *linuxWatcher) Close() {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
-	if l.procfd < 0 {
+	if l.fd < 0 {
 		return
 	}
 
-	unix.Close(l.procfd)
-	l.procfd = -1
+	unix.Close(l.fd)
+	l.fd = -1
 }
 
 func (l *linuxWatcher) IsAlive() error {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
-	if l.procfd < 0 {
+	if l.fd < 0 {
 		l.log.Warn("Caller is no longer being watched")
 		return errors.New("caller is no longer being watched")
 	}
 
+	if !l.usesPIDFD {
+		if err := l.checkProc(); err != nil {
+			return err
+		}
+	}
+	var stat unix.Stat_t
+	if !l.skipOwnerCheck {
+		// Call stat() before checking liveness with pidfd to ensure we
+		// are not racing with a PID reuse.
+		if err := unix.Stat(l.procPath, &stat); err != nil {
+			l.log.WithError(err).Warn("Caller exit suspected due to failed proc stat")
+			return errors.New("caller exit suspected due to failed proc stat")
+		}
+	}
+	if l.usesPIDFD {
+		// Poll after any PID-based lookup to verify it was the original caller.
+		if err := l.checkPIDFD(); err != nil {
+			return err
+		}
+	}
+	if !l.skipOwnerCheck {
+		// In addition to mitigating PID reuse on the procfs path -- if the PID got
+		// reused, at least we know it is by a process under the same user -- this
+		// check detects owner changes relevant to UID/GID-based workload attestation.
+		if stat.Uid != l.uid {
+			l.log.WithFields(logrus.Fields{
+				telemetry.ExpectUID:   l.uid,
+				telemetry.ReceivedUID: stat.Uid,
+			}).Warn("New process detected: process uid does not match original caller")
+			return fmt.Errorf("new process detected: process uid %v does not match original caller %v", stat.Uid, l.uid)
+		}
+		if stat.Gid != l.gid {
+			l.log.WithFields(logrus.Fields{
+				telemetry.ExpectGID:   l.gid,
+				telemetry.ReceivedGID: stat.Gid,
+			}).Warn("New process detected: process gid does not match original caller")
+			return fmt.Errorf("new process detected: process gid %v does not match original caller %v", stat.Gid, l.gid)
+		}
+	}
+
+	return nil
+}
+
+// checkPIDFD polls without blocking and reports an error if the peer has exited.
+func (l *linuxWatcher) checkPIDFD() error {
+	fds := []unix.PollFd{{Fd: int32(l.fd), Events: unix.POLLIN}} //nolint:gosec // G115: Linux file descriptors fit in a signed 32-bit integer.
+	for {
+		n, err := unix.Poll(fds, 0)
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue
+		case err != nil:
+			l.log.WithError(err).Warn("Could not poll caller pidfd")
+			return fmt.Errorf("could not poll caller pidfd: %w", err)
+		case n != 0:
+			l.log.Warn("Caller exit detected via pidfd")
+			return errors.New("caller exit detected via pidfd")
+		default:
+			return nil
+		}
+	}
+}
+
+func (l *linuxWatcher) checkProc() error {
 	// First we will check if we can read from the original directory handle.
 	// If the process has exited since we opened it, the read should fail (i.e.
 	// the ReadDirent syscall will return -1)
 	var buf [8196]byte
-	n, err := unix.ReadDirent(l.procfd, buf[:])
+	n, err := unix.ReadDirent(l.fd, buf[:])
 	if err != nil {
 		l.log.WithError(err).Warn("Caller exit suspected due to failed readdirent")
 		return errors.New("caller exit suspected due to failed readdirent")
@@ -139,30 +232,6 @@ func (l *linuxWatcher) IsAlive() error {
 			telemetry.ReceivedStartTime: currentStarttime,
 		}).Warn("New process detected: process starttime does not match original caller")
 		return fmt.Errorf("new process detected: process starttime %v does not match original caller %v", currentStarttime, l.starttime)
-	}
-
-	// Finally, read the UID and GID off the proc directory to determine the owner. If
-	// we got beaten by a PID race when opening the proc handle originally, we can at
-	// least get to know that the race winner is running as the same user and group as
-	// the original caller by comparing it to the received CallerInfo.
-	var stat unix.Stat_t
-	if err := unix.Stat(l.procPath, &stat); err != nil {
-		l.log.WithError(err).Warn("Caller exit suspected due to failed proc stat")
-		return errors.New("caller exit suspected due to failed proc stat")
-	}
-	if stat.Uid != l.uid {
-		l.log.WithFields(logrus.Fields{
-			telemetry.ExpectUID:   l.uid,
-			telemetry.ReceivedUID: stat.Uid,
-		}).Warn("New process detected: process uid does not match original caller")
-		return fmt.Errorf("new process detected: process uid %v does not match original caller %v", stat.Uid, l.uid)
-	}
-	if stat.Gid != l.gid {
-		l.log.WithFields(logrus.Fields{
-			telemetry.ExpectGID:   l.gid,
-			telemetry.ReceivedGID: stat.Gid,
-		}).Warn("New process detected: process gid does not match original caller")
-		return fmt.Errorf("new process detected: process gid %v does not match original caller %v", stat.Gid, l.gid)
 	}
 
 	return nil

@@ -6,6 +6,6 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-func newTracker(_ logrus.FieldLogger) (PeerTracker, error) {
+func (Config) NewTracker(_ logrus.FieldLogger) (PeerTracker, error) {
 	return nil, ErrUnsupportedPlatform
 }
