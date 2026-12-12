@@ -72,6 +72,31 @@ func TestValidateAndNormalize(t *testing.T) {
 			wantErr: x509util.ErrEmptyDomain,
 		},
 		{
+			name:    "leading whitespace",
+			dns:     " example.com",
+			wantErr: x509util.ErrSurroundingWhitespace,
+		},
+		{
+			name:    "trailing whitespace",
+			dns:     "example.com ",
+			wantErr: x509util.ErrSurroundingWhitespace,
+		},
+		{
+			name:    "trailing tab",
+			dns:     "example.com\t",
+			wantErr: x509util.ErrSurroundingWhitespace,
+		},
+		{
+			name:    "leading whitespace on wildcard",
+			dns:     " *.example.com",
+			wantErr: x509util.ErrSurroundingWhitespace,
+		},
+		{
+			name:    "trailing whitespace on wildcard",
+			dns:     "*.example.com ",
+			wantErr: x509util.ErrSurroundingWhitespace,
+		},
+		{
 			name:    "emoji",
 			dns:     "💩.com",
 			wantErr: x509util.ErrNameMustBeASCII,
