@@ -128,16 +128,21 @@ func (kf *keyFetcher) fetchKeyEntryDetails(ctx context.Context, alias types.Alia
 		return nil, status.Error(codes.Internal, "malformed get public key response")
 	}
 
-	return &keyEntry{
-		Arn:       *describeResp.KeyMetadata.Arn,
-		AliasName: *alias.AliasName,
+	entry := &keyEntry{
+		Arn:         *describeResp.KeyMetadata.Arn,
+		AliasName:   *alias.AliasName,
+		MultiRegion: aws.ToBool(describeResp.KeyMetadata.MultiRegion),
 		PublicKey: &keymanagerv1.PublicKey{
 			Id:          spireKeyID,
 			Type:        keyType,
 			PkixData:    publicKeyResp.PublicKey,
 			Fingerprint: makeFingerprint(publicKeyResp.PublicKey),
 		},
-	}, nil
+	}
+	if describeResp.KeyMetadata.MultiRegionConfiguration != nil {
+		entry.MultiRegionKeyType = describeResp.KeyMetadata.MultiRegionConfiguration.MultiRegionKeyType
+	}
+	return entry, nil
 }
 
 func (kf *keyFetcher) spireKeyIDFromAlias(aliasName string) (string, bool) {
@@ -277,16 +282,21 @@ func (kf *keyFetcher) fetchKeyEntryDetailsFromArn(ctx context.Context, keyArn st
 	trustDomain := sanitizeTrustDomain(kf.trustDomain)
 	aliasName := path.Join(aliasPrefix, trustDomain, kf.serverID, encodeKeyID(spireKeyID))
 
-	return &keyEntry{
-		Arn:       *describeResp.KeyMetadata.Arn,
-		AliasName: aliasName,
+	entry := &keyEntry{
+		Arn:         *describeResp.KeyMetadata.Arn,
+		AliasName:   aliasName,
+		MultiRegion: aws.ToBool(describeResp.KeyMetadata.MultiRegion),
 		PublicKey: &keymanagerv1.PublicKey{
 			Id:          spireKeyID,
 			Type:        keyType,
 			PkixData:    publicKeyResp.PublicKey,
 			Fingerprint: makeFingerprint(publicKeyResp.PublicKey),
 		},
-	}, nil
+	}
+	if describeResp.KeyMetadata.MultiRegionConfiguration != nil {
+		entry.MultiRegionKeyType = describeResp.KeyMetadata.MultiRegionConfiguration.MultiRegionKeyType
+	}
+	return entry, nil
 }
 
 // fetchKeyEntriesWithMigration performs tag-based discovery with automatic
@@ -309,10 +319,23 @@ func (kf *keyFetcher) fetchKeyEntriesWithMigration(ctx context.Context, spireTag
 		return nil, err
 	}
 
-	taggedIDs := make(map[string]bool, len(taggedEntries))
-	for _, e := range taggedEntries {
-		taggedIDs[e.PublicKey.Id] = true
+	aliasesByID := make(map[string]*keyEntry, len(aliasEntries))
+	for _, entry := range aliasEntries {
+		aliasesByID[entry.PublicKey.Id] = entry
 	}
+
+	taggedIDs := make(map[string]bool, len(taggedEntries))
+	currentEntries := taggedEntries[:0]
+	for _, entry := range taggedEntries {
+		id := entry.PublicKey.Id
+		aliased := aliasesByID[id]
+		if aliased != nil && (entry.MultiRegion || aliased.MultiRegion) && entry.Arn != aliased.Arn {
+			continue
+		}
+		taggedIDs[id] = true
+		currentEntries = append(currentEntries, entry)
+	}
+	taggedEntries = currentEntries
 
 	var migratedCount int
 	for _, entry := range aliasEntries {

@@ -15,10 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/andres-erbsen/clock"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 	rgtatypes "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi/types"
 	"github.com/aws/smithy-go"
@@ -2590,12 +2592,12 @@ func configureTagBasedRequest(t *testing.T) *configv1.ConfigureRequest {
 
 // makeTaggedResource builds a ResourceTagMapping representing a KMS key that
 // is actively managed by the given server, with spire-key-id set.
-func makeTaggedResource(keyArn, spireKeyID, serverID, trustDomain string) rgtatypes.ResourceTagMapping {
+func makeTaggedResource(keyArn, spireKeyID string) rgtatypes.ResourceTagMapping {
 	return rgtatypes.ResourceTagMapping{
 		ResourceARN: aws.String(keyArn),
 		Tags: []rgtatypes.Tag{
-			{Key: aws.String(tagKeyServerTD), Value: aws.String(trustDomain)},
-			{Key: aws.String(tagKeyServerID), Value: aws.String(serverID)},
+			{Key: aws.String(tagKeyServerTD), Value: aws.String("test.example.org")},
+			{Key: aws.String(tagKeyServerID), Value: aws.String(validServerID)},
 			{Key: aws.String(tagKeyActive), Value: aws.String("true")},
 			{Key: aws.String(tagKeySPIREKeyID), Value: aws.String(spireKeyID)},
 		},
@@ -2631,7 +2633,7 @@ func TestConfigureWithTagBasedDiscovery(t *testing.T) {
 				},
 			},
 			taggedResources: []rgtatypes.ResourceTagMapping{
-				makeTaggedResource(tagKeyArn, tagSpireKey, validServerID, "test.example.org"),
+				makeTaggedResource(tagKeyArn, tagSpireKey),
 			},
 			expectEntryCount:       1,
 			expectTagResourceCalls: 0,
@@ -2664,7 +2666,7 @@ func TestConfigureWithTagBasedDiscovery(t *testing.T) {
 			},
 			// tagging fake already has the key — no migration needed
 			taggedResources: []rgtatypes.ResourceTagMapping{
-				makeTaggedResource(KeyArn, spireKeyID, validServerID, "test.example.org"),
+				makeTaggedResource(KeyArn, spireKeyID),
 			},
 			expectEntryCount:       1,
 			expectTagResourceCalls: 0,
@@ -2697,7 +2699,7 @@ func TestConfigureWithTagBasedDiscovery(t *testing.T) {
 				},
 			},
 			taggedResources: []rgtatypes.ResourceTagMapping{
-				makeTaggedResource(tagKeyArn, tagSpireKey, validServerID, "test.example.org"),
+				makeTaggedResource(tagKeyArn, tagSpireKey),
 			},
 			expectEntryCount:       0,
 			expectTagResourceCalls: 0,
@@ -2779,6 +2781,798 @@ func TestGenerateKeyTagBased(t *testing.T) {
 	require.Equal(t, "true", tags[tagKeyActive])
 	require.Equal(t, spireKeyID, tags[tagKeySPIREKeyID])
 	require.Equal(t, strconv.FormatInt(ts.clockHook.Now().Unix(), 10), tags[tagKeyLastUpdate])
+}
+
+func TestGenerateKeyMultiRegion(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	for _, regions := range [][]string{{}, {replicaRegion}} {
+		t.Run(fmt.Sprintf("replica_regions=%v", regions), func(t *testing.T) {
+			ts, _ := setupReplicaTest(t, regions...)
+			req := configureRequestWithDefaults(t)
+			if len(regions) > 0 {
+				req = configureReplicaRequest(t, regions...)
+			}
+			_, err := ts.plugin.Configure(ctx, req)
+			require.NoError(t, err)
+
+			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_EC_P256,
+			})
+			require.NoError(t, err)
+
+			ts.fakeKMSClient.mu.RLock()
+			defer ts.fakeKMSClient.mu.RUnlock()
+			require.Len(t, ts.fakeKMSClient.createKeyCalls, 1)
+			require.Equal(t, len(regions) > 0, aws.ToBool(ts.fakeKMSClient.createKeyCalls[0].MultiRegion))
+		})
+	}
+}
+
+// setupReplicaTest builds a plugin whose KMS clients are dispatched by region,
+// so the primary and each replica region are backed by distinct fakes. This
+// mirrors AWS, where a replica is a separate key resource in another region.
+func setupReplicaTest(t *testing.T, replicaRegions ...string) (*pluginTest, map[string]*kmsClientFake) {
+	log, logHook := test.NewNullLogger()
+	log.Level = logrus.DebugLevel
+
+	c := clock.NewMock()
+	primary := newKMSClientFake(t, c)
+	replicas := make(map[string]*kmsClientFake, len(replicaRegions))
+	for _, region := range replicaRegions {
+		replica := newKMSClientFake(t, c)
+		replicas[region] = replica
+		primary.setPeer(region, replica)
+	}
+
+	fakeSTSClient := newSTSClientFake()
+	fakeTaggingClient := newTaggingClientFake()
+	p := newPlugin(
+		func(cfg aws.Config) (kmsClient, error) {
+			if replica, ok := replicas[cfg.Region]; ok {
+				return replica, nil
+			}
+			return primary, nil
+		},
+		func(aws.Config) (taggingClient, error) { return fakeTaggingClient, nil },
+		func(aws.Config) (stsClient, error) { return fakeSTSClient, nil },
+	)
+	km := new(keymanager.V1)
+	plugintest.Load(t, builtin(p), km, plugintest.Log(log))
+
+	p.hooks.clk = c
+	p.hooks.replicateSignal = make(chan error, 10)
+
+	return &pluginTest{
+		plugin:            p,
+		fakeKMSClient:     primary,
+		fakeSTSClient:     fakeSTSClient,
+		fakeTaggingClient: fakeTaggingClient,
+		logHook:           logHook,
+		clockHook:         c,
+	}, replicas
+}
+
+func configureReplicaRequest(t *testing.T, replicaRegions ...string) *configv1.ConfigureRequest {
+	return configureReplicaRequestWithKeyPolicy(t, "", replicaRegions...)
+}
+
+func configureReplicaRequestWithKeyPolicy(t *testing.T, keyPolicyFile string, replicaRegions ...string) *configv1.ConfigureRequest {
+	regions, err := json.Marshal(replicaRegions)
+	require.NoError(t, err)
+
+	return &configv1.ConfigureRequest{
+		CoreConfiguration: &configv1.CoreConfiguration{TrustDomain: "test.example.org"},
+		HclConfiguration: fmt.Sprintf(`{
+			"access_key_id": %q,
+			"secret_access_key": %q,
+			"region": %q,
+			"key_identifier_file": %q,
+			"key_policy_file": %q,
+			"enable_tag_based_key_discovery": true,
+			"replica_regions": %s
+		}`, validAccessKeyID, validSecretAccessKey, validRegion, getKeyIdentifierFile(t), keyPolicyFile, regions),
+	}
+}
+
+// TestReplicateKey covers the happy path: a new key is replicated into every
+// configured region and given an alias there, since AWS copies neither aliases
+// nor tags to a replica.
+func TestReplicateKey(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	ts.fakeKMSClient.mu.RLock()
+	replicateCalls := ts.fakeKMSClient.replicateKeyCalls
+	ts.fakeKMSClient.mu.RUnlock()
+	require.Len(t, replicateCalls, 1)
+	require.Equal(t, replicaRegion, *replicateCalls[0].ReplicaRegion)
+
+	// The replica must carry the SPIRE tags, including spire-key-id. Without
+	// it the replica satisfies the tag-discovery filter but cannot be mapped
+	// back to a SPIRE key, so it is found and then discarded.
+	tags := make(map[string]string, len(replicateCalls[0].Tags))
+	for _, tag := range replicateCalls[0].Tags {
+		tags[*tag.TagKey] = *tag.TagValue
+	}
+	require.Equal(t, spireKeyID, tags[tagKeySPIREKeyID])
+	require.Equal(t, "test.example.org", tags[tagKeyServerTD])
+	require.Equal(t, "true", tags[tagKeyActive])
+
+	// The alias must exist in the replica region, or a server running there
+	// cannot discover the key.
+	replicaAliases := replicas[replicaRegion].store.ListAliases()
+	require.Len(t, replicaAliases, 1)
+	require.Equal(t, aliasName, *replicaAliases[0].AliasName)
+}
+
+// TestReplicateKeyDeletesSupersededReplica verifies that rotation cleans up the
+// replica it displaced. AWS will not finish deleting a multi-Region primary
+// while any replica of it survives, so skipping this leaks a key per rotation.
+func TestReplicateKeyDeletesSupersededReplica(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+
+	generate := func() {
+		_, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+			KeyId:   spireKeyID,
+			KeyType: keymanagerv1.KeyType_EC_P256,
+		})
+		require.NoError(t, err)
+		require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+	}
+
+	generate()
+	generate()
+
+	replica := replicas[replicaRegion]
+	replica.mu.RLock()
+	deletions := replica.scheduleKeyDeletionCalls
+	replica.mu.RUnlock()
+	require.Len(t, deletions, 1, "the superseded replica should be scheduled for deletion exactly once")
+
+	// The alias in the replica region must point at the surviving key, never
+	// at one pending deletion, which would fail plugin configuration there.
+	replicaAliases := replica.store.ListAliases()
+	require.Len(t, replicaAliases, 1)
+	require.NotEqual(t, deletions[0], *replicaAliases[0].KeyEntry.KeyID)
+}
+
+func TestReplicaCleanupResumesAfterRestart(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	const trustDomain = "test.example.org"
+
+	for _, restartInStandby := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart-in-standby=%v", restartInStandby), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts, replicas := setupReplicaTest(t, replicaRegion)
+				req := configureReplicaRequest(t, replicaRegion)
+				_, err := ts.plugin.Configure(ctx, req)
+				require.NoError(t, err)
+				cancelOriginal := ts.plugin.cancelTasks
+				defer cancelOriginal()
+
+				generate := func() *keymanagerv1.PublicKey {
+					resp, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+						KeyId:   spireKeyID,
+						KeyType: keymanagerv1.KeyType_EC_P256,
+					})
+					require.NoError(t, err)
+					return resp.PublicKey
+				}
+
+				generate()
+				require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+				replica := replicas[replicaRegion]
+				oldKey, err := replica.store.FetchKeyEntry(aliasName)
+				require.NoError(t, err)
+				replica.setScheduleKeyDeletionErr(errors.New("replica deletion interrupted"))
+				current := generate()
+				require.ErrorContains(t, waitForSignal(t, ts.plugin.hooks.replicateSignal), "replica deletion interrupted")
+				cancelOriginal()
+				synctest.Wait()
+
+				newKey, err := replica.store.FetchKeyEntry(aliasName)
+				require.NoError(t, err)
+				require.NotEqual(t, oldKey.KeyID, newKey.KeyID)
+				require.Len(t, replica.store.ListKeyEntries(), 2)
+				replica.setScheduleKeyDeletionErr(nil)
+
+				restart := newPlugin(ts.plugin.hooks.newKMSClient, ts.plugin.hooks.newTaggingClient, ts.plugin.hooks.newSTSClient)
+				restart.SetLogger(ts.plugin.log)
+				restart.hooks.clk = ts.clockHook
+
+				if restartInStandby {
+					req = configureTagBasedRequest(t)
+					req.Configuration = strings.Replace(req.Configuration, validRegion, replicaRegion, 1)
+					ts.fakeTaggingClient.setResources([]rgtatypes.ResourceTagMapping{
+						makeTaggedResource(*oldKey.Arn, spireKeyID),
+						makeTaggedResource(*newKey.Arn, spireKeyID),
+					})
+
+					fetcher := &keyFetcher{
+						log:           restart.log,
+						kmsClient:     replica,
+						taggingClient: ts.fakeTaggingClient,
+						serverID:      validServerID,
+						trustDomain:   trustDomain,
+					}
+					entries, err := fetcher.fetchKeyEntriesWithMigration(ctx, nil, "")
+					require.NoError(t, err)
+					require.Len(t, entries, 1)
+					require.Equal(t, *newKey.Arn, entries[0].Arn)
+				}
+
+				_, err = restart.Configure(ctx, req)
+				require.NoError(t, err)
+				defer restart.cancelTasks()
+				synctest.Wait()
+
+				resp, err := restart.GetPublicKey(ctx, &keymanagerv1.GetPublicKeyRequest{KeyId: spireKeyID})
+				require.NoError(t, err)
+				require.Equal(t, current.Fingerprint, resp.PublicKey.Fingerprint)
+
+				_, err = replica.store.FetchKeyEntry(*oldKey.KeyID)
+				require.Error(t, err, "the superseded replica should be scheduled for deletion after restart")
+				aliases := replica.store.ListAliases()
+				require.Len(t, aliases, 1)
+				require.Equal(t, aliasName, *aliases[0].AliasName)
+				require.Equal(t, newKey.KeyID, aliases[0].KeyEntry.KeyID)
+			})
+		})
+	}
+}
+
+func TestReplicaCleanupPreservesCurrentAlias(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+	defer ts.plugin.cancelTasks()
+
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	replica := replicas[replicaRegion]
+	current, err := replica.store.FetchKeyEntry(aliasName)
+	require.NoError(t, err)
+	require.NoError(t, recordReplicaCleanup(ctx, replica, aliasName, *current.Arn))
+
+	ts.plugin.reconcileReplicaCleanup(ctx, replica, replicaRegion, path.Dir(aliasName)+"/")
+
+	aliased, err := replica.store.FetchKeyEntry(aliasName)
+	require.NoError(t, err)
+	require.Equal(t, current.KeyID, aliased.KeyID)
+	require.Len(t, replica.store.ListAliases(), 2)
+	require.Empty(t, replica.scheduleKeyDeletionCalls)
+}
+
+func TestDeleteSupersededReplicaRetriesWhileCreating(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	const replicaKeyArn = fakeKeyArnPrefix + keyID
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+	replica := replicas[replicaRegion]
+	replica.store.SaveKeyEntry(&fakeKeyEntry{
+		KeyID:    aws.String(keyID),
+		KeyState: types.KeyStateCreating,
+	})
+
+	err := ts.plugin.deleteSupersededReplica(ctx, replicaKeyArn, keyID, replicaRegion, replica)
+	var invalidState *types.KMSInvalidStateException
+	require.ErrorAs(t, err, &invalidState)
+
+	replica.setKeyState(keyID, types.KeyStateEnabled)
+	require.NoError(t, ts.plugin.deleteSupersededReplica(ctx, replicaKeyArn, keyID, replicaRegion, replica))
+	require.NoError(t, ts.plugin.deleteSupersededReplica(ctx, replicaKeyArn, keyID, replicaRegion, replica))
+}
+
+func TestReplicateKeyDeletesReplicaSkippedByRotation(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+
+	generate := func() string {
+		_, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+			KeyId:   spireKeyID,
+			KeyType: keymanagerv1.KeyType_EC_P256,
+		})
+		require.NoError(t, err)
+
+		ts.plugin.mu.RLock()
+		keyArn := ts.plugin.entries[spireKeyID].Arn
+		ts.plugin.mu.RUnlock()
+		keyID, ok := parseKeyIDFromArn(keyArn)
+		require.True(t, ok)
+		return keyID
+	}
+
+	firstKeyID := generate()
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	ts.fakeKMSClient.setReplicateKeyErr(errors.New("replica region unreachable"))
+	secondKeyID := generate()
+	require.Error(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	thirdKeyID := generate()
+	ts.fakeKMSClient.setReplicateKeyErr(nil)
+	ts.clockHook.Add(time.Second)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	replicaAliases := replicas[replicaRegion].store.ListAliases()
+	require.Len(t, replicaAliases, 1)
+	require.Equal(t, thirdKeyID, *replicaAliases[0].KeyEntry.KeyID)
+
+	replicas[replicaRegion].mu.RLock()
+	deletions := append([]string(nil), replicas[replicaRegion].scheduleKeyDeletionCalls...)
+	replicas[replicaRegion].mu.RUnlock()
+	require.ElementsMatch(t, []string{firstKeyID, secondKeyID}, deletions)
+}
+
+func TestConfigureReconcilesExistingMultiRegionKeys(t *testing.T) {
+	const firstRegion, newRegion = "ap-northeast-1", "eu-west-1"
+	ts, replicas := setupReplicaTest(t, firstRegion, newRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, firstRegion))
+	require.NoError(t, err)
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+	replicas[firstRegion].store.DeleteAlias(aliasName)
+
+	_, err = ts.plugin.Configure(ctx, configureReplicaRequest(t, firstRegion, newRegion))
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+	}
+	require.Len(t, replicas[firstRegion].store.ListAliases(), 1)
+	require.Len(t, replicas[newRegion].store.ListAliases(), 1)
+}
+
+func TestReplicaRefreshWorker(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+
+	for _, tagBased := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tag-based=%v", tagBased), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts, replicas := setupReplicaTest(t, replicaRegion)
+				req := configureReplicaRequest(t, replicaRegion)
+				if !tagBased {
+					req.HclConfiguration = strings.Replace(req.HclConfiguration, `"enable_tag_based_key_discovery": true`, `"enable_tag_based_key_discovery": false`, 1)
+				}
+				_, err := ts.plugin.Configure(ctx, req)
+				require.NoError(t, err)
+				defer ts.plugin.cancelTasks()
+
+				_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+					KeyId:   spireKeyID,
+					KeyType: keymanagerv1.KeyType_EC_P256,
+				})
+				require.NoError(t, err)
+				require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+				replica := replicas[replicaRegion]
+				refreshedAt := ts.clockHook.Now().Add(refreshAliasesFrequency)
+				ts.clockHook.Add(refreshAliasesFrequency)
+				synctest.Wait()
+				aliases := replica.store.ListAliases()
+				require.Len(t, aliases, 1)
+				require.Equal(t, refreshedAt, *aliases[0].KeyEntry.AliasLastUpdatedDate)
+
+				replica.mu.RLock()
+				calls := append([]kms.TagResourceInput(nil), replica.tagResourceCalls...)
+				replica.mu.RUnlock()
+				if tagBased {
+					require.Len(t, calls, 1)
+					require.Equal(t, aliases[0].KeyEntry.Arn, calls[0].KeyId)
+					require.Equal(t, []types.Tag{{
+						TagKey:   aws.String(tagKeyLastUpdate),
+						TagValue: aws.String(strconv.FormatInt(refreshedAt.Unix(), 10)),
+					}}, calls[0].Tags)
+				} else {
+					require.Empty(t, calls)
+				}
+			})
+		})
+	}
+}
+
+func TestRefreshReplicaMetadataSkipsAliasPointingAtAnotherKey(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	replica := replicas[replicaRegion]
+	const otherKeyID = "another-key"
+	replica.store.SaveKeyEntry(&fakeKeyEntry{KeyID: aws.String(otherKeyID)})
+	require.NoError(t, replica.store.SaveAlias(otherKeyID, aliasName))
+	before := ts.clockHook.Now()
+	ts.clockHook.Add(time.Hour)
+	ts.plugin.refreshReplicaMetadata(ctx, replicaRegion, replica)
+
+	aliases := replica.store.ListAliases()
+	require.Len(t, aliases, 1)
+	require.Equal(t, otherKeyID, *aliases[0].KeyEntry.KeyID)
+	require.Equal(t, before, *aliases[0].KeyEntry.AliasLastUpdatedDate)
+	require.Empty(t, replica.tagResourceCalls)
+}
+
+func TestConfigureDoesNotReconcileSingleRegionKeys(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, _ := setupReplicaTest(t, replicaRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureRequestWithDefaults(t))
+	require.NoError(t, err)
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+
+	_, err = ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+
+	require.Never(t, func() bool {
+		ts.fakeKMSClient.mu.RLock()
+		defer ts.fakeKMSClient.mu.RUnlock()
+		return len(ts.fakeKMSClient.replicateKeyCalls) > 0
+	}, 100*time.Millisecond, time.Millisecond)
+}
+
+func TestConfigureDoesNotReconcileReplicaKeys(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, _ := setupReplicaTest(t, replicaRegion)
+	ts.fakeKMSClient.setEntries([]fakeKeyEntry{
+		{
+			AliasName:          aws.String(aliasName),
+			KeyID:              aws.String(keyID),
+			KeySpec:            types.KeySpecEccNistP256,
+			Enabled:            true,
+			PublicKey:          []byte("public key"),
+			MultiRegion:        true,
+			MultiRegionKeyType: types.MultiRegionKeyTypeReplica,
+		},
+	})
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+
+	require.Never(t, func() bool {
+		ts.fakeKMSClient.mu.RLock()
+		defer ts.fakeKMSClient.mu.RUnlock()
+		return len(ts.fakeKMSClient.replicateKeyCalls) > 0
+	}, 100*time.Millisecond, time.Millisecond)
+}
+
+func TestReplicateKeyPreservesPolicyAndDescription(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	for _, tt := range []struct {
+		name             string
+		configureRequest func(*testing.T) *configv1.ConfigureRequest
+		account          string
+		roleARN          string
+		policy           string
+	}{
+		{
+			name: "generated policy",
+			configureRequest: func(t *testing.T) *configv1.ConfigureRequest {
+				return configureReplicaRequest(t, replicaRegion)
+			},
+			account: "example-account-id",
+			roleARN: "arn:aws:sts::example-account-id:assumed-role/example-assumed-role-name/example-instance-id",
+			policy:  roleBasedPolicy,
+		},
+		{
+			name: "configured policy",
+			configureRequest: func(t *testing.T) *configv1.ConfigureRequest {
+				return configureReplicaRequestWithKeyPolicy(t, getCustomPolicyFile(t), replicaRegion)
+			},
+			policy: customPolicy,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, _ := setupReplicaTest(t, replicaRegion)
+			ts.fakeSTSClient.setGetCallerIdentityAccount(tt.account)
+			ts.fakeSTSClient.setGetCallerIdentityArn(tt.roleARN)
+			ts.fakeKMSClient.setExpectedKeyPolicy(aws.String(tt.policy))
+
+			_, err := ts.plugin.Configure(ctx, tt.configureRequest(t))
+			require.NoError(t, err)
+			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_EC_P256,
+			})
+			require.NoError(t, err)
+			require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+			ts.fakeKMSClient.mu.RLock()
+			replicateCalls := append([]kms.ReplicateKeyInput(nil), ts.fakeKMSClient.replicateKeyCalls...)
+			ts.fakeKMSClient.mu.RUnlock()
+			require.Len(t, replicateCalls, 1)
+			replicateCall := replicateCalls[0]
+			require.Equal(t, tt.policy, aws.ToString(replicateCall.Policy))
+			require.Equal(t, ts.plugin.descriptionFromSpireKeyID(spireKeyID), aws.ToString(replicateCall.Description))
+		})
+	}
+}
+
+func TestReplicateKeyWaitsUntilReplicaIsEnabled(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	firstAliases := replicas[replicaRegion].store.ListAliases()
+	require.Len(t, firstAliases, 1)
+	firstKeyID := *firstAliases[0].KeyEntry.KeyID
+
+	ts.fakeKMSClient.setReplicateKeyState(types.KeyStateCreating)
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, waitForSignal(t, ts.plugin.hooks.replicateSignal), errReplicaCreating)
+	for _, entry := range ts.logHook.AllEntries() {
+		require.NotEqual(t, logrus.ErrorLevel, entry.Level, entry.Message)
+	}
+
+	ts.plugin.mu.RLock()
+	secondKeyArn := ts.plugin.entries[spireKeyID].Arn
+	ts.plugin.mu.RUnlock()
+	secondKeyID, ok := parseKeyIDFromArn(secondKeyArn)
+	require.True(t, ok)
+
+	aliasesWhileCreating := replicas[replicaRegion].store.ListAliases()
+	require.Len(t, aliasesWhileCreating, 1)
+	require.Equal(t, firstKeyID, *aliasesWhileCreating[0].KeyEntry.KeyID)
+	require.Empty(t, replicas[replicaRegion].scheduleKeyDeletionCalls)
+
+	replicas[replicaRegion].setKeyState(secondKeyID, types.KeyStateEnabled)
+	ts.clockHook.Add(time.Second)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	ts.fakeKMSClient.mu.RLock()
+	require.Len(t, ts.fakeKMSClient.replicateKeyCalls, 2, "polling must use DescribeKey")
+	ts.fakeKMSClient.mu.RUnlock()
+
+	enabledAliases := replicas[replicaRegion].store.ListAliases()
+	require.Len(t, enabledAliases, 1)
+	require.Equal(t, secondKeyID, *enabledAliases[0].KeyEntry.KeyID)
+	require.Equal(t, []string{firstKeyID}, replicas[replicaRegion].scheduleKeyDeletionCalls)
+}
+
+// TestReplicateKeyRetries verifies that a failing region is retried rather than
+// dropped: the alternative is a silently stale replica until the next rotation.
+func TestReplicateKeyRetries(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+
+	ts.fakeKMSClient.setReplicateKeyErr(errors.New("replica region unreachable"))
+
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err, "replication failure must not fail key generation")
+
+	err = waitForSignal(t, ts.plugin.hooks.replicateSignal)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "replica region unreachable")
+
+	// Recover, then let the retry through.
+	ts.fakeKMSClient.setReplicateKeyErr(nil)
+	ts.clockHook.Add(time.Second)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	require.Len(t, replicas[replicaRegion].store.ListAliases(), 1)
+}
+
+// TestReplicateKeyDiscardsSupersededRequest verifies that a request left over
+// from an earlier rotation is dropped rather than replicated. Replaying it
+// would repoint the replica alias back at a key that has since been superseded.
+func TestReplicateKeyDiscardsSupersededRequest(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, replicaRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, replicaRegion))
+	require.NoError(t, err)
+
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	ts.plugin.mu.RLock()
+	supersededArn := ts.plugin.entries[spireKeyID].Arn
+	ts.plugin.mu.RUnlock()
+
+	// Rotate, so the first key is no longer current.
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	ts.fakeKMSClient.mu.RLock()
+	callsBefore := len(ts.fakeKMSClient.replicateKeyCalls)
+	ts.fakeKMSClient.mu.RUnlock()
+
+	currentAliases := replicas[replicaRegion].store.ListAliases()
+	require.Len(t, currentAliases, 1)
+	currentTarget := *currentAliases[0].KeyEntry.KeyID
+
+	// Replay the request belonging to the superseded key.
+	ts.plugin.replicate[replicaRegion].add(replicateRequest{
+		spireKeyID: spireKeyID,
+		keyArn:     supersededArn,
+		aliasName:  aliasName,
+	})
+	require.NoError(t, waitForSignal(t, ts.plugin.hooks.replicateSignal))
+
+	ts.fakeKMSClient.mu.RLock()
+	callsAfter := len(ts.fakeKMSClient.replicateKeyCalls)
+	ts.fakeKMSClient.mu.RUnlock()
+	require.Equal(t, callsBefore, callsAfter, "a superseded request must not be replicated")
+
+	aliasesAfter := replicas[replicaRegion].store.ListAliases()
+	require.Len(t, aliasesAfter, 1)
+	require.Equal(t, currentTarget, *aliasesAfter[0].KeyEntry.KeyID, "the replica alias must still point at the current key")
+}
+
+// TestReplicateKeyIsolatesFailingRegion is the reason replication uses a queue
+// per region. A region that cannot be reached must not hold up the others: with
+// a single shared queue, the retries for the failing region would starve every
+// later key, so the healthy region would never see the second key.
+func TestReplicateKeyIsolatesFailingRegion(t *testing.T) {
+	const healthyRegion, failingRegion = "eu-west-1", "ap-northeast-1"
+	ts, replicas := setupReplicaTest(t, healthyRegion, failingRegion)
+
+	_, err := ts.plugin.Configure(ctx, configureReplicaRequest(t, healthyRegion, failingRegion))
+	require.NoError(t, err)
+
+	replicas[failingRegion].setCreateAliasesErr("region unreachable")
+
+	generate := func() {
+		_, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+			KeyId:   spireKeyID,
+			KeyType: keymanagerv1.KeyType_EC_P256,
+		})
+		require.NoError(t, err, "an unreachable replica region must not fail key generation")
+	}
+
+	generate()
+	require.Eventually(t, func() bool {
+		return len(replicas[healthyRegion].store.ListAliases()) == 1
+	}, testTimeout, time.Millisecond, "the healthy region should replicate the first key")
+
+	// Rotate. The failing region is still retrying the first key; the healthy
+	// region must nonetheless pick this one up.
+	generate()
+
+	ts.plugin.mu.RLock()
+	currentArn := ts.plugin.entries[spireKeyID].Arn
+	ts.plugin.mu.RUnlock()
+	currentKeyID, ok := parseKeyIDFromArn(currentArn)
+	require.True(t, ok)
+
+	require.Eventually(t, func() bool {
+		aliases := replicas[healthyRegion].store.ListAliases()
+		return len(aliases) == 1 && *aliases[0].KeyEntry.KeyID == currentKeyID
+	}, testTimeout, time.Millisecond, "the healthy region should not be starved by the failing one")
+
+	require.Empty(t, replicas[failingRegion].store.ListAliases(), "the failing region should still have no alias")
+}
+
+// TestConfigureReplicaRegions covers validation of the replica region list.
+func TestConfigureReplicaRegions(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		regions []string
+		err     string
+	}{
+		{
+			name:    "valid",
+			regions: []string{"ap-northeast-1", "eu-west-1"},
+		},
+		{
+			name: "none configured",
+		},
+		{
+			name:    "duplicated region",
+			regions: []string{"ap-northeast-1", "ap-northeast-1"},
+			err:     `replica region "ap-northeast-1" is duplicated`,
+		},
+		{
+			name:    "same as primary region",
+			regions: []string{validRegion},
+			err:     fmt.Sprintf("replica region %q must be different from the configured region", validRegion),
+		},
+		{
+			name:    "empty region",
+			regions: []string{""},
+			err:     "replica_regions must not contain an empty region",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := setupTest(t)
+
+			configuredRegions := tt.regions
+			if configuredRegions == nil {
+				configuredRegions = []string{}
+			}
+			regions, err := json.Marshal(configuredRegions)
+			require.NoError(t, err)
+
+			_, err = ts.plugin.Configure(ctx, configureRequestWithString(fmt.Sprintf(`{
+				"access_key_id": %q,
+				"secret_access_key": %q,
+				"region": %q,
+				"key_identifier_file": %q,
+				"replica_regions": %s
+			}`, validAccessKeyID, validSecretAccessKey, validRegion, getKeyIdentifierFile(t), regions)))
+
+			if tt.err != "" {
+				spiretest.RequireGRPCStatusContains(t, err, codes.InvalidArgument, tt.err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestConfigureReplicaRegionsInYAML(t *testing.T) {
+	const replicaRegion = "ap-northeast-1"
+	ts, _ := setupReplicaTest(t, replicaRegion)
+	_, err := ts.plugin.Configure(ctx, &configv1.ConfigureRequest{
+		CoreConfiguration: &configv1.CoreConfiguration{TrustDomain: "test.example.org"},
+		ConfigFormat:      configv1.ConfigFormat_CONFIG_FORMAT_YAML,
+		Configuration: fmt.Sprintf("region: %s\nkey_identifier_value: %s\nreplica_regions:\n  - %s\n",
+			validRegion, validServerID, replicaRegion),
+	})
+	require.NoError(t, err)
+	require.Contains(t, ts.plugin.replicate, replicaRegion)
 }
 
 // TestFetchKeyEntryDetailsFromArn covers the defensive error branches of
@@ -3071,6 +3865,9 @@ func TestDisposeKeysViaTags(t *testing.T) {
 				}
 			}
 
+			ts.fakeKMSClient.setEntries([]fakeKeyEntry{{
+				KeyID: aws.String("other-server-key"),
+			}})
 			ts.fakeTaggingClient.setResources(taggedResources)
 
 			// Block dispose-aliases task so it does not interfere
