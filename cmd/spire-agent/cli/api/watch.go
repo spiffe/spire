@@ -50,7 +50,7 @@ func (w *WatchCLI) Run(args []string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	if err := workloadapi.WatchX509Context(ctx, newWatcher(), clientOption); err != nil {
+	if err := workloadapi.WatchX509Context(ctx, newWatcher(commoncli.DefaultEnv), clientOption); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -68,11 +68,13 @@ func (w *WatchCLI) parseConfig(args []string) error {
 }
 
 type watcher struct {
+	env        *commoncli.Env
 	updateTime time.Time
 }
 
-func newWatcher() *watcher {
+func newWatcher(env *commoncli.Env) *watcher {
 	return &watcher{
+		env:        env,
 		updateTime: time.Now(),
 	}
 }
@@ -93,13 +95,14 @@ func (w *watcher) OnX509ContextUpdate(x509Context *workloadapi.X509Context) {
 
 		svids = append(svids, &X509SVID{
 			SPIFFEID:         svid.ID.String(),
+			Hint:             svid.Hint,
 			Certificates:     svid.Certificates,
 			PrivateKey:       svid.PrivateKey,
 			Bundle:           bundle,
 			FederatedBundles: federatedBundles,
 		})
 	}
-	printX509SVIDResponse(commoncli.DefaultEnv, svids, time.Since(w.updateTime))
+	printX509SVIDResponse(w.env, svids, time.Since(w.updateTime))
 	w.updateTime = time.Now()
 }
 
