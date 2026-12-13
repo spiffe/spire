@@ -399,6 +399,48 @@ kube_config_file_path = "/some/file/path"
 	}, testTimeout, testPollInterval)
 }
 
+func TestBundleInformerAddWebhookEventClustersOnly(t *testing.T) {
+	test := setupTest(t, withNoConfigure())
+
+	// Mirror newKubeClients, which creates the webhook clients from the
+	// labels of each cluster in the clusters list.
+	test.rawPlugin.hooks.newKubeClients = func(c *Configuration) ([]kubeClient, error) {
+		require.Len(t, c.Clusters, 1)
+		test.webhookClient = newFakeWebhookClient(&Configuration{cluster: c.Clusters[0]})
+		return []kubeClient{test.kubeClient, test.webhookClient}, nil
+	}
+
+	_, err := test.rawPlugin.Configure(context.Background(), &configv1.ConfigureRequest{
+		CoreConfiguration: &configv1.CoreConfiguration{
+			TrustDomain: "example.org",
+		},
+		Configuration: `
+clusters = [
+	{
+		webhook_label = "WEBHOOK_LABEL"
+		kube_config_file_path = "/some/file/path"
+	}
+]
+`,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, test.rawPlugin.stopCh)
+	test.identityProvider.AppendBundle(testBundle)
+
+	waitForInformerWatcher(t, test.webhookClient.watcherStarted)
+	webhook := newMutatingWebhook(t, test.webhookClient.Interface, "spire-webhook", "")
+
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		actualWebhook, err := test.webhookClient.Get(context.Background(), webhook.Namespace, webhook.Name)
+		require.NoError(collect, err)
+
+		mutatingWebhook, ok := actualWebhook.(*admissionv1.MutatingWebhookConfiguration)
+		require.True(collect, ok)
+		require.Len(collect, mutatingWebhook.Webhooks, 1)
+		assert.Equal(collect, []byte(testBundleData), mutatingWebhook.Webhooks[0].ClientConfig.CABundle)
+	}, testTimeout, testPollInterval)
+}
+
 func TestBundleUpdatedConfigMapGetFailure(t *testing.T) {
 	test := setupTest(t)
 

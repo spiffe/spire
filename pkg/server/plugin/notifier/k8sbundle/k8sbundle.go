@@ -180,7 +180,7 @@ func (p *Plugin) Validate(_ context.Context, req *configv1.ValidateRequest) (*co
 
 // startInformers creates informers to set CA Bundle in objects created after server has started
 func (p *Plugin) startInformers(ctx context.Context, config *Configuration, clients []kubeClient, stopCh chan struct{}) error {
-	if config.WebhookLabel != "" || config.APIServiceLabel != "" {
+	if config.hasInformers() {
 		informerSynced := []cache.InformerSynced{}
 		for _, client := range clients {
 			informer, err := client.Informer(p.hooks.informerCallback)
@@ -211,7 +211,7 @@ func (p *Plugin) setConfig(config *Configuration, clients []kubeClient, stopCh c
 		close(p.stopCh)
 		p.stopCh = nil
 	}
-	if config.WebhookLabel != "" || config.APIServiceLabel != "" {
+	if config.hasInformers() {
 		p.stopCh = stopCh
 	}
 }
@@ -732,6 +732,25 @@ func setDefaultValues(c *cluster) {
 	if c.ConfigMapKey == "" {
 		c.ConfigMapKey = defaultConfigMapKey
 	}
+}
+
+// hasInformers returns true if the root configuration or any of the
+// configured clusters rotate the CA bundle in webhooks or API services, which
+// requires informers to pick up objects created after the plugin is configured.
+func (c *Configuration) hasInformers() bool {
+	if c.cluster.hasInformers() {
+		return true
+	}
+	for _, cluster := range c.Clusters {
+		if cluster.hasInformers() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *cluster) hasInformers() bool {
+	return c.WebhookLabel != "" || c.APIServiceLabel != ""
 }
 
 func hasRootCluster(config *cluster) bool {
