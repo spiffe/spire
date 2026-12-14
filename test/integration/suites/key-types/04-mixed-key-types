@@ -16,5 +16,5 @@ for key_types in "${MIXED_KEY_TYPES[@]}"; do
 
     start-server "${ca_key_type}"
     start-agent "${agent_svid_key_type}" "${workload_x509_svid_key_type}"
-    check-key-types "${ca_key_type}" "${agent_svid_key_type}" "${workload_x509_svid_key_type}"
+    check-key-types-across-rotation "${ca_key_type}" "${agent_svid_key_type}" "${workload_x509_svid_key_type}"
 done

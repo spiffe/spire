@@ -141,6 +141,39 @@ wait-for-agent-svid-key-type() {
     fail-now "timed out waiting for the agent to rotate its SVID into a ${key_type} key"
 }
 
+# Waits until the agent has stored an agent SVID other than the one that it
+# has stored now, which is the case once the agent has rotated its SVID.
+wait-for-agent-svid-rotation() {
+    local empty current
+    empty=$(sha256sum < /dev/null)
+    current=$(agent-svid | sha256sum)
+    [ "${current}" != "${empty}" ] || fail-now "failed to read the agent SVID"
+
+    local maxchecks=60
+    local interval=1
+    local i got
+    for ((i=1;i<=maxchecks;i++)); do
+        got=$(agent-svid | sha256sum)
+        if [ "${got}" != "${empty}" ] && [ "${got}" != "${current}" ]; then
+            log-info "agent rotated its SVID"
+            return 0
+        fi
+        sleep "${interval}"
+    done
+
+    docker compose logs spire-agent
+    fail-now "timed out waiting for the agent to rotate its SVID"
+}
+
+# Runs check-key-types with the given key types, waits for the agent to rotate
+# its SVID, and runs check-key-types again, so that the agent SVID that the
+# agent gets on rotation also has a key of the configured type.
+check-key-types-across-rotation() {
+    check-key-types "$@"
+    wait-for-agent-svid-rotation
+    check-key-types "$@"
+}
+
 # Validates the X509 authority, the agent SVID and the SVIDs that the workload
 # fetches, and checks the type of their keys against the given key types:
 #
