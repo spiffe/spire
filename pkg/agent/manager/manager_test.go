@@ -1201,6 +1201,111 @@ func TestRunSynchronizerRebootstrapAlert(t *testing.T) {
 	})
 }
 
+func TestRunSynchronizerAlertsWhenSyncKeepsFailing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// The initial synchronization succeeds, every later one fails.
+	failures, syncTimes, maxInterval, lastSync := runFailingSynchronizer(ctx, t, cancel, 30, func(sync int32) bool {
+		return sync == 0
+	})
+	require.Len(t, failures, len(syncTimes))
+
+	var alerts, plain int
+	for i, entry := range failures {
+		// The streak starts at the first failure, not at the last success.
+		if syncTimes[i].Sub(syncTimes[0]) < maxInterval {
+			plain++
+			require.NotContains(t, entry.Data, telemetry.Alert, "failure %d", i)
+			require.NotContains(t, entry.Data, telemetry.AlertType, "failure %d", i)
+			require.NotContains(t, entry.Data, telemetry.LastSync, "failure %d", i)
+			continue
+		}
+		alerts++
+		require.Equal(t, true, entry.Data[telemetry.Alert], "failure %d", i)
+		require.Equal(t, telemetry.SynchronizeAlertType, entry.Data[telemetry.AlertType], "failure %d", i)
+		require.Equal(t, lastSync.UTC().Format(time.RFC3339), entry.Data[telemetry.LastSync], "failure %d", i)
+	}
+	require.NotZero(t, plain)
+	require.NotZero(t, alerts)
+}
+
+func TestRunSynchronizerSingleFailuresDoNotAlert(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Every failed synchronization sits between two successful ones, so no
+	// streak ever reaches the maximum retry interval.
+	failures, _, _, _ := runFailingSynchronizer(ctx, t, cancel, 30, func(sync int32) bool {
+		return sync%2 == 0
+	})
+	require.NotEmpty(t, failures)
+	for i, entry := range failures {
+		require.NotContains(t, entry.Data, telemetry.Alert, "failure %d", i)
+		require.NotContains(t, entry.Data, telemetry.AlertType, "failure %d", i)
+		require.NotContains(t, entry.Data, telemetry.LastSync, "failure %d", i)
+	}
+}
+
+// runFailingSynchronizer runs the synchronizer on a mock clock that fires
+// every timer right away. Synchronization 0 is the one Initialize runs and
+// synchronization n the one after the n-th timer; it succeeds when
+// succeeds(n) is true and fails otherwise. The synchronizer stops after
+// maxSyncs timers. It returns the "Synchronize failed" records with the mock
+// clock time at which each failed synchronization ran, the maximum sync retry
+// interval, and the time of the initial successful synchronization.
+func runFailingSynchronizer(ctx context.Context, t *testing.T, cancel context.CancelFunc, maxSyncs int32, succeeds func(sync int32) bool) ([]*logrus.Entry, []time.Time, time.Duration, time.Time) {
+	var sync atomic.Int32
+	m, logHook := newAlertTestManager(t, func(*mockAPI, int32, *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
+		if succeeds(sync.Load()) {
+			return makeGetAuthorizedEntriesResponse(t, "resp1", "resp2"), nil
+		}
+		return nil, status.Error(codes.Unavailable, "server unavailable by test")
+	})
+	require.NoError(t, m.Initialize(ctx))
+	lastSync := m.GetLastSync()
+
+	// Fire every sync timer right away, moving the clock forward by the
+	// interval the synchronizer waited for, and remember when each
+	// synchronization ran.
+	clk := m.c.Clk.(*clock.Mock)
+	var syncTimes []time.Time
+	clk.SetAfterHook(func(d time.Duration) <-chan time.Time {
+		clk.Add(d)
+		syncTimes = append(syncTimes, clk.Now())
+		if sync.Add(1) >= maxSyncs {
+			cancel()
+		}
+		c := make(chan time.Time, 1)
+		c <- clk.Now()
+		return c
+	})
+
+	require.NoError(t, m.runSynchronizer(ctx))
+
+	// Keep the failures the test injected. Once ctx is canceled the
+	// synchronizer may still pick a fired timer over ctx.Done and log a few
+	// more failures for the canceled call.
+	var failures []*logrus.Entry
+	for _, entry := range logHook.AllEntries() {
+		if entry.Message != "Synchronize failed" {
+			continue
+		}
+		if err, ok := entry.Data[logrus.ErrorKey].(error); ok && status.Code(err) == codes.Unavailable {
+			failures = append(failures, entry)
+		}
+	}
+	var failureTimes []time.Time
+	for i, at := range syncTimes {
+		if !succeeds(int32(i) + 1) {
+			failureTimes = append(failureTimes, at)
+		}
+	}
+	// The last timer may fire without a synchronization following it.
+	failureTimes = failureTimes[:min(len(failureTimes), len(failures))]
+	return failures, failureTimes, EffectiveSyncRetryMaxInterval(m.c.SyncInterval, m.c.SyncRetryBackoff), lastSync
+}
+
 // failingRotator wraps a rotator so Run and Reattest return canned errors.
 type failingRotator struct {
 	agentsvid.Rotator

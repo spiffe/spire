@@ -21,6 +21,11 @@ func TestKeyTypeFromString(t *testing.T) {
 			expectKeyType: workloadkey.RSA2048,
 		},
 		{
+			name:          "RSA 4096",
+			keyType:       "rsa-4096",
+			expectKeyType: workloadkey.RSA4096,
+		},
+		{
 			name:          "EC 256",
 			keyType:       "ec-p256",
 			expectKeyType: workloadkey.ECP256,
@@ -49,7 +54,7 @@ func TestKeyTypeFromString(t *testing.T) {
 			name:          "unsupported type",
 			keyType:       "Unsupported",
 			expectKeyType: workloadkey.KeyTypeUnset,
-			errMsg:        "key type \"Unsupported\" is unknown; must be one of [rsa-2048, ec-p256, ec-p384, ml-dsa-44, ml-dsa-65, ml-dsa-87]",
+			errMsg:        "key type \"Unsupported\" is unknown; must be one of [rsa-2048, rsa-4096, ec-p256, ec-p384, ml-dsa-44, ml-dsa-65, ml-dsa-87]",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

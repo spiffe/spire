@@ -168,6 +168,10 @@ type manager struct {
 	// Saves last success sync
 	lastSync time.Time
 
+	// Time of the first failed synchronization of the current streak, zero
+	// when the last synchronization succeeded. Only used by the synchronizer.
+	firstSyncFailure time.Time
+
 	// Cache for 'storable' SVIDs
 	svidStoreCache *storecache.Cache
 
@@ -431,10 +435,11 @@ func (m *manager) runSynchronizer(ctx context.Context) error {
 			m.c.Log.WithError(err).Error("Synchronize failed")
 			return err
 		case err != nil:
-			m.c.Log.WithError(err).Error("Synchronize failed")
+			m.syncFailureLog().WithError(err).Error("Synchronize failed")
 			// Increase sync interval and wait for next synchronization
 			syncInterval = m.synchronizeBackoff.NextBackOff()
 		default:
+			m.firstSyncFailure = time.Time{}
 			m.synchronizeBackoff.Reset()
 			syncInterval = m.synchronizeBackoff.NextBackOff()
 
@@ -567,4 +572,27 @@ func (m *manager) alertLog(condition string) logrus.FieldLogger {
 		telemetry.AlertType:      telemetry.AgentIdentityAlertType,
 		telemetry.AlertCondition: condition,
 	})
+}
+
+// syncFailureLog returns the logger for a failed synchronization. Once
+// synchronizations have been failing for the maximum sync retry interval,
+// counted from the first failure of the current streak, the failure is marked
+// as an alert, so that a single failed sync during a server restart or network
+// blip stays a plain error.
+func (m *manager) syncFailureLog() logrus.FieldLogger {
+	now := m.clk.Now()
+	if m.firstSyncFailure.IsZero() {
+		m.firstSyncFailure = now
+	}
+	if now.Sub(m.firstSyncFailure) < EffectiveSyncRetryMaxInterval(m.c.SyncInterval, m.c.SyncRetryBackoff) {
+		return m.c.Log
+	}
+	fields := logrus.Fields{
+		telemetry.Alert:     true,
+		telemetry.AlertType: telemetry.SynchronizeAlertType,
+	}
+	if lastSync := m.GetLastSync(); !lastSync.IsZero() {
+		fields[telemetry.LastSync] = lastSync.UTC().Format(time.RFC3339)
+	}
+	return m.c.Log.WithFields(fields)
 }

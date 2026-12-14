@@ -59,6 +59,7 @@ The following alert types are currently emitted:
 | `deprecated_config` | Server and Agent | A deprecated configuration setting or behavior is in use. See [upgrade guidance](upgrading.md#configuration-and-behavior-compatibility). |
 | `deprecated_service` | Server and Agent | A plugin implements a deprecated service interface. See [plugin interface compatibility](upgrading.md#interface-compatibility). |
 | `shortened_lifetime` | Server | Requested credential lifetimes may be shortened, or CA rotation is constrained by usable certificate lifetimes. See [CA and SVID lifetimes](spire_server.md#ca-and-svid-lifetimes). |
+| `synchronize` | Agent | The agent has failed to synchronize with the server for at least the maximum sync retry interval (the `max_interval` of [`sync_retry_backoff`](spire_agent.md#sync-retry-backoff)). The record includes `last_sync`, the time of the last successful synchronization. Single failures within that interval are logged without the alert fields. |
 
 ### Agent identity conditions
 

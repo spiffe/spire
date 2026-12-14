@@ -30,6 +30,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/broker"
 	"github.com/spiffe/spire/pkg/agent/client"
 	"github.com/spiffe/spire/pkg/agent/manager"
+	"github.com/spiffe/spire/pkg/agent/plugin/keymanager"
 	"github.com/spiffe/spire/pkg/agent/trustbundlesources"
 	"github.com/spiffe/spire/pkg/agent/workloadkey"
 	"github.com/spiffe/spire/pkg/common/catalog"
@@ -93,6 +94,7 @@ type agentConfig struct {
 	SocketPath                    string              `hcl:"socket_path" yaml:"socket_path"`
 	DisableWorkloadAPI            bool                `hcl:"disable_workload_api" yaml:"disable_workload_api"`
 	DisableSDSAPI                 bool                `hcl:"disable_sds_api" yaml:"disable_sds_api"`
+	AgentSVIDKeyType              string              `hcl:"agent_svid_key_type" yaml:"agent_svid_key_type"`
 	WorkloadX509SVIDKeyType       string              `hcl:"workload_x509_svid_key_type" yaml:"workload_x509_svid_key_type"`
 	TrustBundleFormat             string              `hcl:"trust_bundle_format" yaml:"trust_bundle_format"`
 	TrustBundlePath               string              `hcl:"trust_bundle_path" yaml:"trust_bundle_path"`
@@ -925,6 +927,14 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 	}
 
 	ac.TrustBundleSources = trustbundlesources.New(ts, ac.Log.WithField("Logger", "TrustBundleSources"))
+
+	ac.SVIDKeyType = keymanager.ECP256
+	if c.Agent.AgentSVIDKeyType != "" {
+		ac.SVIDKeyType, err = keymanager.KeyTypeFromString(c.Agent.AgentSVIDKeyType)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	ac.WorkloadKeyType = workloadkey.ECP256
 	if c.Agent.WorkloadX509SVIDKeyType != "" {

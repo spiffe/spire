@@ -353,6 +353,55 @@ func TestAttestor(t *testing.T) {
 			require.Equal(result.Reattestable, testCase.agentService.reattestable)
 		})
 	}
+
+	for _, kt := range []keymanager.KeyType{
+		keymanager.RSA2048,
+		keymanager.RSA4096,
+		keymanager.ECP256,
+		keymanager.ECP384,
+		keymanager.MLDSA44,
+		keymanager.MLDSA65,
+		keymanager.MLDSA87,
+	} {
+		t.Run("svid key type "+kt.String(), func(t *testing.T) {
+			require := require.New(t)
+
+			sto := prepareTestDir(t, nil, nil, false)
+			agentNA := fakeagentnodeattestor.New(t, fakeagentnodeattestor.Config{})
+
+			catalog := fakeagentcatalog.New()
+			catalog.SetNodeAttestor(agentNA)
+			catalog.SetKeyManager(fakeagentkeymanager.New(t, ""))
+
+			server := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConfig)))
+			agentv1.RegisterAgentServer(server, &fakeAgentService{svid: svid})
+			bundlev1.RegisterBundleServer(server, &fakeBundleService{bundle: bundle})
+
+			listener, err := net.Listen("tcp", "localhost:0")
+			require.NoError(err)
+			t.Cleanup(func() { listener.Close() })
+
+			spiretest.ServeGRPCServerOnListener(t, server, listener)
+
+			log, _ := test.NewNullLogger()
+			att := attestor.New(&attestor.Config{
+				Catalog:              catalog,
+				Metrics:              telemetry.Blackhole{},
+				Storage:              sto,
+				Log:                  log,
+				TrustDomain:          trustDomain,
+				BootstrapTrustBundle: makeTrustBundle(caCert),
+				ServerAddress:        listener.Addr().String(),
+				NodeAttestor:         agentNA,
+				SVIDKeyType:          kt,
+			})
+
+			result, err := att.Attest(context.Background())
+			require.NoError(err)
+			require.NotNil(result)
+			require.NotNil(result.Key)
+		})
+	}
 }
 
 type fakeAgentService struct {
@@ -366,9 +415,19 @@ type fakeAgentService struct {
 }
 
 func (s *fakeAgentService) AttestAgent(stream agentv1.Agent_AttestAgentServer) error {
-	_, err := stream.Recv()
+	req, err := stream.Recv()
 	if err != nil {
 		return err
+	}
+
+	if params := req.GetParams(); params != nil && params.Params != nil && len(params.Params.Csr) > 0 {
+		csr, err := x509.ParseCertificateRequest(params.Params.Csr)
+		if err != nil {
+			return err
+		}
+		if err := csr.CheckSignature(); err != nil {
+			return err
+		}
 	}
 
 	if s.failAttestAgent {

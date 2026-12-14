@@ -457,6 +457,7 @@ func (a *Agent) attest(ctx context.Context, sto storage.Storage, cat catalog.Cat
 		Log:                  a.c.Log.WithField(telemetry.SubsystemName, telemetry.Attestor),
 		ServerAddress:        a.c.ServerAddress,
 		NodeAttestor:         na,
+		SVIDKeyType:          a.c.SVIDKeyType,
 		TLSPolicy:            a.c.TLSPolicy,
 		LoadBalancingConfig:  a.c.ServerLoadBalancingConfig,
 	}
@@ -478,6 +479,7 @@ func (a *Agent) newManager(ctx context.Context, sto storage.Storage, cat catalog
 		ServerAddr:           a.c.ServerAddress,
 		Log:                  a.c.Log.WithField(telemetry.SubsystemName, telemetry.Manager),
 		Metrics:              metrics,
+		SVIDKeyType:          a.c.SVIDKeyType,
 		WorkloadKeyType:      a.c.WorkloadKeyType,
 		Storage:              sto,
 		TrustBundleSources:   a.c.TrustBundleSources,
