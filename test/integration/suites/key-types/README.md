@@ -28,7 +28,8 @@ For each configuration, the suite checks that:
   expired, is for the expected SPIFFE ID and audience, and is also accepted by
   the agent through the Workload API
 * The X509 authority, the agent SVID and the workload X509-SVID have a key of
-  the configured type, and the JWT authority has a key of the CA key type
+  the configured type, and the JWT authority has a key of the configured JWT
+  key type, or of the CA key type when `jwt_key_type` is not set
 * The agent rotates its SVID into a key of the configured type and all of the
   above still holds afterwards (not checked in the workload X509-SVID and CA
   key type sweeps)

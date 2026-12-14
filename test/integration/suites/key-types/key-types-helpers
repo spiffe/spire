@@ -24,13 +24,25 @@ spire-agent() {
 }
 
 # Starts a SPIRE server that has no state, with the given CA key type, and
-# registers the workload. The container is recreated, which is what discards
-# the state of the previous server.
+# registers the workload. The JWT key type is optional: without it the server
+# config does not set jwt_key_type, so the JWT signing key has the type of the
+# CA key. The container is recreated, which is what discards the state of the
+# previous server.
 start-server() {
     local ca_key_type=$1
+    local jwt_key_type=${2:-}
 
-    log-info "starting server with ca_key_type=${ca_key_type}..."
-    sed "s#CA_KEY_TYPE#${ca_key_type}#" templates/server.conf > conf/server/server.conf
+    if [ -n "${jwt_key_type}" ]; then
+        log-info "starting server with ca_key_type=${ca_key_type} and jwt_key_type=${jwt_key_type}..."
+        sed -e "s#CA_KEY_TYPE#${ca_key_type}#" \
+            -e "s#JWT_KEY_TYPE#${jwt_key_type}#" \
+            templates/server.conf > conf/server/server.conf
+    else
+        log-info "starting server with ca_key_type=${ca_key_type}..."
+        sed -e "s#CA_KEY_TYPE#${ca_key_type}#" \
+            -e "/JWT_KEY_TYPE/d" \
+            templates/server.conf > conf/server/server.conf
+    fi
     docker-up --force-recreate spire-server
     check-server-started spire-server
 
@@ -192,6 +204,7 @@ check-key-types() {
     local ca_key_type=$1
     local agent_svid_key_type=$2
     local workload_x509_svid_key_type=$3
+    local jwt_key_type=${4:-${ca_key_type}}
 
     local got
 
@@ -214,12 +227,12 @@ check-key-types() {
     token=$(jq -r '.[0].svids[0].svid' workload-jwt-svid.json)
     got=$(echo "${token}" | ./keytype jwt -bundle bundle.json -id "${WORKLOAD_ID}" -audience "${audience}") \
         || fail-now "failed to validate the workload JWT-SVID"
-    assert-equal "${ca_key_type}" "${got}" "JWT authority key type"
+    assert-equal "${jwt_key_type}" "${got}" "JWT authority key type"
     spire-agent api validate jwt -audience "${audience}" -svid "${token}" > /dev/null \
         || fail-now "the agent failed to validate the workload JWT-SVID"
 
     got=$(./keytype ca -bundle conf/agent/bootstrap.crt -id "${TRUST_DOMAIN_ID}" < /dev/null) || fail-now "failed to validate the X509 authority"
     assert-equal "${ca_key_type}" "${got}" "X509 authority key type"
 
-    log-success "SVIDs are valid and key types are as expected: CA ${ca_key_type}, agent SVID ${agent_svid_key_type}, workload X509-SVID ${workload_x509_svid_key_type}"
+    log-success "SVIDs are valid and key types are as expected: CA ${ca_key_type}, JWT ${jwt_key_type}, agent SVID ${agent_svid_key_type}, workload X509-SVID ${workload_x509_svid_key_type}"
 }
