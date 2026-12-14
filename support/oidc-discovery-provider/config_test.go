@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/tls"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -186,6 +187,56 @@ func TestApplyTLSPolicyWithInvalidServerTLSConfig(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid minTLSVersion")
 	})
+}
+
+func TestParseConfigJWKSURI(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		jwksURI string
+		err     string
+	}{
+		{
+			name:    "valid",
+			jwksURI: "https://domain.test/some/path/keys",
+		},
+		{
+			name:    "missing scheme",
+			jwksURI: "domain.test/some/path/keys",
+			err:     "the jwks_uri url must contain a scheme",
+		},
+		{
+			name:    "missing host",
+			jwksURI: "https:///some/path/keys",
+			err:     "the jwks_uri url must contain a host",
+		},
+		{
+			name:    "invalid",
+			jwksURI: "https://domain.test:someportnumber/some/path/keys",
+			err:     "the jwks_uri url could not be parsed",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config, err := ParseConfig(fmt.Sprintf(`
+				domains = ["domain.test"]
+				jwks_uri = %q
+				serving_cert_file {
+					cert_file_path = "test.crt"
+					key_file_path = "test.key"
+				}
+				file {
+					path = "test.spiffe"
+				}
+			`, tt.jwksURI))
+			if tt.err != "" {
+				require.Error(t, err)
+				require.ErrorContains(t, err, tt.err)
+				require.NotContains(t, err.Error(), "%!")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.jwksURI, config.JWKSURI)
+		})
+	}
 }
 
 func TestParseConfigServingCertSource(t *testing.T) {

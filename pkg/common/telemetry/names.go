@@ -301,6 +301,13 @@ const (
 	// LastSync tags the time of the last successful synchronization.
 	LastSync = "last_sync"
 
+	// LastRefresh tags the time of the last successful bundle refresh.
+	LastRefresh = "last_refresh"
+
+	// FederationAlertType tags alerts about federation with other trust
+	// domains. The specific condition is named by the AlertCondition field.
+	FederationAlertType = "federation"
+
 	// WorkloadAttestationAlertType tags alerts about workload attestation. The
 	// specific condition is named by the AlertCondition field.
 	WorkloadAttestationAlertType = "workload_attestation"
@@ -327,6 +334,10 @@ const (
 	// RebootstrapAlertCondition marks an agent that is rebootstrapping its
 	// trust bundle because it no longer agrees with the server.
 	RebootstrapAlertCondition = "rebootstrap"
+
+	// BundleRefreshOverdueAlertCondition marks a federated trust bundle that
+	// the server has failed to refresh for longer than its refresh hint.
+	BundleRefreshOverdueAlertCondition = "bundle_refresh_overdue"
 
 	// PartialSelectorsAlertCondition marks a workload attestation that
 	// succeeded with only a subset of selectors because at least one workload

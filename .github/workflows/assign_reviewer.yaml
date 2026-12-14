@@ -53,4 +53,4 @@ jobs:
       issues: write        # add/remove assignees (the issues API endpoint)
       pull-requests: write # add/remove assignees on the pull request
     steps:
-      - uses: spiffe/assign-reviewer/assign@ddbbeaa520284886608328a2ca9be9b818d7f737 # main
+      - uses: spiffe/assign-reviewer/assign@ddbbeaa520284886608328a2ca9be9b818d7f737 # v1.0.0

@@ -141,6 +141,20 @@ func (s *Suite) TestAttestSuccess() {
 			serialnumber:  "serialnumber:0a1b2c3d4e7f",
 		},
 		{
+			desc:          "success with spiffe exchange and spiffe_prefix without trailing slash",
+			expectAgentID: "spiffe://example.org/spire/agent/x509pop/testhost",
+			giveConfig:    s.createConfigurationModeSPIFFE(`spiffe_prefix = "/spire-exchange"`),
+			certs:         s.svidExchange,
+			serialnumber:  "serialnumber:0a1b2c3d4e7f",
+		},
+		{
+			desc:          "success with spiffe exchange and empty spiffe_prefix",
+			expectAgentID: "spiffe://example.org/spire/agent/x509pop/spire-exchange/testhost",
+			giveConfig:    s.createConfigurationModeSPIFFE(`spiffe_prefix = ""`),
+			certs:         s.svidExchange,
+			serialnumber:  "serialnumber:0a1b2c3d4e7f",
+		},
+		{
 			desc:          "success with custom X509pop san selectors",
 			expectAgentID: "spiffe://example.org/spire/agent/foo/us-east-1/production/path/to/value",
 			giveConfig:    s.createConfiguration("ca_bundle_paths", `agent_path_template = "/foo/{{ .URISanSelectors.datacenter }}/{{ .URISanSelectors.environment }}/{{ .URISanSelectors.key }}"`),
@@ -350,6 +364,12 @@ func (s *Suite) TestAttestFailure() {
 		attestor := s.loadPlugin(t, spiffeConfiguration)
 
 		challengeResponseFails(t, attestor, s.svidReg, "", true, codes.PermissionDenied, "nodeattestor(x509pop): x509 cert doesnt match SVID prefix")
+	})
+
+	s.T().Run("spiffe custom prefix does not match", func(t *testing.T) {
+		attestor := s.loadPlugin(t, s.createConfigurationModeSPIFFE(`spiffe_prefix = "/other"`))
+
+		challengeResponseFails(t, attestor, s.svidExchange, "", true, codes.PermissionDenied, "nodeattestor(x509pop): x509 cert doesnt match SVID prefix")
 	})
 
 	s.T().Run("spiffe non svid", func(t *testing.T) {
