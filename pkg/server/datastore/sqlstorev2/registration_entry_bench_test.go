@@ -323,7 +323,7 @@ func seedBenchEntries(b *testing.B, ds *Plugin, n int) {
 				}
 			}
 		}
-		require.NoError(b, db.Omit("wit_svid_ttl").CreateInBatches(entries, batch).Error)
+		require.NoError(b, db.CreateInBatches(entries, batch).Error)
 		require.NoError(b, db.CreateInBatches(selectors, batch).Error)
 		if len(dnsNames) > 0 {
 			require.NoError(b, db.CreateInBatches(dnsNames, batch).Error)

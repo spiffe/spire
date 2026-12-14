@@ -134,6 +134,7 @@ func TestProtoToRegistrationEntryWithMask(t *testing.T) {
 				SpiffeId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/bar"},
 				X509SvidTtl: 70,
 				JwtSvidTtl:  80,
+				WitSvidTtl:  90,
 				Selectors: []*types.Selector{
 					{Type: "unix", Value: "uid:1000"},
 					{Type: "unix", Value: "gid:1000"},
@@ -158,6 +159,7 @@ func TestProtoToRegistrationEntryWithMask(t *testing.T) {
 				SpiffeId:    "spiffe://example.org/bar",
 				X509SvidTtl: 70,
 				JwtSvidTtl:  80,
+				WitSvidTtl:  90,
 				Selectors: []*common.Selector{
 					{Type: "unix", Value: "uid:1000"},
 					{Type: "unix", Value: "gid:1000"},
@@ -469,18 +471,23 @@ func TestProtoToRegistrationEntryWithMask(t *testing.T) {
 			err:  "hint is too long, max length is 1024 characters",
 		},
 		{
-			name: "WIT-SVID TTL set",
+			name: "mask including only WIT-SVID TTL",
 			entry: &types.Entry{
-				Id:         "entry1",
-				ParentId:   &types.SPIFFEID{TrustDomain: "example.org", Path: "/foo"},
-				SpiffeId:   &types.SPIFFEID{TrustDomain: "example.org", Path: "/bar"},
-				WitSvidTtl: 90,
+				Id:          "entry1",
+				ParentId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/foo"},
+				SpiffeId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/bar"},
+				X509SvidTtl: 70,
+				JwtSvidTtl:  80,
+				WitSvidTtl:  90,
 				Selectors: []*types.Selector{
 					{Type: "unix", Value: "uid:1000"},
 				},
 			},
-			mask: protoutil.AllTrueEntryMask,
-			err:  "WIT-SVID TTL is not supported yet",
+			expectEntry: &common.RegistrationEntry{
+				EntryId:    "entry1",
+				WitSvidTtl: 90,
+			},
+			mask: &types.EntryMask{WitSvidTtl: true},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -516,6 +523,7 @@ func TestProtoToRegistrationEntry(t *testing.T) {
 				SpiffeId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/bar"},
 				X509SvidTtl: 70,
 				JwtSvidTtl:  80,
+				WitSvidTtl:  90,
 				Selectors: []*types.Selector{
 					{Type: "unix", Value: "uid:1000"},
 					{Type: "unix", Value: "gid:1000"},
@@ -540,6 +548,7 @@ func TestProtoToRegistrationEntry(t *testing.T) {
 				SpiffeId:    "spiffe://example.org/bar",
 				X509SvidTtl: 70,
 				JwtSvidTtl:  80,
+				WitSvidTtl:  90,
 				Selectors: []*common.Selector{
 					{Type: "unix", Value: "uid:1000"},
 					{Type: "unix", Value: "gid:1000"},
