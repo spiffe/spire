@@ -188,7 +188,7 @@ SPIRE Server emits warnings tagged `alert_type=shortened_lifetime` when requeste
 
 ### ML-DSA keys
 
-The `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types are currently only supported by the `disk` and `memory` KeyManager plugins. The `aws_kms`, `azure_key_vault`, `gcp_kms`, `hashicorp_vault` and `kmip` KeyManager plugins don't support them yet.
+The `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types are currently only supported by the `disk`, `memory` and `aws_kms` KeyManager plugins. The `azure_key_vault`, `gcp_kms`, `hashicorp_vault` and `kmip` KeyManager plugins don't support them yet.
 
 ### Profiling Names
 

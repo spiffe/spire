@@ -127,11 +127,7 @@ func (kf *keyFetcher) fetchKeyEntryDetails(ctx context.Context, alias types.Alia
 		return nil, status.Error(codes.Internal, "malformed get public key response")
 	}
 
-	entry, err := newKeyEntry(*describeResp.KeyMetadata.Arn, *alias.AliasName, spireKeyID, keyType, publicKeyResp.PublicKey)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "invalid public key for key %q: %v", *describeResp.KeyMetadata.Arn, err)
-	}
-	return entry, nil
+	return newKeyEntry(*describeResp.KeyMetadata.Arn, *alias.AliasName, spireKeyID, keyType, publicKeyResp.PublicKey)
 }
 
 func (kf *keyFetcher) spireKeyIDFromAlias(aliasName string) (string, bool) {
@@ -271,11 +267,7 @@ func (kf *keyFetcher) fetchKeyEntryDetailsFromArn(ctx context.Context, keyArn st
 	trustDomain := sanitizeTrustDomain(kf.trustDomain)
 	aliasName := path.Join(aliasPrefix, trustDomain, kf.serverID, encodeKeyID(spireKeyID))
 
-	entry, err := newKeyEntry(*describeResp.KeyMetadata.Arn, aliasName, spireKeyID, keyType, publicKeyResp.PublicKey)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "invalid public key for key %q: %v", *describeResp.KeyMetadata.Arn, err)
-	}
-	return entry, nil
+	return newKeyEntry(*describeResp.KeyMetadata.Arn, aliasName, spireKeyID, keyType, publicKeyResp.PublicKey)
 }
 
 // fetchKeyEntriesWithMigration performs tag-based discovery with automatic

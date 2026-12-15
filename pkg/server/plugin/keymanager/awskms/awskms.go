@@ -549,11 +549,7 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 		return nil, status.Error(codes.Internal, "malformed get public key response")
 	}
 
-	entry, err := newKeyEntry(*key.KeyMetadata.Arn, p.aliasFromSpireKeyID(spireKeyID), spireKeyID, keyType, pub.PublicKey)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "invalid public key for key %q: %v", *key.KeyMetadata.Arn, err)
-	}
-	return entry, nil
+	return newKeyEntry(*key.KeyMetadata.Arn, p.aliasFromSpireKeyID(spireKeyID), spireKeyID, keyType, pub.PublicKey)
 }
 
 func (p *Plugin) assignAlias(ctx context.Context, entry *keyEntry) error {
@@ -1213,6 +1209,16 @@ func newKeyEntry(arn, aliasName, spireKeyID string, keyType keymanagerv1.KeyType
 		return entry, nil
 	}
 
+	mldsaPub, err := parseMLDSAPublicKey(keyType, params, pkixData)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "invalid public key for key %q: %v", arn, err)
+	}
+
+	entry.mldsaPublicKey = mldsaPub
+	return entry, nil
+}
+
+func parseMLDSAPublicKey(keyType keymanagerv1.KeyType, params mldsa.Parameters, pkixData []byte) (*mldsa.PublicKey, error) {
 	pub, err := x509.ParsePKIXPublicKey(pkixData)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse ML-DSA public key: %w", err)
@@ -1224,9 +1230,7 @@ func newKeyEntry(arn, aliasName, spireKeyID string, keyType keymanagerv1.KeyType
 	if mldsaPub.Parameters() != params {
 		return nil, fmt.Errorf("ML-DSA public key parameters %s do not match key type %v", mldsaPub.Parameters(), keyType)
 	}
-
-	entry.mldsaPublicKey = mldsaPub
-	return entry, nil
+	return mldsaPub, nil
 }
 
 func makeFingerprint(pkixData []byte) string {
