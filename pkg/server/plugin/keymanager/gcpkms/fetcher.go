@@ -148,7 +148,12 @@ func getSPIREKeyIDFromCryptoKeyName(cryptoKeyName, serverID string) (string, boo
 	cryptoKeyID := after
 	prefix := fmt.Sprintf("%s-%s-", cryptoKeyNamePrefix, serverID)
 	spireKeyID, ok := strings.CutPrefix(cryptoKeyID, prefix)
-	if !ok || spireKeyID == "" {
+	if !ok {
+		return "", false
+	}
+	// Keys at the HSM protection level carry a suffix (see generateCryptoKeyID).
+	spireKeyID = strings.TrimSuffix(spireKeyID, hsmCryptoKeyIDSuffix)
+	if spireKeyID == "" {
 		return "", false
 	}
 	return spireKeyID, true

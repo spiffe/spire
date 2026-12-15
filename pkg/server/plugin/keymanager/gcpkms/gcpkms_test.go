@@ -300,6 +300,22 @@ func TestConfigure(t *testing.T) {
 			},
 		},
 		{
+			// At the HSM protection level the CryptoKey ID carries the "-HSM"
+			// suffix, so 4 fewer characters are left for the identifier.
+			name:             "key identifier value over limit with HSM protection level",
+			configureRequest: configureRequestWithString(fmt.Sprintf(`{"key_identifier_value":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","key_ring":"%s","protection_level":"HSM"}`, validKeyRing)),
+			expectMsg:        "Key identifier must not be longer than 36 characters",
+			expectCode:       codes.InvalidArgument,
+		},
+		{
+			name: "key identifier value at limit with HSM protection level",
+			config: &Config{
+				KeyIdentifierValue: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				KeyRing:            validKeyRing,
+				ProtectionLevel:    "HSM",
+			},
+		},
+		{
 			name: "custom policy file does not exist",
 			config: &Config{
 				KeyIdentifierFile: createKeyIdentifierFile(t, validServerID),
@@ -501,6 +517,13 @@ func TestGetSPIREKeyIDFromCryptoKeyName(t *testing.T) {
 			cryptoKeyName: path.Join(validKeyRing, "cryptoKeys", "spire-key-my-server-JWT-B"),
 			serverID:      "my-server",
 			expectKeyID:   "JWT-B",
+			expectOK:      true,
+		},
+		{
+			name:          "HSM protection level suffix",
+			cryptoKeyName: path.Join(validKeyRing, "cryptoKeys", fmt.Sprintf("spire-key-%s-x509-CA-A-HSM", validServerID)),
+			serverID:      validServerID,
+			expectKeyID:   "x509-CA-A",
 			expectOK:      true,
 		},
 		{
@@ -1948,4 +1971,82 @@ func TestGenerateKeyProtectionLevel(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGenerateKeyProtectionLevelChange checks that a key moves to a CryptoKey
+// at the configured protection level when that level changes: Cloud KMS cannot
+// change the protection level of an existing CryptoKey, so a new version on
+// the old CryptoKey would stay at the old level.
+func TestGenerateKeyProtectionLevelChange(t *testing.T) {
+	ts := setupTest(t)
+	ts.fakeKMSClient.setDestroyTime(fakeTime)
+	// Created versions are enabled, so the keys are loaded again at Configure.
+	ts.fakeKMSClient.setInitialCryptoKeyVersionState(kmspb.CryptoKeyVersion_ENABLED)
+	keyIdentifierFile := createKeyIdentifierFile(t, validServerID)
+
+	configure := func(protectionLevel string) {
+		_, err := ts.plugin.Configure(ctx, configureRequestFromConfig(&Config{
+			KeyIdentifierFile: keyIdentifierFile,
+			KeyRing:           validKeyRing,
+			ProtectionLevel:   protectionLevel,
+		}))
+		require.NoError(t, err)
+	}
+	// The fake's test keys are deterministic, so keys are told apart by the
+	// CryptoKeyVersion the plugin uses, not by their fingerprints.
+	current := func() string {
+		entry, ok := ts.plugin.getKeyEntry(spireKeyID1)
+		require.True(t, ok)
+		return entry.cryptoKeyVersionName
+	}
+	generate := func() string {
+		_, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+			KeyId:   spireKeyID1,
+			KeyType: keymanagerv1.KeyType_EC_P384,
+		})
+		require.NoError(t, err)
+		return current()
+	}
+	cryptoKey := func(name string) *kmspb.CryptoKey {
+		fck, ok := ts.fakeKMSClient.store.fetchFakeCryptoKey(name)
+		require.True(t, ok, "CryptoKey %q not found", name)
+		return fck.CryptoKey
+	}
+	softwareName := path.Join(validKeyRing, "cryptoKeys", fmt.Sprintf("spire-key-%s-%s", validServerID, spireKeyID1))
+	hsmName := softwareName + "-HSM"
+
+	// A SOFTWARE key keeps the CryptoKey ID it always had.
+	configure("SOFTWARE")
+	software := generate()
+	require.Equal(t, softwareName+"/cryptoKeyVersions/1", software)
+	require.Equal(t, "true", cryptoKey(softwareName).Labels[labelNameActive])
+	require.Len(t, ts.fakeKMSClient.store.fetchFakeCryptoKeys(), 1)
+
+	// Moving to HSM creates the "-HSM" CryptoKey and retires the SOFTWARE one.
+	configure("HSM")
+	hsm := generate()
+	require.Equal(t, hsmName+"/cryptoKeyVersions/1", hsm)
+	require.Equal(t, kmspb.ProtectionLevel_HSM, cryptoKey(hsmName).VersionTemplate.ProtectionLevel)
+	require.Equal(t, "true", cryptoKey(hsmName).Labels[labelNameActive])
+	require.Equal(t, "false", cryptoKey(softwareName).Labels[labelNameActive])
+
+	// After a restart the HSM key is loaded, under the same SPIRE key ID.
+	configure("HSM")
+	require.Equal(t, hsm, current())
+
+	// A new key at HSM is a new version of the HSM CryptoKey.
+	require.Equal(t, hsmName+"/cryptoKeyVersions/2", generate())
+	require.Len(t, ts.fakeKMSClient.store.fetchFakeCryptoKeys(), 2)
+
+	// Moving back to SOFTWARE reactivates the SOFTWARE CryptoKey (Cloud KMS
+	// does not delete CryptoKeys) with a new version, and retires the HSM one.
+	configure("SOFTWARE")
+	back := generate()
+	require.Equal(t, softwareName+"/cryptoKeyVersions/2", back)
+	require.Equal(t, "true", cryptoKey(softwareName).Labels[labelNameActive])
+	require.Equal(t, "false", cryptoKey(hsmName).Labels[labelNameActive])
+	require.Len(t, ts.fakeKMSClient.store.fetchFakeCryptoKeys(), 2)
+
+	configure("SOFTWARE")
+	require.Equal(t, back, current())
 }

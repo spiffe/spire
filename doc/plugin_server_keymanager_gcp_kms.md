@@ -17,7 +17,7 @@ The plugin accepts the following configuration options:
 | key_identifier_value | string | Required if key_identifier_file is not set  | A static identifier for the SPIRE server instance (used instead of `key_identifier_file`)                                                                                                      | ""                                                              |
 | key_ring             | string | yes                                         | Resource ID of the key ring where the keys managed by this plugin reside, in the format projects/\*/locations/\*/keyRings/\*                                                                   | ""                                                              |
 | service_account_file | string | no                                          | Path to the service account file used to authenticate with the Cloud KMS API.                                                                                                                  | Value of `GOOGLE_APPLICATION_CREDENTIALS` environment variable. |
-| protection_level     | string | no                                          | The [protection level](https://cloud.google.com/kms/docs/algorithms#protection_levels) of the CryptoKeys the plugin creates: `SOFTWARE` or `HSM`. Applies to new CryptoKeys only. | `SOFTWARE`                                                      |
+| protection_level     | string | no                                          | The [protection level](https://cloud.google.com/kms/docs/algorithms#protection_levels) of the keys: `SOFTWARE` or `HSM`. See "[Protection level](#protection-level)". | `SOFTWARE`                                                      |
 
 ### Authenticating with the Cloud KMS API
 
@@ -73,10 +73,28 @@ If you need more control over the identifier that's used for the server, the
 static identifier for the server instance. This setting is appropriate in situations
 where a key identifier file can't be persisted. The value must contain only
 lowercase letters, numbers, underscores (`_`), and dashes (`-`), and must not be
-longer than 40 characters. The limit leaves room for the `spire-key-` prefix and
-the SPIRE key ID suffix so that the generated Cloud KMS
+longer than 40 characters (36 characters when `protection_level` is `HSM`). The
+limit leaves room for the `spire-key-` prefix, the SPIRE key ID suffix and, at the
+`HSM` protection level, the `-HSM` suffix, so that the generated Cloud KMS
 [CryptoKey ID](https://cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys/create)
 stays within its 63-character limit.
+
+### Protection level
+
+The `protection_level` setting chooses whether the keys are created in software
+(`SOFTWARE`, the default) or in a hardware security module (`HSM`). Cloud KMS
+does not allow changing the protection level of an existing CryptoKey, so each
+protection level has its own CryptoKey: the CryptoKey ID of a key at the `HSM`
+protection level ends with `-HSM`, while `SOFTWARE` keys keep the CryptoKey ID
+without suffix.
+
+When the setting changes, existing keys stay where they are until the server
+generates them again: at the next key preparation (or after running
+`spire-server localauthority x509 prepare` and `spire-server localauthority jwt prepare`),
+the key is created in the CryptoKey for the new protection level, and the
+CryptoKey at the previous protection level is set inactive and its
+CryptoKeyVersion is scheduled for destruction. Changing the setting back makes
+the earlier CryptoKey active again with a new CryptoKeyVersion.
 
 The plugin attempts to detect and prune stale CryptoKeys. To facilitate stale
 CryptoKey detection, the plugin actively updates the `spire-last-update` label

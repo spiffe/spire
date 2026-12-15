@@ -469,9 +469,12 @@ func (k *fakeKMSClient) CreateCryptoKey(_ context.Context, req *kmspb.CreateCryp
 	}
 
 	cryptoKey := &kmspb.CryptoKey{
-		Name:            path.Join(req.Parent, req.CryptoKeyId),
+		Name:            path.Join(req.Parent, "cryptoKeys", req.CryptoKeyId),
 		Labels:          req.CryptoKey.Labels,
 		VersionTemplate: req.CryptoKey.VersionTemplate,
+	}
+	if _, exists := k.store.fetchFakeCryptoKey(cryptoKey.Name); exists {
+		return nil, status.Errorf(codes.AlreadyExists, "CryptoKey %q already exists", cryptoKey.Name)
 	}
 	version := "1"
 	fckv, err := k.createFakeCryptoKeyVersion(cryptoKey, version)
@@ -616,8 +619,10 @@ func (k *fakeKMSClient) ListCryptoKeys(_ context.Context, req *kmspb.ListCryptoK
 	for _, fck := range fakeCryptoKeys {
 		// Make sure that it's within the same Key Ring.
 		// The Key Ring name es specified in req.Parent.
-		// The Key Ring name is three levels up from the CryptoKey name.
-		if req.Parent != path.Dir(path.Dir(path.Dir(fck.Name))) {
+		// The Key Ring name is three levels up from the CryptoKey name in the
+		// test fixtures, and two levels up (<keyRing>/cryptoKeys/<id>) for the
+		// CryptoKeys created through CreateCryptoKey, as in Cloud KMS.
+		if req.Parent != path.Dir(path.Dir(path.Dir(fck.Name))) && req.Parent != path.Dir(path.Dir(fck.Name)) {
 			// Key Ring doesn't match.
 			continue
 		}

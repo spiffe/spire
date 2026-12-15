@@ -51,6 +51,13 @@ const (
 
 	cryptoKeyNamePrefix = "spire-key"
 
+	// hsmCryptoKeyIDSuffix is appended to the CryptoKey ID of keys created at
+	// the HSM protection level. Cloud KMS cannot change the protection level
+	// of an existing CryptoKey, so a key moving to another protection level
+	// needs a CryptoKey with another ID. SOFTWARE keys keep the unsuffixed ID
+	// for backwards compatibility.
+	hsmCryptoKeyIDSuffix = "-HSM"
+
 	// maxCryptoKeyIDLength is the maximum length of a Cloud KMS CryptoKey ID,
 	// which must match the regular expression [a-zA-Z0-9_-]{1,63}.
 	// See https://cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys/create.
@@ -187,6 +194,9 @@ func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.Conf
 		// Cloud KMS caps CryptoKey IDs at maxCryptoKeyIDLength. Reserve room for
 		// the prefix, the two separators, and the longest SPIRE key ID suffix.
 		maxKeyIdentifierLength := maxCryptoKeyIDLength - len(cryptoKeyNamePrefix) - len("--") - maxSPIREKeyIDLength
+		if level, err := protectionLevelFromConfig(newConfig.ProtectionLevel); err == nil && level == kmspb.ProtectionLevel_HSM {
+			maxKeyIdentifierLength -= len(hsmCryptoKeyIDSuffix)
+		}
 		if len(newConfig.KeyIdentifierValue) > maxKeyIdentifierLength {
 			status.ReportError(fmt.Sprintf("Key identifier must not be longer than %d characters", maxKeyIdentifierLength))
 		}
@@ -438,28 +448,6 @@ func (p *Plugin) SignData(ctx context.Context, req *keymanagerv1.SignDataRequest
 // to get the public key of the created CryptoKeyVersion. A keyEntry is returned
 // with the CryptoKey, CryptoKeyVersion and public key.
 func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keymanagerv1.KeyType) (*keymanagerv1.PublicKey, error) {
-	// If we already have this SPIRE Key ID cached, a new CryptoKeyVersion is
-	// added to the existing CryptoKey and the cache is updated. The old
-	// CryptoKeyVersion is enqueued for destruction.
-	if entry, ok := p.getKeyEntry(spireKeyID); ok {
-		return p.addCryptoKeyVersionToCachedEntry(ctx, entry, spireKeyID, keyType)
-	}
-
-	algorithm, err := cryptoKeyVersionAlgorithmFromKeyType(keyType)
-	if err != nil {
-		return nil, err
-	}
-
-	cryptoKeyID, err := p.generateCryptoKeyID(spireKeyID)
-	if err != nil {
-		return nil, fmt.Errorf("could not generate CryptoKeyID: %w", err)
-	}
-
-	cryptoKeyLabels, err := p.getCryptoKeyLabels()
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "could not get CryptoKey labels: %v", err)
-	}
-
 	config, err := p.getConfig()
 	if err != nil {
 		return nil, err
@@ -468,6 +456,49 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 	protectionLevel, err := protectionLevelFromConfig(config.ProtectionLevel)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "invalid protection level: %v", err)
+	}
+
+	entry, ok := p.getKeyEntry(spireKeyID)
+	switch {
+	case ok && cryptoKeyProtectionLevel(entry.cryptoKey) == protectionLevel:
+		// If we already have this SPIRE Key ID cached at the configured
+		// protection level, a new CryptoKeyVersion is added to the existing
+		// CryptoKey and the cache is updated. The old CryptoKeyVersion is
+		// enqueued for destruction.
+		return p.addCryptoKeyVersionToCachedEntry(ctx, entry, spireKeyID, keyType)
+	case ok:
+		// The protection level of a CryptoKey cannot be changed, so the key
+		// moves to the CryptoKey for the configured protection level, and the
+		// old CryptoKey is retired.
+		pubKey, err := p.createCryptoKey(ctx, config, spireKeyID, keyType, protectionLevel)
+		if err != nil {
+			return nil, err
+		}
+		p.retireCryptoKey(ctx, entry)
+		return pubKey, nil
+	default:
+		return p.createCryptoKey(ctx, config, spireKeyID, keyType, protectionLevel)
+	}
+}
+
+// createCryptoKey creates the CryptoKey for the given SPIRE Key ID at the given
+// protection level. If that CryptoKey already exists, because the key was at
+// this protection level before, it is made active again and a new
+// CryptoKeyVersion is added to it.
+func (p *Plugin) createCryptoKey(ctx context.Context, config *Config, spireKeyID string, keyType keymanagerv1.KeyType, protectionLevel kmspb.ProtectionLevel) (*keymanagerv1.PublicKey, error) {
+	algorithm, err := cryptoKeyVersionAlgorithmFromKeyType(keyType)
+	if err != nil {
+		return nil, err
+	}
+
+	cryptoKeyID, err := p.generateCryptoKeyID(spireKeyID, protectionLevel)
+	if err != nil {
+		return nil, fmt.Errorf("could not generate CryptoKeyID: %w", err)
+	}
+
+	cryptoKeyLabels, err := p.getCryptoKeyLabels()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "could not get CryptoKey labels: %v", err)
 	}
 
 	cryptoKey, err := p.kmsClient.CreateCryptoKey(ctx, &kmspb.CreateCryptoKeyRequest{
@@ -482,6 +513,17 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 		CryptoKeyId: cryptoKeyID,
 		Parent:      config.KeyRing,
 	})
+	if status.Code(err) == codes.AlreadyExists {
+		return p.reactivateCryptoKey(ctx, &kmspb.CryptoKey{
+			Name:    config.KeyRing + "/cryptoKeys/" + cryptoKeyID,
+			Labels:  cryptoKeyLabels,
+			Purpose: kmspb.CryptoKey_ASYMMETRIC_SIGN,
+			VersionTemplate: &kmspb.CryptoKeyVersionTemplate{
+				Algorithm:       algorithm,
+				ProtectionLevel: protectionLevel,
+			},
+		}, spireKeyID, keyType)
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to create CryptoKey: %v", err)
 	}
@@ -1078,12 +1120,81 @@ func cryptoKeyVersionAlgorithmFromKeyType(keyType keymanagerv1.KeyType) (kmspb.C
 // where serverID is the configured server ID (a UUID when key_identifier_file
 // is used, or an arbitrary value when key_identifier_value is used) and
 // SPIRE-KEY-ID is provided through the spireKeyID parameter.
-func (p *Plugin) generateCryptoKeyID(spireKeyID string) (cryptoKeyID string, err error) {
+func (p *Plugin) generateCryptoKeyID(spireKeyID string, protectionLevel kmspb.ProtectionLevel) (cryptoKeyID string, err error) {
 	pd, err := p.getPluginData()
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s-%s-%s", cryptoKeyNamePrefix, pd.serverID, spireKeyID), nil
+	cryptoKeyID = fmt.Sprintf("%s-%s-%s", cryptoKeyNamePrefix, pd.serverID, spireKeyID)
+	if protectionLevel == kmspb.ProtectionLevel_HSM {
+		cryptoKeyID += hsmCryptoKeyIDSuffix
+	}
+	return cryptoKeyID, nil
+}
+
+// cryptoKeyProtectionLevel returns the protection level of the CryptoKeyVersions
+// of a CryptoKey. Cloud KMS creates SOFTWARE keys when none is set.
+func cryptoKeyProtectionLevel(cryptoKey *kmspb.CryptoKey) kmspb.ProtectionLevel {
+	if level := cryptoKey.GetVersionTemplate().GetProtectionLevel(); level != kmspb.ProtectionLevel_PROTECTION_LEVEL_UNSPECIFIED {
+		return level
+	}
+	return kmspb.ProtectionLevel_SOFTWARE
+}
+
+// retireCryptoKey stops using the CryptoKey of a key that moved to another
+// protection level: its current CryptoKeyVersion is enqueued for destruction and
+// the CryptoKey is set inactive, so it is not loaded again.
+func (p *Plugin) retireCryptoKey(ctx context.Context, entry keyEntry) {
+	if err := p.enqueueDestruction(entry.cryptoKeyVersionName); err != nil {
+		p.log.Error("Failed to enqueue CryptoKeyVersion for destruction", cryptoKeyVersionNameTag, entry.cryptoKeyVersionName, reasonTag, err)
+	}
+	p.setInactive(ctx, entry.cryptoKey)
+}
+
+// reactivateCryptoKey makes an existing CryptoKey of this server active again,
+// with the given labels and algorithm, and adds a new CryptoKeyVersion to it.
+func (p *Plugin) reactivateCryptoKey(ctx context.Context, cryptoKey *kmspb.CryptoKey, spireKeyID string, keyType keymanagerv1.KeyType) (*keymanagerv1.PublicKey, error) {
+	updated, err := p.kmsClient.UpdateCryptoKey(ctx, &kmspb.UpdateCryptoKeyRequest{
+		CryptoKey: cryptoKey,
+		UpdateMask: &fieldmaskpb.FieldMask{
+			Paths: []string{"labels", "version_template.algorithm"},
+		},
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to reactivate CryptoKey: %v", err)
+	}
+	if cryptoKeyProtectionLevel(updated) != cryptoKeyProtectionLevel(cryptoKey) {
+		return nil, status.Errorf(codes.Internal, "CryptoKey %q exists at protection level %s, expected %s", updated.Name, cryptoKeyProtectionLevel(updated), cryptoKeyProtectionLevel(cryptoKey))
+	}
+	p.log.Debug("CryptoKey reactivated", cryptoKeyNameTag, updated.Name)
+
+	cryptoKeyVersion, err := p.kmsClient.CreateCryptoKeyVersion(ctx, &kmspb.CreateCryptoKeyVersionRequest{
+		Parent: updated.Name,
+		CryptoKeyVersion: &kmspb.CryptoKeyVersion{
+			State: kmspb.CryptoKeyVersion_ENABLED,
+		},
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to create CryptoKeyVersion: %v", err)
+	}
+
+	pubKey, err := getPublicKeyFromCryptoKeyVersion(ctx, p.log, p.kmsClient, cryptoKeyVersion.Name, p.hooks.clk)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get public key: %v", err)
+	}
+
+	entry := keyEntry{
+		cryptoKey:            updated,
+		cryptoKeyVersionName: cryptoKeyVersion.Name,
+		publicKey: &keymanagerv1.PublicKey{
+			Id:          spireKeyID,
+			Type:        keyType,
+			PkixData:    pubKey,
+			Fingerprint: makeFingerprint(pubKey),
+		},
+	}
+	p.setKeyEntry(spireKeyID, entry)
+	return entry.publicKey, nil
 }
 
 // crc32Checksum returns the CRC-32 checksum of data using the polynomial
