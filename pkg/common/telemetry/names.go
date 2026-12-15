@@ -308,6 +308,10 @@ const (
 	// domains. The specific condition is named by the AlertCondition field.
 	FederationAlertType = "federation"
 
+	// WorkloadAttestationAlertType tags alerts about workload attestation. The
+	// specific condition is named by the AlertCondition field.
+	WorkloadAttestationAlertType = "workload_attestation"
+
 	// AlertCondition names the specific condition behind an alert log event,
 	// so alerts that share an alert type can be told apart.
 	AlertCondition = "alert_condition"
@@ -334,6 +338,11 @@ const (
 	// BundleRefreshOverdueAlertCondition marks a federated trust bundle that
 	// the server has failed to refresh for longer than its refresh hint.
 	BundleRefreshOverdueAlertCondition = "bundle_refresh_overdue"
+
+	// PartialSelectorsAlertCondition marks a workload attestation that
+	// succeeded with only a subset of selectors because at least one workload
+	// attestor plugin failed.
+	PartialSelectorsAlertCondition = "partial_selectors"
 
 	// DeprecatedServiceName tags the deprecated service name
 	DeprecatedServiceName = "deprecated_service_name"

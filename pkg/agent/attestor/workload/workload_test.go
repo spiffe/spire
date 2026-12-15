@@ -128,7 +128,10 @@ func (s *WorkloadAttestorTestSuite) TestAttestLogsOnPartialFailure() {
 			Level:   logrus.ErrorLevel,
 			Message: "Failed to collect all selectors",
 			Data: logrus.Fields{
-				logrus.ErrorKey: `workload attestor "fake1" failed: rpc error: code = Unknown desc = workloadattestor(fake1): cannot attest pid 3`,
+				logrus.ErrorKey:          `workload attestor "fake1" failed: rpc error: code = Unknown desc = workloadattestor(fake1): cannot attest pid 3`,
+				telemetry.Alert:          "true",
+				telemetry.AlertType:      telemetry.WorkloadAttestationAlertType,
+				telemetry.AlertCondition: telemetry.PartialSelectorsAlertCondition,
 			},
 		},
 	})
@@ -260,6 +263,126 @@ func (s *WorkloadAttestorTestSuite) TestAttestLogsOnContextCancellation() {
 			Data: logrus.Fields{
 				telemetry.PID:   fmt.Sprint(pid),
 				logrus.ErrorKey: "rpc error: code = Canceled desc = workloadattestor(faketimeoutattestor): context canceled",
+			},
+		},
+	})
+}
+
+func (s *WorkloadAttestorTestSuite) TestAttestLogsSingleAlertWhenMultiplePluginsFail() {
+	attestor3Pids := map[int32][]string{
+		5: {"qux"},
+	}
+	selectors3 := []*common.Selector{{Type: "fake3", Value: "qux"}}
+
+	s.catalog.SetWorkloadAttestors(
+		fakeworkloadattestor.New(s.T(), "fake1", attestor1Pids),
+		fakeworkloadattestor.New(s.T(), "fake2", attestor2Pids),
+		fakeworkloadattestor.New(s.T(), "fake3", attestor3Pids),
+	)
+
+	selectors, err := s.attestor.Attest(ctx, 5)
+	s.Require().NoError(err)
+	spiretest.AssertProtoListEqual(s.T(), selectors3, selectors)
+
+	var alerts []*logrus.Entry
+	for _, entry := range s.loggerHook.AllEntries() {
+		if _, ok := entry.Data[telemetry.Alert]; ok {
+			alerts = append(alerts, entry)
+		}
+	}
+	s.Require().Len(alerts, 1)
+
+	alertEntry := alerts[0]
+	s.Equal(logrus.ErrorLevel, alertEntry.Level)
+	s.Equal("Failed to collect all selectors", alertEntry.Message)
+	s.Equal(true, alertEntry.Data[telemetry.Alert])
+	s.Equal(telemetry.WorkloadAttestationAlertType, alertEntry.Data[telemetry.AlertType])
+	s.Equal(telemetry.PartialSelectorsAlertCondition, alertEntry.Data[telemetry.AlertCondition])
+	errText := fmt.Sprint(alertEntry.Data[logrus.ErrorKey])
+	s.Contains(errText, `workload attestor "fake1" failed: rpc error: code = Unknown desc = workloadattestor(fake1): cannot attest pid 5`)
+	s.Contains(errText, `workload attestor "fake2" failed: rpc error: code = Unknown desc = workloadattestor(fake2): cannot attest pid 5`)
+}
+
+func (s *WorkloadAttestorTestSuite) TestAttestAllPluginsFailDoesNotAlert() {
+	s.catalog.SetWorkloadAttestors(
+		fakeworkloadattestor.New(s.T(), "fake1", attestor1Pids),
+		fakeworkloadattestor.New(s.T(), "fake2", attestor2Pids),
+	)
+
+	selectors, err := s.attestor.Attest(ctx, 5)
+	s.Require().Error(err)
+	s.Nil(selectors)
+
+	spiretest.AssertLogsAnyOrder(s.T(), s.loggerHook.AllEntries(), []spiretest.LogEntry{
+		{
+			Level:   logrus.ErrorLevel,
+			Message: `workload attestor "fake1" failed`,
+			Data: logrus.Fields{
+				telemetry.PID:   "5",
+				logrus.ErrorKey: "rpc error: code = Unknown desc = workloadattestor(fake1): cannot attest pid 5",
+			},
+		},
+		{
+			Level:   logrus.ErrorLevel,
+			Message: `workload attestor "fake2" failed`,
+			Data: logrus.Fields{
+				telemetry.PID:   "5",
+				logrus.ErrorKey: "rpc error: code = Unknown desc = workloadattestor(fake2): cannot attest pid 5",
+			},
+		},
+	})
+}
+
+func (s *WorkloadAttestorTestSuite) TestAttestReferenceLogsAlertOnPartialFailure() {
+	s.catalog.SetWorkloadAttestors(
+		&referenceWorkloadAttestor{name: "k8s", selectors: selectors1},
+		&referenceWorkloadAttestor{name: "custom", err: errors.New("boom")},
+		&referenceWorkloadAttestor{name: "unix", err: status.Error(codes.Unimplemented, "AttestReference not implemented")},
+	)
+
+	selectors, err := s.attestor.AttestReference(ctx, &anypb.Any{TypeUrl: "type.googleapis.com/example.Reference"})
+	s.Require().NoError(err)
+	spiretest.AssertProtoListEqual(s.T(), selectors1, selectors)
+
+	spiretest.AssertLogsAnyOrder(s.T(), s.loggerHook.AllEntries(), []spiretest.LogEntry{
+		{
+			Level:   logrus.ErrorLevel,
+			Message: `workload attestor "custom" failed`,
+			Data: logrus.Fields{
+				telemetry.ReferenceType: "type.googleapis.com/example.Reference",
+				logrus.ErrorKey:         "boom",
+			},
+		},
+		{
+			Level:   logrus.ErrorLevel,
+			Message: "Failed to collect all selectors",
+			Data: logrus.Fields{
+				logrus.ErrorKey:          `workload attestor "custom" failed: boom`,
+				telemetry.Alert:          "true",
+				telemetry.AlertType:      telemetry.WorkloadAttestationAlertType,
+				telemetry.AlertCondition: telemetry.PartialSelectorsAlertCondition,
+			},
+		},
+	})
+}
+
+func (s *WorkloadAttestorTestSuite) TestAttestReferenceAllSupportingPluginsFailDoesNotAlert() {
+	s.catalog.SetWorkloadAttestors(
+		&referenceWorkloadAttestor{name: "k8s", err: errors.New("boom")},
+		&referenceWorkloadAttestor{name: "unix", err: status.Error(codes.Unimplemented, "AttestReference not implemented")},
+	)
+
+	selectors, err := s.attestor.AttestReference(ctx, &anypb.Any{TypeUrl: "type.googleapis.com/example.Reference"})
+	s.Require().Error(err)
+	s.Empty(selectors)
+
+	spiretest.AssertLogsAnyOrder(s.T(), s.loggerHook.AllEntries(), []spiretest.LogEntry{
+		{
+			Level:   logrus.ErrorLevel,
+			Message: `workload attestor "k8s" failed`,
+			Data: logrus.Fields{
+				telemetry.ReferenceType: "type.googleapis.com/example.Reference",
+				logrus.ErrorKey:         "boom",
 			},
 		},
 	})

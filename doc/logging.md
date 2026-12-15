@@ -47,7 +47,7 @@ Some log records include fields identifying conditions that may require operator
 | --- | --- |
 | `alert` | Set to `true` on records marked for operator attention. |
 | `alert_type` | Identifies the category of the condition. |
-| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity` and `federation`. |
+| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity`, `federation`, and `workload_attestation`. |
 
 Filter on `alert=true` to find marked records, and use `alert_type` to distinguish the conditions you want to monitor. The fields are present in both text and JSON output, and normal `log_level` filtering applies.
 
@@ -61,6 +61,7 @@ The following alert types are currently emitted:
 | `federation` | Server | A problem with federation with another trust domain. The `alert_condition` field names which one; see [federation conditions](#federation-conditions). |
 | `shortened_lifetime` | Server | Requested credential lifetimes may be shortened, or CA rotation is constrained by usable certificate lifetimes. See [CA and SVID lifetimes](spire_server.md#ca-and-svid-lifetimes). |
 | `synchronize` | Agent | The agent has failed to synchronize with the server for at least the maximum sync retry interval (the `max_interval` of [`sync_retry_backoff`](spire_agent.md#sync-retry-backoff)). The record includes `last_sync`, the time of the last successful synchronization. Single failures within that interval are logged without the alert fields. |
+| `workload_attestation` | Agent | A condition affecting workload attestation. The `alert_condition` field names which one; see [workload attestation conditions](#workload-attestation-conditions). |
 
 ### Agent identity conditions
 
@@ -81,3 +82,11 @@ Records with `alert_type=federation` carry one of these `alert_condition` values
 | Alert condition | Meaning |
 | --- | --- |
 | `bundle_refresh_overdue` | The server failed to refresh a federated trust bundle from its bundle endpoint, and no refresh has succeeded for at least the bundle's refresh hint (four polling attempts, or five minutes when the bundle has none). The record includes `trust_domain` and `last_refresh`, the time of the last successful refresh or of when polling started. Failures within that window are logged without the alert fields. |
+
+### Workload attestation conditions
+
+Records with `alert_type=workload_attestation` carry one of these `alert_condition` values:
+
+| Alert condition | Meaning |
+| --- | --- |
+| `partial_selectors` | At least one workload attestor plugin failed while another succeeded, so attestation proceeded with a partial set of selectors. Requests where all supporting plugins fail, or where the context ends before selector collection completes, are not marked with this condition. |
