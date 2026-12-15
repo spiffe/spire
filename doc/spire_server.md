@@ -776,13 +776,14 @@ Typically, you may want at least:
 
 Mints an X509-SVID.
 
-| Command       | Action                                                               | Default                                                                                     |
-| :------------ | :------------------------------------------------------------------- | :------------------------------------------------------------------------------------------ |
-| `-dns`        | A DNS name that will be included in SVID. Can be used more than once |                                                                                             |
-| `-socketPath` | Path to the SPIRE Server API socket                                  | /tmp/spire-server/private/api.sock                                                          |
-| `-spiffeID`   | The SPIFFE ID of the X509-SVID                                       |                                                                                             |
-| `-ttl`        | The TTL of the X509-SVID                                             | First non-zero value from `Entry.x509_svid_ttl`, `Entry.ttl`, `default_x509_svid_ttl`, `1h` |
-| `-write`      | Directory to write output to instead of stdout                       |                                                                                             |
+| Command       | Action                                                                                                                                       | Default                                                                                     |
+| :------------ | :------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------ |
+| `-dns`        | A DNS name that will be included in SVID. Can be used more than once                                                                         |                                                                                             |
+| `-keyType`    | Key type of the X509-SVID private key. Supported values: `rsa-2048`, `rsa-4096`, `ec-p256`, `ec-p384`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` | `ec-p384`                                                                                   |
+| `-socketPath` | Path to the SPIRE Server API socket                                                                                                          | /tmp/spire-server/private/api.sock                                                          |
+| `-spiffeID`   | The SPIFFE ID of the X509-SVID                                                                                                               |                                                                                             |
+| `-ttl`        | The TTL of the X509-SVID                                                                                                                     | First non-zero value from `Entry.x509_svid_ttl`, `Entry.ttl`, `default_x509_svid_ttl`, `1h` |
+| `-write`      | Directory to write output to instead of stdout                                                                                               |                                                                                             |
 
 ### `spire-server jwt mint`
 
