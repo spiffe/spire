@@ -25,7 +25,7 @@ type linuxTracker struct {
 	log       logrus.FieldLogger
 }
 
-func (c Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
+func (c Config) newTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	return &linuxTracker{
 		config:    c,
 		peerPIDFD: getPeerPIDFD,

@@ -24,7 +24,7 @@ type windowsTracker struct {
 	sc  systemCaller
 }
 
-func (Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
+func (Config) newTracker(log logrus.FieldLogger) (PeerTracker, error) {
 	return &windowsTracker{
 		log: log.WithField(telemetry.Type, windowsType),
 		sc:  &systemCall{},

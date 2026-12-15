@@ -29,6 +29,12 @@ type Config struct {
 	AllowPIDFDUIDGIDMismatch bool
 }
 
+// NewTracker creates a platform-specific peer tracker. Call Close on the
+// returned tracker to release its resources.
+func (c Config) NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
+	return c.newTracker(log)
+}
+
 type PeerTracker interface {
 	Close()
 
@@ -40,10 +46,4 @@ type Watcher interface {
 	Close()
 	IsAlive() error
 	PID() int32
-}
-
-// NewTracker creates a new platform-specific peer tracker. Close() must
-// be called when done to release associated resources.
-func NewTracker(log logrus.FieldLogger) (PeerTracker, error) {
-	return Config{}.NewTracker(log)
 }

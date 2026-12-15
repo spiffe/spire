@@ -13,7 +13,7 @@ func (lf *ListenerFactory) ListenUnix(network string, laddr *net.UnixAddr) (*Lis
 		lf.NewUnixListener = net.ListenUnix
 	}
 	if lf.NewTracker == nil {
-		lf.NewTracker = NewTracker
+		lf.NewTracker = Config{}.NewTracker
 	}
 	if lf.Log == nil {
 		lf.Log = newNoopLogger()
