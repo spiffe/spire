@@ -29,15 +29,15 @@ const (
 
 // entryColumns are the registered_entries columns an entry is built from, in
 // the order scanEntryRows expects after the row kind columns.
-const entryColumns = "entry_id, spiffe_id, parent_id, ttl, admin, downstream, expiry, store_svid, hint, created_at, revision_number, jwt_svid_ttl, additional_attributes"
+const entryColumns = "entry_id, spiffe_id, parent_id, ttl, admin, downstream, expiry, store_svid, hint, created_at, revision_number, jwt_svid_ttl, wit_svid_ttl, additional_attributes"
 
 // entryRowsQuery reads entries and child rows as (entry id, kind, child id, s1,
 // s2, entry columns): kind 0 the entry, 1 a selector (s1, s2), 2 a DNS name and
 // 3 a trust domain (s1). The entry branch types the others' NULLs on PostgreSQL.
 const entryRowsQuery = `SELECT id AS e_id, 0 AS kind, 0 AS child_id, '' AS s1, '' AS s2, ` + entryColumns + ` FROM registered_entries WHERE %s
-UNION ALL SELECT registered_entry_id, 1, id, type, value, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM selectors WHERE %s
-UNION ALL SELECT registered_entry_id, 2, id, value, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM dns_names WHERE %s
-UNION ALL SELECT f.registered_entry_id, 3, b.id, b.trust_domain, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM federated_registration_entries f JOIN bundles b ON b.id = f.bundle_id WHERE %s
+UNION ALL SELECT registered_entry_id, 1, id, type, value, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM selectors WHERE %s
+UNION ALL SELECT registered_entry_id, 2, id, value, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM dns_names WHERE %s
+UNION ALL SELECT f.registered_entry_id, 3, b.id, b.trust_domain, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM federated_registration_entries f JOIN bundles b ON b.id = f.bundle_id WHERE %s
 ORDER BY e_id, kind, child_id`
 
 // fetchOneStatementMax is the most entry IDs a fetch loads in one statement.
@@ -243,12 +243,11 @@ func createRegistrationEntry(tx *gorm.DB, entry *common.RegistrationEntry) (*com
 		Expiry:               entry.EntryExpiry,
 		StoreSvid:            entry.StoreSvid,
 		JWTSvidTTL:           entry.JwtSvidTtl,
+		WITSvidTTL:           entry.WitSvidTtl,
 		Hint:                 entry.Hint,
 		AdditionalAttributes: additionalAttributes,
 	}
-	// wit_svid_ttl is not written until SPIRE 1.17.0, so servers that predate
-	// the column can share the database.
-	if err := tx.Omit("wit_svid_ttl").Create(&model).Error; err != nil {
+	if err := tx.Create(&model).Error; err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
@@ -270,6 +269,7 @@ func createRegistrationEntry(tx *gorm.DB, entry *common.RegistrationEntry) (*com
 		DnsNames:             entry.DnsNames,
 		StoreSvid:            model.StoreSvid,
 		JwtSvidTtl:           model.JWTSvidTTL,
+		WitSvidTtl:           model.WITSvidTTL,
 		Hint:                 model.Hint,
 		AdditionalAttributes: storedAdditionalAttributes(entry.AdditionalAttributes, additionalAttributes),
 		CreatedAt:            roundedInSecondsUnix(model.CreatedAt),
@@ -611,12 +611,12 @@ func scanEntryRows(rows *sql.Rows) ([]*common.RegistrationEntry, uint64, error) 
 			kind                                      int
 			childID                                   int64
 			s1, s2, entryID, spiffeID, parentID, hint sql.NullString
-			ttl, expiry, revision, jwtTTL             sql.NullInt64
+			ttl, expiry, revision, jwtTTL, witTTL     sql.NullInt64
 			admin, downstream, storeSvid              sql.NullBool
 			createdAt                                 sql.NullTime
 			additionalAttributes                      []byte
 		)
-		if err := rows.Scan(&eID, &kind, &childID, &s1, &s2, &entryID, &spiffeID, &parentID, &ttl, &admin, &downstream, &expiry, &storeSvid, &hint, &createdAt, &revision, &jwtTTL, &additionalAttributes); err != nil {
+		if err := rows.Scan(&eID, &kind, &childID, &s1, &s2, &entryID, &spiffeID, &parentID, &ttl, &admin, &downstream, &expiry, &storeSvid, &hint, &createdAt, &revision, &jwtTTL, &witTTL, &additionalAttributes); err != nil {
 			return nil, 0, sqlcommon.NewWrappedSQLError(err)
 		}
 
@@ -639,6 +639,9 @@ func scanEntryRows(rows *sql.Rows) ([]*common.RegistrationEntry, uint64, error) 
 			}
 			if entry.JwtSvidTtl, err = util.CheckedCast[int32](jwtTTL.Int64); err != nil {
 				return nil, 0, sqlcommon.NewSQLError("invalid value for JWT SVID TTL: %s", err)
+			}
+			if entry.WitSvidTtl, err = util.CheckedCast[int32](witTTL.Int64); err != nil {
+				return nil, 0, sqlcommon.NewSQLError("invalid value for WIT SVID TTL: %s", err)
 			}
 			if createdAt.Valid {
 				entry.CreatedAt = roundedInSecondsUnix(createdAt.Time)
@@ -710,6 +713,9 @@ func updateRegistrationEntry(tx *gorm.DB, e *common.RegistrationEntry, mask *com
 	if all || mask.JwtSvidTtl {
 		model.JWTSvidTTL = e.JwtSvidTtl
 	}
+	if all || mask.WitSvidTtl {
+		model.WITSvidTTL = e.WitSvidTtl
+	}
 	if all || mask.Hint {
 		model.Hint = e.Hint
 	}
@@ -722,7 +728,7 @@ func updateRegistrationEntry(tx *gorm.DB, e *common.RegistrationEntry, mask *com
 	}
 	model.RevisionNumber++
 
-	res := tx.Model(&model).Select("store_svid", "spiffe_id", "parent_id", "ttl", "admin", "downstream", "expiry", "jwt_svid_ttl", "hint", "additional_attributes", "revision_number", "updated_at").
+	res := tx.Model(&model).Select("store_svid", "spiffe_id", "parent_id", "ttl", "admin", "downstream", "expiry", "jwt_svid_ttl", "wit_svid_ttl", "hint", "additional_attributes", "revision_number", "updated_at").
 		Omit(clause.Associations).Updates(&model)
 	if res.Error != nil {
 		return nil, sqlcommon.NewWrappedSQLError(res.Error)

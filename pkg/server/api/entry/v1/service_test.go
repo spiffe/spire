@@ -1545,9 +1545,16 @@ func TestBatchCreateEntry(t *testing.T) {
 	longTTLEntry := proto.Clone(testEntry).(*types.Entry)
 	longTTLEntry.X509SvidTtl = 18000
 	longTTLEntry.JwtSvidTtl = 18000
+	longTTLEntry.WitSvidTtl = 18000
 	longTTLDSEntry := proto.Clone(testDSEntry).(*common.RegistrationEntry)
 	longTTLDSEntry.X509SvidTtl = 18000
 	longTTLDSEntry.JwtSvidTtl = 18000
+	longTTLDSEntry.WitSvidTtl = 18000
+
+	witTTLEntry := proto.Clone(testEntry).(*types.Entry)
+	witTTLEntry.WitSvidTtl = 15
+	witTTLDSEntry := proto.Clone(testDSEntry).(*common.RegistrationEntry)
+	witTTLDSEntry.WitSvidTtl = 15
 
 	for _, tt := range []struct {
 		name          string
@@ -1923,6 +1930,7 @@ func TestBatchCreateEntry(t *testing.T) {
 			expectLogs: []spiretest.LogEntry{
 				entryLifetimeWarning(telemetry.X509SVIDTTL, "entry1"),
 				entryLifetimeWarning(telemetry.JWTSVIDTTL, "entry1"),
+				entryLifetimeWarning(telemetry.WITSVIDTTL, "entry1"),
 				{
 					Level:   logrus.InfoLevel,
 					Message: "API accessed",
@@ -1941,7 +1949,7 @@ func TestBatchCreateEntry(t *testing.T) {
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
 						telemetry.X509SVIDTTL:    "18000",
 						telemetry.JWTSVIDTTL:     "18000",
-						telemetry.WITSVIDTTL:     "0",
+						telemetry.WITSVIDTTL:     "18000",
 						telemetry.StoreSvid:      "false",
 						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
@@ -2258,53 +2266,60 @@ func TestBatchCreateEntry(t *testing.T) {
 			},
 		},
 		{
-			name: "invalid WIT-SVID TTL",
+			name: "valid entry with WIT-SVID TTL",
 			expectResults: []*entryv1.BatchCreateEntryResponse_Result{
 				{
-					Status: &types.Status{
-						Code:    int32(codes.InvalidArgument),
-						Message: "failed to convert entry: WIT-SVID TTL is not supported yet",
+					Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
+					Entry: &types.Entry{
+						Id:       "entry1",
+						ParentId: &types.SPIFFEID{TrustDomain: "example.org", Path: "/host"},
+						SpiffeId: &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload"},
+						Selectors: []*types.Selector{
+							{Type: "type", Value: "value1"},
+							{Type: "type", Value: "value2"},
+						},
+						Admin:         true,
+						DnsNames:      []string{"dns1"},
+						Downstream:    true,
+						ExpiresAt:     expiresAt,
+						FederatesWith: []string{"domain1.org"},
+						X509SvidTtl:   45,
+						JwtSvidTtl:    30,
+						WitSvidTtl:    15,
+						Hint:          "external",
+						AdditionalAttributes: &types.Entry_AdditionalAttributes{
+							DisableX509SvidPrefetch: true,
+						},
+						CreatedAt: 1678731397,
 					},
 				},
 			},
+			reqEntries:      []*types.Entry{witTTLEntry},
+			expectDsEntries: map[string]*common.RegistrationEntry{"entry1": witTTLDSEntry},
 			expectLogs: []spiretest.LogEntry{
-				{
-					Level:   logrus.ErrorLevel,
-					Message: "Invalid argument: failed to convert entry",
-					Data: logrus.Fields{
-						logrus.ErrorKey: "WIT-SVID TTL is not supported yet",
-					},
-				},
 				{
 					Level:   logrus.InfoLevel,
 					Message: "API accessed",
 					Data: logrus.Fields{
-						telemetry.Status:         "error",
+						telemetry.Status:         "success",
 						telemetry.Type:           "audit",
-						telemetry.Admin:          "false",
-						telemetry.Downstream:     "false",
-						telemetry.ExpiresAt:      "0",
+						telemetry.Admin:          "true",
+						telemetry.DNSName:        "dns1",
+						telemetry.Downstream:     "true",
+						telemetry.RegistrationID: "entry1",
+						telemetry.ExpiresAt:      strconv.FormatInt(testEntry.ExpiresAt, 10),
+						telemetry.FederatesWith:  "domain1.org",
 						telemetry.ParentID:       "spiffe://example.org/host",
 						telemetry.RevisionNumber: "0",
-						telemetry.Selectors:      "type:value1",
+						telemetry.Selectors:      "type:value1,type:value2",
 						telemetry.SPIFFEID:       "spiffe://example.org/workload",
-						telemetry.X509SVIDTTL:    "0",
-						telemetry.JWTSVIDTTL:     "0",
+						telemetry.X509SVIDTTL:    "45",
+						telemetry.JWTSVIDTTL:     "30",
 						telemetry.WITSVIDTTL:     "15",
 						telemetry.StoreSvid:      "false",
-						telemetry.StatusCode:     "InvalidArgument",
-						telemetry.StatusMessage:  "failed to convert entry: WIT-SVID TTL is not supported yet",
-						telemetry.Hint:           "",
+						telemetry.Hint:           "external",
 						telemetry.CreatedAt:      "0",
 					},
-				},
-			},
-			reqEntries: []*types.Entry{
-				{
-					ParentId:   &types.SPIFFEID{TrustDomain: "example.org", Path: "/host"},
-					SpiffeId:   &types.SPIFFEID{TrustDomain: "example.org", Path: "/workload"},
-					Selectors:  []*types.Selector{{Type: "type", Value: "value1"}},
-					WitSvidTtl: 15,
 				},
 			},
 		},
@@ -3583,11 +3598,14 @@ func TestBatchUpdateEntry(t *testing.T) {
 		},
 		ExpiresAt: expiresAt,
 	}
+	witSvidEntry := proto.Clone(initialEntry).(*types.Entry)
+	witSvidEntry.WitSvidTtl = 500
 	updateEverythingEntry := &types.Entry{
 		ParentId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/validUpdated"},
 		SpiffeId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/validUpdated"},
 		X509SvidTtl: 4000,
 		JwtSvidTtl:  3000,
+		WitSvidTtl:  2000,
 		Selectors: []*types.Selector{
 			{Type: "unix", Value: "uid:9999"},
 		},
@@ -4383,9 +4401,12 @@ func TestBatchUpdateEntry(t *testing.T) {
 			},
 		},
 		{
-			name:           "Fail WIT-SVID TTL",
+			name:           "Success Update WITSVIDTTL",
 			initialEntries: []*types.Entry{initialEntry},
 			inputMask: &types.EntryMask{
+				WitSvidTtl: true,
+			},
+			outputMask: &types.EntryMask{
 				WitSvidTtl: true,
 			},
 			updateEntries: []*types.Entry{
@@ -4393,34 +4414,123 @@ func TestBatchUpdateEntry(t *testing.T) {
 					WitSvidTtl: 1000,
 				},
 			},
+			expectDsEntries: func(id string) []*types.Entry {
+				modifiedEntry := proto.Clone(initialEntry).(*types.Entry)
+				modifiedEntry.Id = id
+				modifiedEntry.WitSvidTtl = 1000
+				modifiedEntry.RevisionNumber = 1
+				return []*types.Entry{modifiedEntry}
+			},
 			expectResults: []*entryv1.BatchUpdateEntryResponse_Result{
 				{
-					Status: &types.Status{
-						Code:    int32(codes.InvalidArgument),
-						Message: "failed to convert entry: WIT-SVID TTL is not supported yet",
+					Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
+					Entry: &types.Entry{
+						WitSvidTtl: 1000,
 					},
 				},
 			},
 			expectLogs: func(m map[string]string) []spiretest.LogEntry {
 				return []spiretest.LogEntry{
 					{
-						Level:   logrus.ErrorLevel,
-						Message: "Invalid argument: failed to convert entry",
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
 						Data: logrus.Fields{
+							telemetry.Status:         "success",
+							telemetry.Type:           "audit",
 							telemetry.RegistrationID: m[entry1SpiffeID.Path],
-							logrus.ErrorKey:          "WIT-SVID TTL is not supported yet",
+							telemetry.WITSVIDTTL:     "1000",
 						},
 					},
+				}
+			},
+		},
+		{
+			name:           "Success Update WITSVIDTTL with incompatible TTL warning",
+			initialEntries: []*types.Entry{initialEntry},
+			inputMask: &types.EntryMask{
+				WitSvidTtl: true,
+			},
+			outputMask: &types.EntryMask{
+				WitSvidTtl: true,
+			},
+			updateEntries: []*types.Entry{
+				{
+					WitSvidTtl: 18000,
+				},
+			},
+			expectDsEntries: func(id string) []*types.Entry {
+				modifiedEntry := proto.Clone(initialEntry).(*types.Entry)
+				modifiedEntry.Id = id
+				modifiedEntry.WitSvidTtl = 18000
+				modifiedEntry.RevisionNumber = 1
+				return []*types.Entry{modifiedEntry}
+			},
+			expectResults: []*entryv1.BatchUpdateEntryResponse_Result{
+				{
+					Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
+					Entry: &types.Entry{
+						WitSvidTtl: 18000,
+					},
+				},
+			},
+			expectLogs: func(m map[string]string) []spiretest.LogEntry {
+				return []spiretest.LogEntry{
+					entryLifetimeWarning(telemetry.WITSVIDTTL, m[entry1SpiffeID.Path]),
 					{
 						Level:   logrus.InfoLevel,
 						Message: "API accessed",
 						Data: logrus.Fields{
-							telemetry.Status:         "error",
+							telemetry.Status:         "success",
 							telemetry.Type:           "audit",
 							telemetry.RegistrationID: m[entry1SpiffeID.Path],
-							telemetry.StatusCode:     "InvalidArgument",
-							telemetry.StatusMessage:  "failed to convert entry: WIT-SVID TTL is not supported yet",
-							telemetry.WITSVIDTTL:     "1000",
+							telemetry.WITSVIDTTL:     "18000",
+						},
+					},
+				}
+			},
+		},
+		{
+			name:           "Success Don't Update WITSVIDTTL when not in input mask",
+			initialEntries: []*types.Entry{witSvidEntry},
+			inputMask: &types.EntryMask{
+				JwtSvidTtl: true,
+			},
+			outputMask: &types.EntryMask{
+				JwtSvidTtl: true,
+				WitSvidTtl: true,
+			},
+			updateEntries: []*types.Entry{
+				{
+					JwtSvidTtl: 200,
+					WitSvidTtl: 1000,
+				},
+			},
+			expectDsEntries: func(id string) []*types.Entry {
+				modifiedEntry := proto.Clone(witSvidEntry).(*types.Entry)
+				modifiedEntry.Id = id
+				modifiedEntry.JwtSvidTtl = 200
+				modifiedEntry.RevisionNumber = 1
+				return []*types.Entry{modifiedEntry}
+			},
+			expectResults: []*entryv1.BatchUpdateEntryResponse_Result{
+				{
+					Status: &types.Status{Code: int32(codes.OK), Message: "OK"},
+					Entry: &types.Entry{
+						JwtSvidTtl: 200,
+						WitSvidTtl: 500,
+					},
+				},
+			},
+			expectLogs: func(m map[string]string) []spiretest.LogEntry {
+				return []spiretest.LogEntry{
+					{
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
+						Data: logrus.Fields{
+							telemetry.Status:         "success",
+							telemetry.Type:           "audit",
+							telemetry.RegistrationID: m[entry1SpiffeID.Path],
+							telemetry.JWTSVIDTTL:     "200",
 						},
 					},
 				}
@@ -4704,6 +4814,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 						SpiffeId:    &types.SPIFFEID{TrustDomain: "example.org", Path: "/validUpdated"},
 						X509SvidTtl: 4000,
 						JwtSvidTtl:  3000,
+						WitSvidTtl:  2000,
 						Selectors: []*types.Selector{
 							{Type: "unix", Value: "uid:9999"},
 						},
@@ -4736,7 +4847,7 @@ func TestBatchUpdateEntry(t *testing.T) {
 							telemetry.SPIFFEID:       "spiffe://example.org/validUpdated",
 							telemetry.X509SVIDTTL:    "4000",
 							telemetry.JWTSVIDTTL:     "3000",
-							telemetry.WITSVIDTTL:     "0",
+							telemetry.WITSVIDTTL:     "2000",
 							telemetry.StoreSvid:      "false",
 							telemetry.Hint:           "newHint",
 							telemetry.CreatedAt:      "0",
