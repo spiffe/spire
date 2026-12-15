@@ -790,6 +790,11 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("could not parse prune_attested_nodes_expired_for: %w", err)
 		}
+		// A negative value would move the cutoff into the future and prune
+		// nodes whose SVIDs have not expired yet.
+		if expiredFor < 0 {
+			return nil, fmt.Errorf("prune_attested_nodes_expired_for (%s) must not be negative", expiredFor)
+		}
 		sc.PruneAttestedNodesExpiredFor = expiredFor
 		if c.Server.PruneNonReattestableNodes {
 			sc.PruneNonReattestableNodes = c.Server.PruneNonReattestableNodes

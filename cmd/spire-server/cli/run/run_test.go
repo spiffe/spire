@@ -792,6 +792,25 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "prune_attested_nodes_expired_for should be correctly parsed",
+			input: func(c *Config) {
+				c.Server.PruneAttestedNodesExpiredFor = "720h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, 720*time.Hour, c.PruneAttestedNodesExpiredFor)
+			},
+		},
+		{
+			msg:         "negative prune_attested_nodes_expired_for should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.PruneAttestedNodesExpiredFor = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg: "prune_attested_nodes_batch_size should be correctly parsed",
 			input: func(c *Config) {
 				c.Server.PruneAttestedNodesExpiredFor = "1h"
