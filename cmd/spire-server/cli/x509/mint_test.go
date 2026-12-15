@@ -24,6 +24,7 @@ import (
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	common_cli "github.com/spiffe/spire/pkg/common/cli"
 	"github.com/spiffe/spire/pkg/common/pemutil"
+	"github.com/spiffe/spire/pkg/server/plugin/keymanager"
 	"github.com/spiffe/spire/test/clitest"
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/assert"
@@ -32,17 +33,6 @@ import (
 )
 
 var (
-	expectedUsage = `Usage of x509 mint:
-  -dns value
-    	DNS name that will be included in SVID. Can be used more than once.` + clitest.AddrOutputUsage +
-		`  -spiffeID string
-    	SPIFFE ID of the X509-SVID
-  -ttl duration
-    	TTL of the X509-SVID
-  -write string
-    	Directory to write output to instead of stdout
-`
-
 	testKeyPEM = `-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOM2+vqaItpLD6z27
 Z84JZjKUN33uWhKdlOVoBpplaJ6hRANCAAQXt5Kz8gRQiSxKhLDyzo7zT/CcGmZJ
@@ -139,6 +129,7 @@ func TestMintRun(t *testing.T) {
 		spiffeID  string
 		ttl       time.Duration
 		dnsNames  []string
+		keyType   string
 		write     string
 		extraArgs []string
 
@@ -152,6 +143,10 @@ func TestMintRun(t *testing.T) {
 
 		bundle    *types.Bundle
 		bundleErr error
+
+		// key type expected to be passed to the key generator; defaults to
+		// ec-p384 when unset
+		expectedKeyType keymanager.KeyType
 
 		// generate key returned error
 		generateErr     error
@@ -176,6 +171,14 @@ func TestMintRun(t *testing.T) {
 			code:              1,
 			stderr:            fmt.Sprintf("flag provided but not defined: -bad\n%s", expectedUsage),
 			extraArgs:         []string{"-bad", "flag"},
+			noRequestExpected: true,
+		},
+		{
+			name:              "invalid key type",
+			spiffeID:          "spiffe://domain.test/workload",
+			keyType:           "ec-p521",
+			code:              1,
+			stderr:            "Error: invalid value for keyType: key type \"ec-p521\" is unknown; must be one of [rsa-2048, rsa-4096, ec-p256, ec-p384, ml-dsa-44, ml-dsa-65, ml-dsa-87]\n",
 			noRequestExpected: true,
 		},
 		{
@@ -254,6 +257,23 @@ Root CAs:
 }`, base64.StdEncoding.EncodeToString(certDER), privateKeyBase64, base64.StdEncoding.EncodeToString(x509Authority.Raw)),
 		},
 		{
+			name:            "success with key type, written to directory",
+			spiffeID:        "spiffe://domain.test/workload",
+			keyType:         "rsa-2048",
+			expectedKeyType: keymanager.RSA2048,
+			code:            0,
+			write:           ".",
+			resp: &svidv1.MintX509SVIDResponse{
+				Svid: &types.X509SVID{
+					CertChain: [][]byte{certDER},
+					ExpiresAt: time.Now().Add(time.Minute).Unix(),
+				},
+			},
+			bundle:          bundle,
+			expStdoutPretty: "",
+			expStdoutJSON:   `{}`,
+		},
+		{
 			name:     "success with ttl and dnsnames, written to directory",
 			spiffeID: "spiffe://domain.test/workload",
 			ttl:      time.Minute,
@@ -288,7 +308,12 @@ Root CAs:
 					Stdout:  stdout,
 					Stderr:  stderr,
 					BaseDir: dir,
-				}, func() (crypto.Signer, error) {
+				}, func(keyType keymanager.KeyType) (crypto.Signer, error) {
+					expectedKeyType := tt.expectedKeyType
+					if expectedKeyType == keymanager.KeyTypeUnset {
+						expectedKeyType = keymanager.ECP384
+					}
+					assert.Equal(t, expectedKeyType, keyType, "unexpected key type")
 					if tt.generateErr != nil {
 						return nil, tt.generateErr
 					}
@@ -301,6 +326,9 @@ Root CAs:
 				}
 				if tt.ttl != 0 {
 					args = append(args, "-ttl", fmt.Sprint(tt.ttl))
+				}
+				if tt.keyType != "" {
+					args = append(args, "-keyType", tt.keyType)
 				}
 				if tt.write != "" {
 					args = append(args, "-write", tt.write)
@@ -471,7 +499,7 @@ func TestMintRunDoesNotWarnWhenTTLIsNotCapped(t *testing.T) {
 		Stdout:  stdout,
 		Stderr:  stderr,
 		BaseDir: spiretest.TempDir(t),
-	}, func() (crypto.Signer, error) {
+	}, func(keymanager.KeyType) (crypto.Signer, error) {
 		return testKey, nil
 	})
 

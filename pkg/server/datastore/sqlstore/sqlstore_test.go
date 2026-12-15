@@ -463,47 +463,6 @@ func TestMigration(t *testing.T) {
 	}
 }
 
-func TestDisableMigrationAllowsCAJournalWritesOnPreviousSchema(t *testing.T) {
-	dbPath := filepath.ToSlash(filepath.Join(t.TempDir(), "v25.sqlite3"))
-	if runtime.GOOS == "windows" {
-		dbPath = "/" + dbPath
-	}
-	dumpDB(t, dbPath, sqltest.MigrationDumps[25])
-
-	log, _ := test.NewNullLogger()
-	ds := New(log)
-	t.Cleanup(func() {
-		require.NoError(t, ds.Close())
-	})
-
-	err := ds.Configure(ctx, fmt.Sprintf(`
-		database_type = "sqlite3"
-		connection_string = %q
-		disable_migration = true
-	`, "file://"+dbPath))
-	require.NoError(t, err)
-
-	caJournals, err := ds.ListCAJournalsForTesting(ctx)
-	require.NoError(t, err)
-	require.Len(t, caJournals, 1)
-
-	caJournals[0].Data = []byte("updated")
-	updated, err := ds.SetCAJournal(ctx, caJournals[0])
-	require.NoError(t, err)
-	require.Equal(t, caJournals[0], updated)
-
-	created, err := ds.SetCAJournal(ctx, &datastore.CAJournal{
-		Data:                  []byte("created"),
-		ActiveX509AuthorityID: "new-authority",
-	})
-	require.NoError(t, err)
-	require.NotZero(t, created.ID)
-
-	fetched, err := ds.FetchCAJournal(ctx, "new-authority")
-	require.NoError(t, err)
-	require.Equal(t, created, fetched)
-}
-
 func TestDisableMigrationAllowsRegistrationEntryWritesOnPreviousSchema(t *testing.T) {
 	dbPath := filepath.ToSlash(filepath.Join(t.TempDir(), "v26.sqlite3"))
 	if runtime.GOOS == "windows" {

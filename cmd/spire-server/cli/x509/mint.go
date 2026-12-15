@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
@@ -24,9 +22,12 @@ import (
 	"github.com/spiffe/spire/pkg/common/cliprinter"
 	"github.com/spiffe/spire/pkg/common/diskutil"
 	"github.com/spiffe/spire/pkg/common/util"
+	"github.com/spiffe/spire/pkg/server/plugin/keymanager"
 )
 
-type generateKeyFunc func() (crypto.Signer, error)
+const defaultKeyType = "ec-p384"
+
+type generateKeyFunc func(keyType keymanager.KeyType) (crypto.Signer, error)
 
 func NewMintCommand() cli.Command {
 	return newMintCommand(commoncli.DefaultEnv, nil)
@@ -34,8 +35,8 @@ func NewMintCommand() cli.Command {
 
 func newMintCommand(env *commoncli.Env, generateKey generateKeyFunc) cli.Command {
 	if generateKey == nil {
-		generateKey = func() (crypto.Signer, error) {
-			return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		generateKey = func(keyType keymanager.KeyType) (crypto.Signer, error) {
+			return keyType.GenerateSigner()
 		}
 	}
 	return serverutil.AdaptCommand(env, &mintCommand{
@@ -50,6 +51,7 @@ type mintCommand struct {
 	spiffeID string
 	ttl      time.Duration
 	dnsNames commoncli.StringsFlag
+	keyType  string
 	write    string
 	env      *commoncli.Env
 	printer  cliprinter.Printer
@@ -67,6 +69,7 @@ func (c *mintCommand) AppendFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.spiffeID, "spiffeID", "", "SPIFFE ID of the X509-SVID")
 	fs.DurationVar(&c.ttl, "ttl", 0, "TTL of the X509-SVID")
 	fs.Var(&c.dnsNames, "dns", "DNS name that will be included in SVID. Can be used more than once.")
+	fs.StringVar(&c.keyType, "keyType", defaultKeyType, "Key type of the X509-SVID private key (rsa-2048, rsa-4096, ec-p256, ec-p384, ml-dsa-44, ml-dsa-65, ml-dsa-87)")
 	fs.StringVar(&c.write, "write", "", "Directory to write output to instead of stdout")
 	cliprinter.AppendFlagWithCustomPretty(&c.printer, fs, c.env, c.prettyPrintMint)
 }
@@ -86,7 +89,12 @@ func (c *mintCommand) Run(ctx context.Context, env *commoncli.Env, serverClient 
 		return fmt.Errorf("invalid value for TTL: %w", err)
 	}
 
-	key, err := c.generateKey()
+	keyType, err := keymanager.KeyTypeFromString(c.keyType)
+	if err != nil {
+		return fmt.Errorf("invalid value for keyType: %w", err)
+	}
+
+	key, err := c.generateKey(keyType)
 	if err != nil {
 		return fmt.Errorf("unable to generate key: %w", err)
 	}
