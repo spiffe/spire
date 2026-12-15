@@ -1,0 +1,46 @@
+#!/bin/bash
+
+# Create a temporary path that will be added to the PATH to avoid picking up
+# binaries from the environment that aren't a version match.
+mkdir -p ./bin
+
+KIND_PATH=./bin/kind
+KUBECTL_PATH=./bin/kubectl
+
+# gVisor release installed in the kind node. Bump with its SHA-512 files.
+GVISOR_VERSION=${GVISOR_VERSION:-20261130.0}
+
+# Download kind at the expected version at the given path.
+download-kind "${KIND_PATH}"
+
+# Download kubectl at the expected version.
+download-kubectl "${KUBECTL_PATH}"
+
+# Download runsc and its containerd shim; kind mounts them into the node.
+ARCH=$(uname -m)
+GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
+mkdir -p ./conf/gvisor/bin
+(
+    cd ./conf/gvisor || exit 1
+    curl -sSfLO "${GVISOR_URL}/gvisor.tar.bz2" || exit 1
+    curl -sSfLO "${GVISOR_URL}/gvisor.tar.bz2.sha512" || exit 1
+    sha512sum -c gvisor.tar.bz2.sha512 || exit 1
+    # runsc expects its sidecar binaries in gvisor-bin/ next to itself.
+    tar -xjf gvisor.tar.bz2 -C bin || exit 1
+) || fail-now "unable to download gVisor ${GVISOR_VERSION} for ${ARCH}"
+
+# kind needs absolute host paths for the mounts.
+sed -i.bak "s#CONFDIR#${PWD}/conf#g" conf/kind-config.yaml
+rm conf/kind-config.yaml.bak
+
+# Start the kind cluster
+start-kind-cluster "${KIND_PATH}" k8sgvisor ./conf/kind-config.yaml
+
+# Load the given images in the cluster.
+container_images=("spire-server:latest-local" "spire-agent:latest-local")
+load-images "${KIND_PATH}" k8sgvisor "${container_images[@]}"
+
+# Set the kubectl context.
+set-kubectl-context "${KUBECTL_PATH}" kind-k8sgvisor
+
+./bin/kubectl apply -f ./conf/runtimeclass.yaml
