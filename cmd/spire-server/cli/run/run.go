@@ -728,9 +728,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		sc.JWTKeyType = keyType
 		sc.WITKeyType = keyType
 	} else {
-		sc.CAKeyType = keymanager.ECP256
-		sc.JWTKeyType = keymanager.ECP256
-		sc.WITKeyType = keymanager.ECP256
+		sc.CAKeyType = keymanager.ECP384
+		sc.JWTKeyType = keymanager.ECP384
+		sc.WITKeyType = keymanager.ECP384
 	}
 
 	if c.Server.JWTKeyType != "" {

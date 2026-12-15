@@ -928,7 +928,7 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 
 	ac.TrustBundleSources = trustbundlesources.New(ts, ac.Log.WithField("Logger", "TrustBundleSources"))
 
-	ac.SVIDKeyType = keymanager.ECP256
+	ac.SVIDKeyType = keymanager.ECP384
 	if c.Agent.AgentSVIDKeyType != "" {
 		ac.SVIDKeyType, err = keymanager.KeyTypeFromString(c.Agent.AgentSVIDKeyType)
 		if err != nil {
@@ -936,7 +936,7 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 		}
 	}
 
-	ac.WorkloadKeyType = workloadkey.ECP256
+	ac.WorkloadKeyType = workloadkey.ECP384
 	if c.Agent.WorkloadX509SVIDKeyType != "" {
 		ac.WorkloadKeyType, err = workloadkey.KeyTypeFromString(c.Agent.WorkloadX509SVIDKeyType)
 		if err != nil {

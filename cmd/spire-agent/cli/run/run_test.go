@@ -1102,7 +1102,7 @@ func TestNewAgentConfig(t *testing.T) {
 			input: func(c *Config) {
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				require.Equal(t, keymanager.ECP256, c.SVIDKeyType)
+				require.Equal(t, keymanager.ECP384, c.SVIDKeyType)
 			},
 		},
 		{
@@ -1129,7 +1129,7 @@ func TestNewAgentConfig(t *testing.T) {
 			input: func(c *Config) {
 			},
 			test: func(t *testing.T, c *agent.Config) {
-				require.Equal(t, workloadkey.ECP256, c.WorkloadKeyType)
+				require.Equal(t, workloadkey.ECP384, c.WorkloadKeyType)
 			},
 		},
 		{
