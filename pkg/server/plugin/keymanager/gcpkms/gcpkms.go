@@ -149,6 +149,12 @@ type Config struct {
 	// API. If not specified, the value of the GOOGLE_APPLICATION_CREDENTIALS
 	// environment variable is used.
 	ServiceAccountFile string `hcl:"service_account_file" json:"service_account_file" yaml:"service_account_file"`
+
+	// ProtectionLevel is the Cloud KMS protection level of the CryptoKeys the
+	// plugin creates: SOFTWARE or HSM. If not specified, SOFTWARE is used,
+	// which is also Cloud KMS's own default. It applies to new CryptoKeys only;
+	// the protection level of an existing CryptoKey cannot be changed.
+	ProtectionLevel string `hcl:"protection_level" json:"protection_level" yaml:"protection_level"`
 }
 
 func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.ConfigFormat, status *pluginconf.Status) *Config {
@@ -167,6 +173,10 @@ func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.Conf
 
 	if newConfig.KeyIdentifierFile != "" && newConfig.KeyIdentifierValue != "" {
 		status.ReportError("configuration can't have a key identifier file and a key identifier value at the same time")
+	}
+
+	if _, err := protectionLevelFromConfig(newConfig.ProtectionLevel); err != nil {
+		status.ReportError(err.Error())
 	}
 
 	if newConfig.KeyIdentifierValue != "" {
@@ -455,12 +465,18 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 		return nil, err
 	}
 
+	protectionLevel, err := protectionLevelFromConfig(config.ProtectionLevel)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "invalid protection level: %v", err)
+	}
+
 	cryptoKey, err := p.kmsClient.CreateCryptoKey(ctx, &kmspb.CreateCryptoKeyRequest{
 		CryptoKey: &kmspb.CryptoKey{
 			Labels:  cryptoKeyLabels,
 			Purpose: kmspb.CryptoKey_ASYMMETRIC_SIGN,
 			VersionTemplate: &kmspb.CryptoKeyVersionTemplate{
-				Algorithm: algorithm,
+				Algorithm:       algorithm,
+				ProtectionLevel: protectionLevel,
 			},
 		},
 		CryptoKeyId: cryptoKeyID,
@@ -671,6 +687,19 @@ func (p *Plugin) getAuthenticatedServiceAccount() (email string, err error) {
 		return "", errors.New("could not get email of authenticated service account; email is empty")
 	}
 	return tokenInfo.Email, nil
+}
+
+// protectionLevelFromConfig maps the protection_level setting to the Cloud
+// KMS protection level. An empty setting means SOFTWARE.
+func protectionLevelFromConfig(value string) (kmspb.ProtectionLevel, error) {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "", "SOFTWARE":
+		return kmspb.ProtectionLevel_SOFTWARE, nil
+	case "HSM":
+		return kmspb.ProtectionLevel_HSM, nil
+	default:
+		return kmspb.ProtectionLevel_PROTECTION_LEVEL_UNSPECIFIED, fmt.Errorf("protection_level must be SOFTWARE or HSM, got %q", value)
+	}
 }
 
 // getConfig gets the configuration of the plugin.

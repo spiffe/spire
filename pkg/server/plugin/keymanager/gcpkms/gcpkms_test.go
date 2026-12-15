@@ -235,6 +235,20 @@ func TestConfigure(t *testing.T) {
 			expectOpts: []option.ClientOption{option.WithAuthCredentialsFile(option.ServiceAccount, "service-account-file")},
 		},
 		{
+			name: "pass with HSM protection level",
+			config: &Config{
+				KeyIdentifierValue: validServerID,
+				KeyRing:            validKeyRing,
+				ProtectionLevel:    "HSM",
+			},
+		},
+		{
+			name:             "invalid protection level",
+			configureRequest: configureRequestWithString(fmt.Sprintf(`{"key_identifier_value":"%s","key_ring":"%s","protection_level":"EXTERNAL"}`, validServerID, validKeyRing)),
+			expectMsg:        "protection_level must be SOFTWARE or HSM, got \"EXTERNAL\"",
+			expectCode:       codes.InvalidArgument,
+		},
+		{
 			name: "missing key ring",
 			config: &Config{
 				KeyIdentifierFile: createKeyIdentifierFile(t, validServerID),
@@ -1792,8 +1806,13 @@ func configureRequestFromConfig(c *Config) *configv1.ConfigureRequest {
 	if c.KeyIdentifierValue == "" {
 		keyIdentifierValueHcl = ""
 	}
+	protectionLevelHcl := fmt.Sprintf(`"protection_level":"%s",`, c.ProtectionLevel)
+	if c.ProtectionLevel == "" {
+		protectionLevelHcl = ""
+	}
 	return &configv1.ConfigureRequest{
 		Configuration: fmt.Sprintf(`{
+			%s
 			%s
 			%s
 			"key_policy_file":"%s",
@@ -1802,6 +1821,7 @@ func configureRequestFromConfig(c *Config) *configv1.ConfigureRequest {
 			}`,
 			keyIdentifierFileHcl,
 			keyIdentifierValueHcl,
+			protectionLevelHcl,
 			c.KeyPolicyFile,
 			c.KeyRing,
 			c.ServiceAccountFile),
@@ -1881,4 +1901,51 @@ func waitForSignal(t *testing.T, ch chan error) error {
 		t.Fail()
 	}
 	return nil
+}
+
+func TestGenerateKeyProtectionLevel(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		protectionLevel string
+		expect          kmspb.ProtectionLevel
+	}{
+		{name: "not set", protectionLevel: "", expect: kmspb.ProtectionLevel_SOFTWARE},
+		{name: "software", protectionLevel: "SOFTWARE", expect: kmspb.ProtectionLevel_SOFTWARE},
+		{name: "hsm", protectionLevel: "HSM", expect: kmspb.ProtectionLevel_HSM},
+		{name: "hsm, lower case", protectionLevel: "hsm", expect: kmspb.ProtectionLevel_HSM},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := setupTest(t)
+			ts.fakeKMSClient.setDestroyTime(fakeTime)
+
+			configureReq := configureRequestFromConfig(&Config{
+				KeyIdentifierFile: createKeyIdentifierFile(t, validServerID),
+				KeyRing:           validKeyRing,
+				ProtectionLevel:   tt.protectionLevel,
+			})
+			km := new(keymanager.V1)
+			var err error
+			plugintest.Load(t, builtin(ts.plugin), km,
+				plugintest.CaptureConfigureError(&err),
+				plugintest.CoreConfig(catalog.CoreConfig{
+					TrustDomain: spiffeid.RequireTrustDomainFromString("test.example.org"),
+				}),
+				plugintest.Configure(configureReq.Configuration),
+				plugintest.Log(ts.log),
+			)
+			require.NoError(t, err)
+
+			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID1,
+				KeyType: keymanagerv1.KeyType_EC_P384,
+			})
+			require.NoError(t, err)
+
+			storedFakeCryptoKeys := ts.fakeKMSClient.store.fetchFakeCryptoKeys()
+			require.Len(t, storedFakeCryptoKeys, 1)
+			for _, fakeKey := range storedFakeCryptoKeys {
+				require.Equal(t, tt.expect, fakeKey.CryptoKey.VersionTemplate.ProtectionLevel)
+			}
+		})
+	}
 }

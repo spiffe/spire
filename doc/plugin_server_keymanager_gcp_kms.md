@@ -17,6 +17,7 @@ The plugin accepts the following configuration options:
 | key_identifier_value | string | Required if key_identifier_file is not set  | A static identifier for the SPIRE server instance (used instead of `key_identifier_file`)                                                                                                      | ""                                                              |
 | key_ring             | string | yes                                         | Resource ID of the key ring where the keys managed by this plugin reside, in the format projects/\*/locations/\*/keyRings/\*                                                                   | ""                                                              |
 | service_account_file | string | no                                          | Path to the service account file used to authenticate with the Cloud KMS API.                                                                                                                  | Value of `GOOGLE_APPLICATION_CREDENTIALS` environment variable. |
+| protection_level     | string | no                                          | The [protection level](https://cloud.google.com/kms/docs/algorithms#protection_levels) of the CryptoKeys the plugin creates: `SOFTWARE` or `HSM`. Applies to new CryptoKeys only. | `SOFTWARE`                                                      |
 
 ### Authenticating with the Cloud KMS API
 
