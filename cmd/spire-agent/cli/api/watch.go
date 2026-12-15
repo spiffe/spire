@@ -107,5 +107,5 @@ func (w *watcher) OnX509ContextUpdate(x509Context *workloadapi.X509Context) {
 }
 
 func (w *watcher) OnX509ContextWatchError(err error) {
-	fmt.Fprintln(os.Stderr, err)
+	_ = w.env.ErrPrintln(err)
 }

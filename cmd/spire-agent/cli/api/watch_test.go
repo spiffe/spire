@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
@@ -27,4 +28,12 @@ func TestWatcherPrintsHint(t *testing.T) {
 	})
 
 	require.Contains(t, stdout.String(), "SPIFFE ID:\t\tspiffe://example.org/foo\nHint:\t\t\texternal\n")
+}
+
+func TestWatcherWritesErrorsToEnvStderr(t *testing.T) {
+	stderr := new(bytes.Buffer)
+	w := newWatcher(&commoncli.Env{Stdout: new(bytes.Buffer), Stderr: stderr})
+	w.OnX509ContextWatchError(errors.New("watch failed"))
+
+	require.Equal(t, "watch failed\n", stderr.String())
 }
