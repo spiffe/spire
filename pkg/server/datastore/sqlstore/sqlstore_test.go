@@ -452,7 +452,7 @@ func TestMigration(t *testing.T) {
 				caJournals, err := ds.ListCAJournalsForTesting(ctx)
 				require.NoError(err)
 				require.Len(caJournals, 1)
-				require.Equal(uint(1), caJournals[0].ID)
+				require.Equal("1", caJournals[0].JournalID)
 			case 26:
 				// Migration from v26 to v27 adds wit_svid_ttl column
 				prepareDB(true)
