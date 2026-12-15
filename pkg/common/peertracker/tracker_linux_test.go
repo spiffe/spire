@@ -23,16 +23,7 @@ func TestExitDetection(t *testing.T) {
 	})
 
 	t.Run("socket peer pidfd", func(t *testing.T) {
-		sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
-		require.NoError(t, err)
-		defer unix.Close(sockets[0])
-		defer unix.Close(sockets[1])
-		fd, err := unix.GetsockoptInt(sockets[0], unix.SOL_SOCKET, unix.SO_PEERPIDFD)
-		if errors.Is(err, unix.ENOPROTOOPT) {
-			t.Skip("kernel does not support SO_PEERPIDFD")
-		}
-		require.NoError(t, err)
-		require.NoError(t, unix.Close(fd))
+		socketWithPeerPIDFD(t)
 		t.Run("exit after accept", func(t *testing.T) {
 			test := setupTest(t)
 			// Isolate pidfd exit detection from the disappearance of the peer's proc directory.
@@ -83,6 +74,55 @@ func testPeerExitBeforeAccept(t *testing.T) {
 			require.NotNil(t, watcher)
 			defer watcher.Close()
 			require.Error(t, watcher.IsAlive())
+		})
+	}
+}
+
+func socketWithPeerPIDFD(t *testing.T) *os.File {
+	t.Helper()
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	socket := os.NewFile(uintptr(pair[0]), "peer socket")
+	t.Cleanup(func() { socket.Close() })
+	t.Cleanup(func() { unix.Close(pair[1]) })
+
+	fd, err := unix.GetsockoptInt(pair[0], unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+	if errors.Is(err, unix.ENOPROTOOPT) {
+		t.Skip("kernel does not support SO_PEERPIDFD")
+	}
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(fd))
+	return socket
+}
+
+func TestSocketPeerPIDFDRejectsOwnerMismatchByDefault(t *testing.T) {
+	conn, err := net.FileConn(socketWithPeerPIDFD(t))
+	require.NoError(t, err)
+	defer conn.Close()
+	caller, err := CallerFromUDSConn(conn)
+	require.NoError(t, err)
+
+	tracker, err := (Config{}).NewTracker(newNoopLogger())
+	require.NoError(t, err)
+	defer tracker.Close()
+	var owner unix.Stat_t
+	require.NoError(t, unix.Stat("/proc/self", &owner))
+	for _, tc := range []struct {
+		name     string
+		uid, gid uint32
+		wantErr  string
+	}{
+		{"UID mismatch", owner.Uid + 1, owner.Gid, "process uid"},
+		{"GID mismatch", owner.Uid, owner.Gid + 1, "process gid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := caller
+			info.UID, info.GID = tc.uid, tc.gid
+			watcher, err := tracker.NewWatcher(conn, info)
+			require.NoError(t, err)
+			defer watcher.Close()
+			require.True(t, watcher.(*linuxWatcher).usesPIDFD)
+			require.ErrorContains(t, watcher.IsAlive(), tc.wantErr)
 		})
 	}
 }
