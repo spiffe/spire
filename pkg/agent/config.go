@@ -14,7 +14,6 @@ import (
 	"github.com/spiffe/spire/pkg/agent/workloadkey"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/health"
-	"github.com/spiffe/spire/pkg/common/peertracker"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
 )
@@ -35,7 +34,8 @@ type Config struct {
 	// DisableWorkloadAPI disables serving the SPIFFE Workload API.
 	DisableWorkloadAPI bool
 
-	WorkloadPeerTracker peertracker.Config
+	// AllowPIDFDUIDGIDMismatch skips the owner check for workload peers tracked by a Linux pidfd.
+	AllowPIDFDUIDGIDMismatch bool
 
 	// DisableSDSAPI disables serving the Envoy SDS API.
 	DisableSDSAPI bool

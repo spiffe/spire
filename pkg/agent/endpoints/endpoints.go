@@ -31,7 +31,8 @@ type Server interface {
 }
 
 type Endpoints struct {
-	listenerFactory   peertracker.ListenerFactory
+	allowPIDFDUIDGIDMismatch bool
+
 	addr              net.Addr
 	log               logrus.FieldLogger
 	metrics           telemetry.Metrics
@@ -102,11 +103,9 @@ func New(c Config) *Endpoints {
 		DisableWorkloadAPI: c.DisableWorkloadAPI,
 	})
 
-	if c.ListenerFactory.Log == nil {
-		c.ListenerFactory.Log = c.Log
-	}
 	return &Endpoints{
-		listenerFactory:   c.ListenerFactory,
+		allowPIDFDUIDGIDMismatch: c.AllowPIDFDUIDGIDMismatch,
+
 		addr:              c.BindAddr,
 		log:               c.Log,
 		metrics:           c.Metrics,
