@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -417,6 +418,18 @@ func (k *fakeKMSClient) AsymmetricSign(_ context.Context, signReq *kmspb.Asymmet
 		}
 		return fakeCryptoKeyVersion.privateKey.Sign(rand.Reader, digest, opts)
 	}
+	// The plugin is expected to sign ML-DSA over an externally computed
+	// message representative (μ).
+	signMLDSA := func() ([]byte, error) {
+		if _, ok := fakeCryptoKeyVersion.privateKey.(*mldsa.PrivateKey); !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid signing algorithm for ML-DSA key")
+		}
+		mu := signReq.Digest.GetExternalMu()
+		if len(mu) != crypto.MLDSAMu.Size() {
+			return nil, status.Errorf(codes.InvalidArgument, "plugin should be signing over an external mu of %d bytes for ML-DSA, got %d", crypto.MLDSAMu.Size(), len(mu))
+		}
+		return fakeCryptoKeyVersion.privateKey.Sign(rand.Reader, mu, crypto.MLDSAMu)
+	}
 
 	cryptoKeyName := path.Dir(path.Dir(signReq.Name))
 	fck, ok := k.store.fetchFakeCryptoKey(cryptoKeyName)
@@ -433,6 +446,8 @@ func (k *fakeKMSClient) AsymmetricSign(_ context.Context, signReq *kmspb.Asymmet
 		signature, err = signRSA(signReq.Digest.GetSha256(), crypto.SHA256)
 	case kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256:
 		signature, err = signRSA(signReq.Digest.GetSha256(), crypto.SHA256)
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87:
+		signature, err = signMLDSA()
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported signing algorithm: %s", fck.VersionTemplate.Algorithm)
 	}
@@ -724,8 +739,12 @@ func (k *fakeKMSClient) UpdateCryptoKey(_ context.Context, req *kmspb.UpdateCryp
 }
 
 func (k *fakeKMSClient) createFakeCryptoKeyVersion(cryptoKey *kmspb.CryptoKey, version string) (*fakeCryptoKeyVersion, error) {
-	var privateKey crypto.Signer
-	var testKeys testkey.Keys
+	var (
+		privateKey   crypto.Signer
+		testKeys     testkey.Keys
+		keyGenerator testkey.Generator
+		err          error
+	)
 
 	switch cryptoKey.VersionTemplate.Algorithm {
 	case kmspb.CryptoKeyVersion_EC_SIGN_P256_SHA256:
@@ -736,8 +755,17 @@ func (k *fakeKMSClient) createFakeCryptoKeyVersion(cryptoKey *kmspb.CryptoKey, v
 		privateKey = testKeys.NewRSA2048(k.t)
 	case kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256:
 		privateKey = testKeys.NewRSA4096(k.t)
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44:
+		privateKey, err = keyGenerator.GenerateMLDSAKey(mldsa.MLDSA44())
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65:
+		privateKey, err = keyGenerator.GenerateMLDSAKey(mldsa.MLDSA65())
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87:
+		privateKey, err = keyGenerator.GenerateMLDSAKey(mldsa.MLDSA87())
 	default:
 		return nil, fmt.Errorf("unknown algorithm %q", cryptoKey.VersionTemplate.Algorithm)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	pkixData, err := x509.MarshalPKIXPublicKey(privateKey.Public())

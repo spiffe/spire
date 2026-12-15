@@ -2,8 +2,10 @@ package gcpkms
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/sha1" //nolint: gosec // We use sha1 to hash trust domain names in 128 bytes to avoid label value restrictions
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -25,6 +27,7 @@ import (
 	keymanagerv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/keymanager/v1"
 	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"github.com/spiffe/spire/pkg/common/catalog"
+	"github.com/spiffe/spire/pkg/common/cryptoutil"
 	"github.com/spiffe/spire/pkg/common/diskutil"
 	"github.com/spiffe/spire/pkg/common/pluginconf"
 	"github.com/spiffe/spire/pkg/common/plugindecode"
@@ -86,6 +89,10 @@ type keyEntry struct {
 	cryptoKey            *kmspb.CryptoKey
 	cryptoKeyVersionName string
 	publicKey            *keymanagerv1.PublicKey
+
+	// mldsaPublicKey is the parsed ML-DSA public key, only set for ML-DSA
+	// keys. It is used to compute the external μ when signing.
+	mldsaPublicKey *mldsa.PublicKey
 }
 
 type pluginHooks struct {
@@ -383,14 +390,23 @@ func (p *Plugin) SignData(ctx context.Context, req *keymanagerv1.SignDataRequest
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported signer opts type %T", opts)
 	}
-	switch hashAlgo {
-	case keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM:
+	switch {
+	case isMLDSA(keyEntry.publicKey.Type) && hashAlgo != keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM:
+		return nil, status.Error(codes.InvalidArgument, "hash algorithm must be unspecified for ML-DSA keys")
+	case isMLDSA(keyEntry.publicKey.Type):
+		// ML-DSA signs the full message. Rather than sending it, which Cloud
+		// KMS limits in size, compute the message representative locally so
+		// messages of any size can be signed.
+		digest = &kmspb.Digest{
+			Digest: &kmspb.Digest_ExternalMu{ExternalMu: cryptoutil.MLDSAExternalMu(keyEntry.mldsaPublicKey, req.Data)},
+		}
+	case hashAlgo == keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM:
 		return nil, status.Error(codes.InvalidArgument, "hash algorithm is required")
-	case keymanagerv1.HashAlgorithm_SHA256:
+	case hashAlgo == keymanagerv1.HashAlgorithm_SHA256:
 		digest = &kmspb.Digest{
 			Digest: &kmspb.Digest_Sha256{Sha256: req.Data},
 		}
-	case keymanagerv1.HashAlgorithm_SHA384:
+	case hashAlgo == keymanagerv1.HashAlgorithm_SHA384:
 		digest = &kmspb.Digest{
 			Digest: &kmspb.Digest_Sha384{Sha384: req.Data},
 		}
@@ -485,19 +501,13 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to get public key: %v", err)
 	}
-	newKeyEntry := keyEntry{
-		cryptoKey:            cryptoKey,
-		cryptoKeyVersionName: cryptoKeyVersionName,
-		publicKey: &keymanagerv1.PublicKey{
-			Id:          spireKeyID,
-			Type:        keyType,
-			PkixData:    pubKey,
-			Fingerprint: makeFingerprint(pubKey),
-		},
+	created, err := newKeyEntry(cryptoKey, cryptoKeyVersionName, spireKeyID, keyType, pubKey)
+	if err != nil {
+		return nil, err
 	}
 
-	p.setKeyEntry(spireKeyID, newKeyEntry)
-	return newKeyEntry.publicKey, nil
+	p.setKeyEntry(spireKeyID, *created)
+	return created.publicKey, nil
 }
 
 // addCryptoKeyVersionToCachedEntry adds a new CryptoKeyVersion to an existing
@@ -540,24 +550,18 @@ func (p *Plugin) addCryptoKeyVersionToCachedEntry(ctx context.Context, entry key
 		return nil, fmt.Errorf("failed to get public key: %w", err)
 	}
 
-	newKeyEntry := keyEntry{
-		cryptoKey:            entry.cryptoKey,
-		cryptoKeyVersionName: cryptoKeyVersion.Name,
-		publicKey: &keymanagerv1.PublicKey{
-			Id:          spireKeyID,
-			Type:        keyType,
-			PkixData:    pubKey,
-			Fingerprint: makeFingerprint(pubKey),
-		},
+	added, err := newKeyEntry(entry.cryptoKey, cryptoKeyVersion.Name, spireKeyID, keyType, pubKey)
+	if err != nil {
+		return nil, err
 	}
 
-	p.setKeyEntry(spireKeyID, newKeyEntry)
+	p.setKeyEntry(spireKeyID, *added)
 
 	if err := p.enqueueDestruction(entry.cryptoKeyVersionName); err != nil {
 		log.Error("Failed to enqueue CryptoKeyVersion for destruction", reasonTag, err)
 	}
 
-	return newKeyEntry.publicKey, nil
+	return added.publicKey, nil
 }
 
 // disposeCryptoKeys looks for active CryptoKeys that haven't been updated
@@ -1039,9 +1043,77 @@ func cryptoKeyVersionAlgorithmFromKeyType(keyType keymanagerv1.KeyType) (kmspb.C
 		return kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_2048_SHA256, nil
 	case keymanagerv1.KeyType_RSA_4096:
 		return kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256, nil
+	case keymanagerv1.KeyType_ML_DSA_44:
+		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, nil
+	case keymanagerv1.KeyType_ML_DSA_65:
+		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, nil
+	case keymanagerv1.KeyType_ML_DSA_87:
+		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87, nil
 	default:
 		return kmspb.CryptoKeyVersion_CRYPTO_KEY_VERSION_ALGORITHM_UNSPECIFIED, fmt.Errorf("unsupported key type %q", keyType)
 	}
+}
+
+func isMLDSA(keyType keymanagerv1.KeyType) bool {
+	_, ok := mldsaParametersFromKeyType(keyType)
+	return ok
+}
+
+func mldsaParametersFromKeyType(keyType keymanagerv1.KeyType) (mldsa.Parameters, bool) {
+	switch keyType {
+	case keymanagerv1.KeyType_ML_DSA_44:
+		return mldsa.MLDSA44(), true
+	case keymanagerv1.KeyType_ML_DSA_65:
+		return mldsa.MLDSA65(), true
+	case keymanagerv1.KeyType_ML_DSA_87:
+		return mldsa.MLDSA87(), true
+	default:
+		return mldsa.Parameters{}, false
+	}
+}
+
+// newKeyEntry builds a keyEntry for the given CryptoKeyVersion. For ML-DSA
+// keys, it also validates and keeps the parsed public key, which is needed to
+// build the external μ message representative when signing.
+func newKeyEntry(cryptoKey *kmspb.CryptoKey, cryptoKeyVersionName, spireKeyID string, keyType keymanagerv1.KeyType, pkixData []byte) (*keyEntry, error) {
+	entry := &keyEntry{
+		cryptoKey:            cryptoKey,
+		cryptoKeyVersionName: cryptoKeyVersionName,
+		publicKey: &keymanagerv1.PublicKey{
+			Id:          spireKeyID,
+			Type:        keyType,
+			PkixData:    pkixData,
+			Fingerprint: makeFingerprint(pkixData),
+		},
+	}
+
+	params, ok := mldsaParametersFromKeyType(keyType)
+	if !ok {
+		return entry, nil
+	}
+
+	mldsaPub, err := parseMLDSAPublicKey(keyType, params, pkixData)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "invalid public key for CryptoKeyVersion %q: %v", cryptoKeyVersionName, err)
+	}
+
+	entry.mldsaPublicKey = mldsaPub
+	return entry, nil
+}
+
+func parseMLDSAPublicKey(keyType keymanagerv1.KeyType, params mldsa.Parameters, pkixData []byte) (*mldsa.PublicKey, error) {
+	pub, err := x509.ParsePKIXPublicKey(pkixData)
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse ML-DSA public key: %w", err)
+	}
+	mldsaPub, ok := pub.(*mldsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("expected ML-DSA public key for key type %v but got %T", keyType, pub)
+	}
+	if mldsaPub.Parameters() != params {
+		return nil, fmt.Errorf("ML-DSA public key parameters %s do not match key type %v", mldsaPub.Parameters(), keyType)
+	}
+	return mldsaPub, nil
 }
 
 // generateCryptoKeyID returns a new identifier to be used as a CryptoKeyID.
