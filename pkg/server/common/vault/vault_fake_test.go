@@ -20,6 +20,7 @@ const (
 	defaultUpdateKeyConfigEndpoint  = "/v1/transit/keys/{id}/config"
 	defaultGetKeysEndpoint          = "/v1/transit/keys"
 	defaultSignDataEndpoint         = "/v1/transit/sign/{id}/{algo}"
+	defaultSignDataNoAlgoEndpoint   = "/v1/transit/sign/{id}"
 
 	listenAddr = "127.0.0.1:0"
 )
@@ -410,6 +411,7 @@ type FakeVaultServerConfig struct {
 	GetKeysResponseCode                int
 	GetKeysResponse                    []byte
 	SignDataReqEndpoint                string
+	SignDataNoAlgoReqEndpoint          string
 	SignDataReqHandler                 func(code int, resp []byte) func(http.ResponseWriter, *http.Request)
 	SignDataResponseCode               int
 	SignDataResponse                   []byte
@@ -438,6 +440,7 @@ func NewFakeVaultServerConfig() *FakeVaultServerConfig {
 		GetKeysReqEndpoint:                defaultGetKeysEndpoint,
 		GetKeysReqHandler:                 defaultReqHandler,
 		SignDataReqEndpoint:               defaultSignDataEndpoint,
+		SignDataNoAlgoReqEndpoint:         defaultSignDataNoAlgoEndpoint,
 		SignDataReqHandler:                defaultReqHandler,
 		UpdateKeyConfigurationReqEndpoint: defaultUpdateKeyConfigEndpoint,
 		UpdateKeyConfigurationReqHandler:  defaultReqHandler,
@@ -481,6 +484,9 @@ func (v *FakeVaultServerConfig) NewTLSServer() (srv *httptest.Server, addr strin
 	mux.HandleFunc(v.DeleteKeyReqEndpoint, v.DeleteKeyReqHandler(v.DeleteKeyResponseCode, v.DeleteKeyResponse))
 	mux.HandleFunc(v.GetKeysReqEndpoint, v.GetKeysReqHandler(v.GetKeysResponseCode, v.GetKeysResponse))
 	mux.HandleFunc(v.SignDataReqEndpoint, v.SignDataReqHandler(v.SignDataResponseCode, v.SignDataResponse))
+	if v.SignDataNoAlgoReqEndpoint != "" {
+		mux.HandleFunc(v.SignDataNoAlgoReqEndpoint, v.SignDataReqHandler(v.SignDataResponseCode, v.SignDataResponse))
+	}
 
 	srv = httptest.NewUnstartedServer(mux)
 	srv.Listener = l

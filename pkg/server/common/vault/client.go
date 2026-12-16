@@ -57,6 +57,9 @@ const (
 	TransitKeyTypeRSA4096   TransitKeyType = "rsa-4096"
 	TransitKeyTypeECDSAP256 TransitKeyType = "ecdsa-p256"
 	TransitKeyTypeECDSAP384 TransitKeyType = "ecdsa-p384"
+	TransitKeyTypeMLDSA44   TransitKeyType = "mldsa-44"
+	TransitKeyTypeMLDSA65   TransitKeyType = "mldsa-65"
+	TransitKeyTypeMLDSA87   TransitKeyType = "mldsa-87"
 )
 
 type TransitHashAlgorithm string
@@ -511,16 +514,30 @@ func (c *Client) DeleteKey(ctx context.Context, keyName string) error {
 func (c *Client) SignData(ctx context.Context, keyName string, data []byte, hashAlgo TransitHashAlgorithm, signatureAlgo TransitSignatureAlgorithm) ([]byte, error) {
 	encodedData := base64.StdEncoding.EncodeToString(data)
 
-	body := map[string]any{
-		"input":                encodedData,
-		"marshaling_algorithm": "asn1",
-		"prehashed":            true,
-	}
-	if signatureAlgo != TransitSignatureAlgorithmNone {
-		body["signature_algorithm"] = signatureAlgo
+	var (
+		body map[string]any
+		path string
+	)
+	if hashAlgo == TransitHashAlgorithmNone {
+		// Pure ML-DSA signs the full message (no pre-hashing, no ASN.1 marshaling).
+		body = map[string]any{
+			"input":     encodedData,
+			"prehashed": false,
+		}
+		path = fmt.Sprintf("/%s/sign/%s", c.ClientParams.TransitEnginePath, keyName)
+	} else {
+		body = map[string]any{
+			"input":                encodedData,
+			"marshaling_algorithm": "asn1",
+			"prehashed":            true,
+		}
+		if signatureAlgo != TransitSignatureAlgorithmNone {
+			body["signature_algorithm"] = signatureAlgo
+		}
+		path = fmt.Sprintf("/%s/sign/%s/%s", c.ClientParams.TransitEnginePath, keyName, hashAlgo)
 	}
 
-	sigResp, err := c.vaultClient.Logical().WriteWithContext(ctx, fmt.Sprintf("/%s/sign/%s/%s", c.ClientParams.TransitEnginePath, keyName, hashAlgo), body)
+	sigResp, err := c.vaultClient.Logical().WriteWithContext(ctx, path, body)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "transit engine sign call failed: %v", err)
 	}

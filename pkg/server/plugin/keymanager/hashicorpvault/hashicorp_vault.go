@@ -368,6 +368,15 @@ func (p *Plugin) GetPublicKeys(context.Context, *keymanagerv1.GetPublicKeysReque
 	return &keymanagerv1.GetPublicKeysResponse{PublicKeys: keys}, nil
 }
 
+func isMLDSA(keyType keymanagerv1.KeyType) bool {
+	switch keyType {
+	case keymanagerv1.KeyType_ML_DSA_44, keymanagerv1.KeyType_ML_DSA_65, keymanagerv1.KeyType_ML_DSA_87:
+		return true
+	default:
+		return false
+	}
+}
+
 func algosForKMS(keyType keymanagerv1.KeyType, signerOpts any) (vault.TransitHashAlgorithm, vault.TransitSignatureAlgorithm, error) {
 	var (
 		hashAlgo keymanagerv1.HashAlgorithm
@@ -387,6 +396,16 @@ func algosForKMS(keyType keymanagerv1.KeyType, signerOpts any) (vault.TransitHas
 		// opts.PssOptions.SaltLength is handled by Vault. The salt length matches the bits of the hashing algorithm.
 	default:
 		return "", "", fmt.Errorf("unsupported signer opts type %T", opts)
+	}
+
+	if isMLDSA(keyType) {
+		if isPSS {
+			return "", "", errors.New("ML-DSA keys do not support PSS options")
+		}
+		if hashAlgo != keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM {
+			return "", "", errors.New("ML-DSA keys sign the full message; hash algorithm must not be set")
+		}
+		return vault.TransitHashAlgorithmNone, vault.TransitSignatureAlgorithmNone, nil
 	}
 
 	isRSA := keyType == keymanagerv1.KeyType_RSA_2048 || keyType == keymanagerv1.KeyType_RSA_4096
@@ -465,6 +484,12 @@ func convertToTransitKeyType(keyType keymanagerv1.KeyType) (vault.TransitKeyType
 		return vault.TransitKeyTypeRSA2048, nil
 	case keymanagerv1.KeyType_RSA_4096:
 		return vault.TransitKeyTypeRSA4096, nil
+	case keymanagerv1.KeyType_ML_DSA_44:
+		return vault.TransitKeyTypeMLDSA44, nil
+	case keymanagerv1.KeyType_ML_DSA_65:
+		return vault.TransitKeyTypeMLDSA65, nil
+	case keymanagerv1.KeyType_ML_DSA_87:
+		return vault.TransitKeyTypeMLDSA87, nil
 	default:
 		return "", status.Errorf(codes.Internal, "unsupported key type: %v", keyType)
 	}
