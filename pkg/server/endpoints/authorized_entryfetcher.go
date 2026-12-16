@@ -25,6 +25,10 @@ const pageSize = 10000
 // It is kept small to avoid huge IN (...) lists that are expensive for the DB.
 const fetchPageSize = 1000
 
+// errChangesReset is returned by eventsBasedCache.updateCache when changes may
+// have been missed and the cache must be fully reloaded.
+var errChangesReset = errors.New("datastore reset the change cursor")
+
 type AuthorizedEntryFetcherEventsConfig struct {
 	clk                     clock.Clock
 	log                     logrus.FieldLogger
@@ -95,19 +99,25 @@ func (a *AuthorizedEntryFetcherEvents) RunUpdateCacheTask(ctx context.Context) e
 			a.c.log.Debug("Stopping in-memory entry cache hydrator")
 			return ctx.Err()
 		case <-cacheReloadTicker.C:
+			if !fullCacheReload {
+				err := a.updateCache(ctx)
+				switch {
+				case errors.Is(err, errChangesReset):
+					a.c.log.WithError(err).Warn("Entry cache may have missed changes; reloading it")
+					fullCacheReload = true
+				case err != nil:
+					a.c.log.WithError(err).Error("Failed to update entry cache")
+				}
+				if pruned := a.cache.PruneExpiredAgents(); pruned > 0 {
+					a.c.log.WithField("count", pruned).Debug("Pruned expired agents from entry cache")
+				}
+			}
 			if fullCacheReload {
 				if err := a.reloadCache(ctx); err != nil {
 					a.c.log.WithError(err).Error("Failed to full refresh entry cache")
 					continue
 				}
 				fullCacheReload = false
-			} else {
-				if err := a.updateCache(ctx); err != nil {
-					a.c.log.WithError(err).Error("Failed to update entry cache")
-				}
-				if pruned := a.cache.PruneExpiredAgents(); pruned > 0 {
-					a.c.log.WithField("count", pruned).Debug("Pruned expired agents from entry cache")
-				}
 			}
 		case <-fullCacheReloadTicker.C:
 			fullCacheReload = true

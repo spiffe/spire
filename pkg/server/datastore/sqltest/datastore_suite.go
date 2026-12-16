@@ -66,6 +66,11 @@ type Suite struct {
 	nextID int
 	ds     DataStoreUnderTest
 	hook   *test.Hook
+
+	// entryChangesCursor and nodeChangesCursor are the test's positions in
+	// the change streams.
+	entryChangesCursor string
+	nodeChangesCursor  string
 }
 
 func (s *Suite) SetupSuite() {
@@ -101,6 +106,16 @@ func (s *Suite) SetupSuite() {
 func (s *Suite) SetupTest() {
 	s.dir = s.TempDir()
 	s.ds = s.newDataStore()
+
+	// Register the test as a consumer, so it sees every change it makes.
+	s.entryChangesCursor = ""
+	s.nodeChangesCursor = ""
+	entryChanges, err := s.fetchRegistrationEntryChanges()
+	s.Require().NoError(err)
+	s.Require().True(entryChanges.Reset)
+	nodeChanges, err := s.fetchAttestedNodeChanges()
+	s.Require().NoError(err)
+	s.Require().True(nodeChanges.Reset)
 }
 
 func (s *Suite) TearDownTest() {
@@ -1838,14 +1853,28 @@ func (s *Suite) TestDeleteAttestedNode() {
 // every event written so far is visible to the datastore's read path.
 func (s *Suite) fetchRegistrationEntryChanges() (*datastore.FetchRegistrationEntryChangesResponse, error) {
 	s.waitForEventReplication("registered_entries_events", "entry_id")
-	return s.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
+	resp, err := s.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{
+		Cursor: s.entryChangesCursor,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.entryChangesCursor = resp.Cursor
+	return resp, nil
 }
 
 // fetchAttestedNodeChanges fetches the attested node changes once every event
 // written so far is visible to the datastore's read path.
 func (s *Suite) fetchAttestedNodeChanges() (*datastore.FetchAttestedNodeChangesResponse, error) {
 	s.waitForEventReplication("attested_node_entries_events", "spiffe_id")
-	return s.ds.FetchAttestedNodeChanges(ctx, &datastore.FetchAttestedNodeChangesRequest{})
+	resp, err := s.ds.FetchAttestedNodeChanges(ctx, &datastore.FetchAttestedNodeChangesRequest{
+		Cursor: s.nodeChangesCursor,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.nodeChangesCursor = resp.Cursor
+	return resp, nil
 }
 
 // waitForEventReplication blocks until the read-only replica, when one is
@@ -4848,15 +4877,23 @@ func (s *Suite) TestRegistrationEntryChangeGap() {
 	s.Require().NoError(err)
 	s.Equal([]string{"one"}, resp.EntryIDs)
 
+	s.Require().NoError(s.ds.CreateRegistrationEntryEventForTesting(ctx, &datastore.RegistrationEntryEvent{EventID: 5, EntryID: "five"}))
+	resp, err = s.fetchRegistrationEntryChanges()
+	s.Require().NoError(err)
+	s.Equal([]string{"five"}, resp.EntryIDs)
+
+	// Several skipped events are looked up at once, and the ones that are still
+	// missing are looked up again.
+	s.Require().NoError(s.ds.CreateRegistrationEntryEventForTesting(ctx, &datastore.RegistrationEntryEvent{EventID: 2, EntryID: "two"}))
+	s.Require().NoError(s.ds.CreateRegistrationEntryEventForTesting(ctx, &datastore.RegistrationEntryEvent{EventID: 4, EntryID: "four"}))
+	resp, err = s.fetchRegistrationEntryChanges()
+	s.Require().NoError(err)
+	s.ElementsMatch([]string{"two", "four"}, resp.EntryIDs)
+
 	s.Require().NoError(s.ds.CreateRegistrationEntryEventForTesting(ctx, &datastore.RegistrationEntryEvent{EventID: 3, EntryID: "three"}))
 	resp, err = s.fetchRegistrationEntryChanges()
 	s.Require().NoError(err)
 	s.Equal([]string{"three"}, resp.EntryIDs)
-
-	s.Require().NoError(s.ds.CreateRegistrationEntryEventForTesting(ctx, &datastore.RegistrationEntryEvent{EventID: 2, EntryID: "two"}))
-	resp, err = s.fetchRegistrationEntryChanges()
-	s.Require().NoError(err)
-	s.Equal([]string{"two"}, resp.EntryIDs)
 }
 
 func (s *Suite) TestRegistrationEntryChangeStartupBackfill() {

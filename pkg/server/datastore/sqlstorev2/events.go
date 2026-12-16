@@ -3,58 +3,30 @@ package sqlstorev2
 import (
 	"context"
 	"errors"
-	"maps"
-	"slices"
-	"sync"
 	"time"
 
 	"github.com/spiffe/spire/pkg/server/datastore"
+	"github.com/spiffe/spire/pkg/server/datastore/changefeed"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"gorm.io/gorm"
 )
 
-const (
-	maxEventIDQuerySize = 500
-	defaultEventTimeout = 15 * time.Minute
-)
-
 var minPruneInterval = time.Minute
-
-type changeTracker struct {
-	mu sync.Mutex
-
-	firstEventID    uint
-	startupDeadline time.Time
-	startupSeen     map[uint]struct{}
-	lastEventID     uint
-	pending         map[uint]time.Time
-}
-
-type trackedEvent struct {
-	id  uint
-	key string
-}
-
-func (t *changeTracker) reset() {
-	t.firstEventID = 0
-	t.startupDeadline = time.Time{}
-	t.startupSeen = nil
-	t.lastEventID = 0
-	t.pending = nil
-}
 
 func (ds *Plugin) FetchRegistrationEntryChanges(ctx context.Context, req *datastore.FetchRegistrationEntryChangesRequest) (*datastore.FetchRegistrationEntryChangesResponse, error) {
 	if req == nil {
 		return nil, errors.New("fetch registration entry changes request is required")
 	}
 
-	events, err := ds.fetchChanges(ctx, &ds.registrationEntryChanges, RegisteredEntryEvent{}.TableName(), "entry_id")
+	changes, err := ds.changes.Fetch(ctx, RegisteredEntryEvent{}.TableName(), req.Cursor, ds.eventReader(RegisteredEntryEvent{}.TableName(), "entry_id"))
 	if err != nil {
 		return nil, err
 	}
 
 	return &datastore.FetchRegistrationEntryChangesResponse{
-		EntryIDs: eventKeys(events),
+		EntryIDs: changes.Keys,
+		Cursor:   changes.Cursor,
+		Reset:    changes.Reset,
 	}, nil
 }
 
@@ -63,20 +35,81 @@ func (ds *Plugin) FetchAttestedNodeChanges(ctx context.Context, req *datastore.F
 		return nil, errors.New("fetch attested node changes request is required")
 	}
 
-	events, err := ds.fetchChanges(ctx, &ds.attestedNodeChanges, AttestedNodeEvent{}.TableName(), "spiffe_id")
+	changes, err := ds.changes.Fetch(ctx, AttestedNodeEvent{}.TableName(), req.Cursor, ds.eventReader(AttestedNodeEvent{}.TableName(), "spiffe_id"))
 	if err != nil {
 		return nil, err
 	}
 
 	return &datastore.FetchAttestedNodeChangesResponse{
-		SpiffeIDs: eventKeys(events),
+		SpiffeIDs: changes.Keys,
+		Cursor:    changes.Cursor,
+		Reset:     changes.Reset,
 	}, nil
+}
+
+// eventReader returns a function that binds a reader of the event table to
+// the connections in use when it is called.
+func (ds *Plugin) eventReader(table, keyColumn string) func() (changefeed.Reader, error) {
+	return func() (changefeed.Reader, error) {
+		ds.mu.Lock()
+		defer ds.mu.Unlock()
+		if ds.db == nil {
+			return nil, sqlcommon.NewSQLError("datastore is not configured")
+		}
+		reader := eventReader{primary: ds.db, forward: ds.db, table: table, keyColumn: keyColumn}
+		if ds.roDb != nil {
+			reader.forward = ds.roDb
+		}
+		return reader, nil
+	}
+}
+
+// eventReader reads an event table. Lookups below or by ID read the primary,
+// which has every committed event; the forward scan may read the replica.
+type eventReader struct {
+	primary   *sqlDB
+	forward   *sqlDB
+	table     string
+	keyColumn string
+}
+
+func (r eventReader) Before(ctx context.Context, id uint) ([]changefeed.Event, error) {
+	return queryEvents(r.primary.WithContext(ctx), r.table, r.keyColumn, "id < ?", id)
+}
+
+func (r eventReader) After(ctx context.Context, id uint) ([]changefeed.Event, error) {
+	return queryEvents(r.forward.WithContext(ctx), r.table, r.keyColumn, "id > ?", id)
+}
+
+func (r eventReader) ByID(ctx context.Context, ids []uint) ([]changefeed.Event, error) {
+	return queryEvents(r.primary.WithContext(ctx), r.table, r.keyColumn, "id IN ?", ids)
+}
+
+func queryEvents(db *gorm.DB, table, keyColumn string, predicate string, args ...any) ([]changefeed.Event, error) {
+	rows, err := db.Table(table).Select("id", keyColumn).Where(predicate, args...).Order("id ASC").Rows()
+	if err != nil {
+		return nil, sqlcommon.NewWrappedSQLError(err)
+	}
+	defer rows.Close()
+
+	var events []changefeed.Event
+	for rows.Next() {
+		var event changefeed.Event
+		if err := rows.Scan(&event.ID, &event.Key); err != nil {
+			return nil, sqlcommon.NewWrappedSQLError(err)
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, sqlcommon.NewWrappedSQLError(err)
+	}
+	return events, nil
 }
 
 // SetEventTimeout sets how long to wait for skipped event IDs to appear.
 // Must be called before Configure.
 func (ds *Plugin) SetEventTimeout(eventTimeout time.Duration) {
-	ds.eventTimeout = eventTimeout
+	ds.changes.SetEventTimeout(eventTimeout)
 }
 
 // SetPruneEventsOlderThan enables background pruning of events older than
@@ -141,175 +174,4 @@ func (ds *Plugin) stopEventPruner() {
 	if stop != nil {
 		stop()
 	}
-}
-
-// fetchChanges serializes consumers of one event stream. All reads are made
-// before the tracker is advanced so a canceled or failed call can be retried
-// without losing changes.
-func (ds *Plugin) fetchChanges(ctx context.Context, tracker *changeTracker, table, keyColumn string) ([]trackedEvent, error) {
-	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
-
-	primaryDB, err := ds.readDB(datastore.RequireCurrent)
-	if err != nil {
-		return nil, err
-	}
-	forwardDB, err := ds.readDB(datastore.TolerateStale)
-	if err != nil {
-		return nil, err
-	}
-	primary := primaryDB.WithContext(ctx)
-	forward := forwardDB.WithContext(ctx)
-
-	now := ds.now()
-	firstEventID := tracker.firstEventID
-	startupDeadline := tracker.startupDeadline
-	startupSeen := cloneEventSet(tracker.startupSeen)
-	lastEventID := tracker.lastEventID
-	pending := clonePendingEvents(tracker.pending)
-
-	var startupEvents []trackedEvent
-	if firstEventID != 0 && now.Before(startupDeadline) {
-		startupEvents, err = queryTrackedEvents(primary, table, keyColumn, "id < ?", firstEventID)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		startupSeen = nil
-	}
-
-	// Failing to resolve skipped events must not block new events; the
-	// skipped events stay pending, even past their deadline, and are retried
-	// on the next call.
-	lookupSucceeded := true
-	resolvedEvents, err := queryTrackedEventsByID(primary, table, keyColumn, pending)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, err
-		}
-		ds.log.WithError(err).WithField("table", table).Error("Failed to fetch skipped events")
-		resolvedEvents = nil
-		lookupSucceeded = false
-	}
-
-	forwardEvents, err := queryTrackedEvents(forward, table, keyColumn, "id > ?", lastEventID)
-	if err != nil {
-		return nil, err
-	}
-	// Deadlines for what this scan discovers are measured from after the scan:
-	// an event with a lower ID may still be committed after the scan's
-	// snapshot, however long the scan itself took.
-	scanned := ds.now()
-
-	changed := make(map[string]trackedEvent)
-	for _, event := range startupEvents {
-		if _, ok := startupSeen[event.id]; ok {
-			continue
-		}
-		startupSeen[event.id] = struct{}{}
-		changed[event.key] = event
-	}
-
-	for _, event := range resolvedEvents {
-		if _, ok := pending[event.id]; !ok {
-			continue
-		}
-		delete(pending, event.id)
-		changed[event.key] = event
-	}
-
-	// Expire only after a successful lookup so each skipped event is checked
-	// at least once; a failed lookup says nothing about whether it exists.
-	if lookupSucceeded {
-		for eventID, deadline := range pending {
-			if !now.Before(deadline) {
-				delete(pending, eventID)
-			}
-		}
-	}
-
-	for _, event := range forwardEvents {
-		if event.id <= lastEventID {
-			continue
-		}
-		if firstEventID == 0 {
-			firstEventID = event.id
-			startupDeadline = scanned.Add(ds.eventTimeout)
-			startupSeen = make(map[uint]struct{})
-		} else {
-			for skipped := lastEventID + 1; skipped < event.id; skipped++ {
-				pending[skipped] = scanned.Add(ds.eventTimeout)
-			}
-		}
-		lastEventID = event.id
-		changed[event.key] = event
-	}
-
-	tracker.firstEventID = firstEventID
-	tracker.startupDeadline = startupDeadline
-	tracker.startupSeen = startupSeen
-	tracker.lastEventID = lastEventID
-	tracker.pending = pending
-
-	events := make([]trackedEvent, 0, len(changed))
-	for _, event := range changed {
-		events = append(events, event)
-	}
-	return events, nil
-}
-
-func queryTrackedEvents(db *gorm.DB, table, keyColumn string, predicate string, args ...any) ([]trackedEvent, error) {
-	rows, err := db.Table(table).Select("id", keyColumn).Where(predicate, args...).Order("id ASC").Rows()
-	if err != nil {
-		return nil, sqlcommon.NewWrappedSQLError(err)
-	}
-	defer rows.Close()
-
-	var events []trackedEvent
-	for rows.Next() {
-		var event trackedEvent
-		if err := rows.Scan(&event.id, &event.key); err != nil {
-			return nil, sqlcommon.NewWrappedSQLError(err)
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, sqlcommon.NewWrappedSQLError(err)
-	}
-	return events, nil
-}
-
-func queryTrackedEventsByID(db *gorm.DB, table, keyColumn string, pending map[uint]time.Time) ([]trackedEvent, error) {
-	ids := slices.Sorted(maps.Keys(pending))
-
-	var events []trackedEvent
-	for chunk := range slices.Chunk(ids, maxEventIDQuerySize) {
-		chunkEvents, err := queryTrackedEvents(db, table, keyColumn, "id IN ?", chunk)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, chunkEvents...)
-	}
-	return events, nil
-}
-
-func eventKeys(events []trackedEvent) []string {
-	keys := make([]string, len(events))
-	for i, event := range events {
-		keys[i] = event.key
-	}
-	return keys
-}
-
-func cloneEventSet(in map[uint]struct{}) map[uint]struct{} {
-	if in == nil {
-		return nil
-	}
-	return maps.Clone(in)
-}
-
-func clonePendingEvents(in map[uint]time.Time) map[uint]time.Time {
-	out := make(map[uint]time.Time, len(in))
-	maps.Copy(out, in)
-	return out
 }

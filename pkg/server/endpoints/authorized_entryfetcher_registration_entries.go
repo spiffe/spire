@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -26,15 +27,24 @@ type registrationEntries struct {
 	fetchPageSize int32
 
 	fetchEntries map[string]struct{}
+	// changesCursor is this cache's position in the datastore's change
+	// stream, from the last successful fetch.
+	changesCursor string
 
 	// metrics change detection
 	lastCacheStats authorizedentries.CacheStats
 }
 
 func (a *registrationEntries) captureChangedEntries(ctx context.Context) error {
-	resp, err := a.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
+	resp, err := a.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{
+		Cursor: a.changesCursor,
+	})
 	if err != nil {
 		return err
+	}
+	a.changesCursor = resp.Cursor
+	if resp.Reset {
+		return errChangesReset
 	}
 
 	for _, entryID := range resp.EntryIDs {
@@ -95,7 +105,8 @@ func buildRegistrationEntriesCache(ctx context.Context, log logrus.FieldLogger, 
 		},
 	}
 
-	if err := registrationEntries.captureChangedEntries(ctx); err != nil {
+	// The first fetch is always a reset, which the load below takes care of.
+	if err := registrationEntries.captureChangedEntries(ctx); err != nil && !errors.Is(err, errChangesReset) {
 		return nil, err
 	}
 

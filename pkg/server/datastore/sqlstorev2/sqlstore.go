@@ -14,6 +14,7 @@ import (
 	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/telemetry"
+	"github.com/spiffe/spire/pkg/server/datastore/changefeed"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -42,10 +43,9 @@ type Plugin struct {
 
 	now func() time.Time
 
-	registrationEntryChanges changeTracker
-	attestedNodeChanges      changeTracker
+	// changes tracks the consumers of the event tables.
+	changes *changefeed.Feed
 
-	eventTimeout         time.Duration
 	pruneEventsOlderThan time.Duration
 	stopPruner           func()
 }
@@ -65,12 +65,14 @@ type sqlDB struct {
 
 // New returns an unconfigured Plugin. Configure must be called before use.
 func New(log logrus.FieldLogger) *Plugin {
-	return &Plugin{
-		log:          log,
-		dialectFor:   newDialect,
-		now:          time.Now,
-		eventTimeout: defaultEventTimeout,
+	ds := &Plugin{
+		log:        log,
+		dialectFor: newDialect,
+		now:        time.Now,
 	}
+	// Read the clock through ds.now so tests can replace it.
+	ds.changes = changefeed.New(log, func() time.Time { return ds.now() })
+	return ds
 }
 
 // Close closes the read-write and read-only connections if open. It is safe
@@ -166,16 +168,9 @@ func (ds *Plugin) ConfigureFormat(ctx context.Context, configuration string, for
 		return err
 	}
 
-	ds.registrationEntryChanges.mu.Lock()
-	defer ds.registrationEntryChanges.mu.Unlock()
-	ds.attestedNodeChanges.mu.Lock()
-	defer ds.attestedNodeChanges.mu.Unlock()
-
 	if err := ds.openConnections(ctx, config); err != nil {
 		return err
 	}
-	ds.registrationEntryChanges.reset()
-	ds.attestedNodeChanges.reset()
 	ds.startEventPruner()
 	return nil
 }
@@ -220,6 +215,7 @@ func (ds *Plugin) openConnections(ctx context.Context, config *sqlcommon.Configu
 	ds.closeUnlessReused(ds.roDb, roDb)
 	ds.db = db
 	ds.roDb = roDb
+	ds.changes.Reset()
 	return nil
 }
 

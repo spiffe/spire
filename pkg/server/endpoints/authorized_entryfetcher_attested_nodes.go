@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -29,15 +30,24 @@ type attestedNodes struct {
 	fetchPageSize int32
 
 	fetchNodes map[string]struct{}
+	// changesCursor is this cache's position in the datastore's change
+	// stream, from the last successful fetch.
+	changesCursor string
 
 	// metrics change detection
 	lastCacheStats authorizedentries.CacheStats
 }
 
 func (a *attestedNodes) captureChangedNodes(ctx context.Context) error {
-	resp, err := a.ds.FetchAttestedNodeChanges(ctx, &datastore.FetchAttestedNodeChangesRequest{})
+	resp, err := a.ds.FetchAttestedNodeChanges(ctx, &datastore.FetchAttestedNodeChangesRequest{
+		Cursor: a.changesCursor,
+	})
 	if err != nil {
 		return err
+	}
+	a.changesCursor = resp.Cursor
+	if resp.Reset {
+		return errChangesReset
 	}
 
 	for _, spiffeID := range resp.SpiffeIDs {
@@ -92,7 +102,8 @@ func buildAttestedNodesCache(ctx context.Context, log logrus.FieldLogger, metric
 		},
 	}
 
-	if err := attestedNodes.captureChangedNodes(ctx); err != nil {
+	// The first fetch is always a reset, which the load below takes care of.
+	if err := attestedNodes.captureChangedNodes(ctx); err != nil && !errors.Is(err, errChangesReset) {
 		return nil, err
 	}
 

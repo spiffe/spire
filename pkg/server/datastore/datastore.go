@@ -186,10 +186,23 @@ type ListAttestedNodesResponse struct {
 	Pagination *Pagination
 }
 
-type FetchAttestedNodeChangesRequest struct{}
+// FetchAttestedNodeChangesRequest asks for the nodes changed since a cursor.
+type FetchAttestedNodeChangesRequest struct {
+	// Cursor is the cursor from the consumer's previous response, or empty
+	// on its first call.
+	Cursor string
+}
 
 type FetchAttestedNodeChangesResponse struct {
+	// SpiffeIDs are the nodes changed since the request's cursor. It is empty
+	// if Reset is set.
 	SpiffeIDs []string
+	// Cursor is the cursor to pass on the consumer's next call.
+	Cursor string
+	// Reset is set on the consumer's first call, and whenever the changes
+	// since the request's cursor are not known. The consumer must then load
+	// all nodes, after receiving this response so no change is missed.
+	Reset bool
 }
 
 type ListBundlesRequest struct {
@@ -232,10 +245,23 @@ type ListRegistrationEntriesResponse struct {
 	Pagination *Pagination
 }
 
-type FetchRegistrationEntryChangesRequest struct{}
+// FetchRegistrationEntryChangesRequest asks for the entries changed since a cursor.
+type FetchRegistrationEntryChangesRequest struct {
+	// Cursor is the cursor from the consumer's previous response, or empty
+	// on its first call.
+	Cursor string
+}
 
 type FetchRegistrationEntryChangesResponse struct {
+	// EntryIDs are the entries changed since the request's cursor. It is empty
+	// if Reset is set.
 	EntryIDs []string
+	// Cursor is the cursor to pass on the consumer's next call.
+	Cursor string
+	// Reset is set on the consumer's first call, and whenever the changes
+	// since the request's cursor are not known. The consumer must then load
+	// all entries, after receiving this response so no change is missed.
+	Reset bool
 }
 
 type ListFederationRelationshipsRequest struct {

@@ -2,6 +2,7 @@ package sqlstorev2_test
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"testing"
@@ -143,9 +144,11 @@ func requireV1ReadsRows(t *testing.T, hcl string, want storedRows) {
 	require.NoError(t, err)
 	spiretest.RequireProtoListEqual(t, want.nodeSelectors, nodeSelectors)
 
+	// The first fetch scans the stored events without reporting them.
 	nodeChanges, err := ds.FetchAttestedNodeChanges(ctx, &datastore.FetchAttestedNodeChangesRequest{})
 	require.NoError(t, err)
-	require.Contains(t, nodeChanges.SpiffeIDs, want.node.SpiffeId)
+	require.True(t, nodeChanges.Reset)
+	requireV1ReadsEvent(t, ds, "attested_node_entries_events", "spiffe_id", want.node.SpiffeId)
 
 	joinToken, err := ds.FetchJoinToken(ctx, want.joinToken.Token)
 	require.NoError(t, err)
@@ -168,7 +171,16 @@ func requireV1ReadsRows(t *testing.T, hcl string, want storedRows) {
 
 	entryChanges, err := ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
 	require.NoError(t, err)
-	require.Contains(t, entryChanges.EntryIDs, want.entry.EntryId)
+	require.True(t, entryChanges.Reset)
+	requireV1ReadsEvent(t, ds, "registered_entries_events", "entry_id", want.entry.EntryId)
+}
+
+// requireV1ReadsEvent checks that the event table has an event for key.
+func requireV1ReadsEvent(t *testing.T, ds *v1.Plugin, table, keyColumn, key string) {
+	t.Helper()
+	var result struct{ Count int }
+	require.NoError(t, ds.RawScan(&result, fmt.Sprintf("SELECT COUNT(*) AS count FROM %s WHERE %s = '%s'", table, keyColumn, key)))
+	require.NotZero(t, result.Count)
 }
 
 // sqliteDDL returns the CREATE statements stored in the database at dbPath.

@@ -158,7 +158,7 @@ func TestDeleteEntryEventUsesStoredID(t *testing.T) {
 	require.Equal(t, "abc", deleted.EntryId)
 	events := entryEvents(t, ds)
 	require.NotEmpty(t, events)
-	require.Equal(t, "abc", events[len(events)-1].key)
+	require.Equal(t, "abc", events[len(events)-1].Key)
 }
 
 func TestDisableMigrationAllowsRegistrationEntryWritesOnPreviousSchema(t *testing.T) {

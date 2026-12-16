@@ -29,6 +29,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/x509util"
 	"github.com/spiffe/spire/pkg/server/datastore"
+	"github.com/spiffe/spire/pkg/server/datastore/changefeed"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"github.com/spiffe/spire/proto/private/server/journal"
 	"github.com/spiffe/spire/proto/spire/common"
@@ -107,10 +108,9 @@ type Plugin struct {
 	useServerTimestamps bool
 	now                 func() time.Time
 
-	registrationEntryChanges changeTracker
-	attestedNodeChanges      changeTracker
+	// changes tracks the consumers of the event tables.
+	changes *changefeed.Feed
 
-	eventTimeout         time.Duration
 	pruneEventsOlderThan time.Duration
 	stopPruner           func()
 }
@@ -118,11 +118,13 @@ type Plugin struct {
 // New creates a new sql plugin struct. Configure must be called
 // in order to start the db.
 func New(log logrus.FieldLogger) *Plugin {
-	return &Plugin{
-		log:          log,
-		now:          time.Now,
-		eventTimeout: defaultEventTimeout,
+	ds := &Plugin{
+		log: log,
+		now: time.Now,
 	}
+	// Read the clock through ds.now so tests can replace it.
+	ds.changes = changefeed.New(log, func() time.Time { return ds.now() })
+	return ds
 }
 
 // RawScan runs a raw query and scans a single result into dest.
@@ -704,7 +706,7 @@ func (ds *Plugin) SetUseServerTimestamps(useServerTimestamps bool) {
 // SetEventTimeout sets how long to wait for skipped event IDs to appear.
 // Must be called before Configure.
 func (ds *Plugin) SetEventTimeout(eventTimeout time.Duration) {
-	ds.eventTimeout = eventTimeout
+	ds.changes.SetEventTimeout(eventTimeout)
 }
 
 // SetPruneEventsOlderThan enables background pruning of events older than
@@ -824,16 +826,9 @@ func (ds *Plugin) ConfigureFormat(ctx context.Context, configuration string, for
 		return err
 	}
 
-	ds.registrationEntryChanges.mu.Lock()
-	defer ds.registrationEntryChanges.mu.Unlock()
-	ds.attestedNodeChanges.mu.Lock()
-	defer ds.attestedNodeChanges.mu.Unlock()
-
 	if err := ds.openConnections(ctx, config); err != nil {
 		return err
 	}
-	ds.registrationEntryChanges.reset()
-	ds.attestedNodeChanges.reset()
 	ds.startEventPruner()
 	return nil
 }
@@ -865,11 +860,14 @@ func (ds *Plugin) openConnections(ctx context.Context, config *sqlcommon.Configu
 		return err
 	}
 
-	if config.RoConnectionString == "" {
-		return nil
+	if config.RoConnectionString != "" {
+		if err := ds.openConnection(ctx, config, true); err != nil {
+			return err
+		}
 	}
 
-	return ds.openConnection(ctx, config, true)
+	ds.changes.Reset()
+	return nil
 }
 
 func (ds *Plugin) openConnection(ctx context.Context, config *sqlcommon.Configuration, isReadOnly bool) error {

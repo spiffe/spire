@@ -2554,7 +2554,7 @@ func TestCascadeDeleteJoinTokenAliasEntry(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = test.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
+	changes, err := test.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
 	require.NoError(t, err)
 
 	_, err = test.client.DeleteAgent(ctx, &agentv1.DeleteAgentRequest{
@@ -2568,7 +2568,9 @@ func TestCascadeDeleteJoinTokenAliasEntry(t *testing.T) {
 	require.Nil(t, entries[aliasEntryID])
 
 	// ...and a registration entry event is emitted for it.
-	changes, err := test.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
+	changes, err = test.ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{
+		Cursor: changes.Cursor,
+	})
 	require.NoError(t, err)
 	require.Equal(t, []string{aliasEntryID}, changes.EntryIDs)
 }
