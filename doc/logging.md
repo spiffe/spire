@@ -47,7 +47,7 @@ Some log records include fields identifying conditions that may require operator
 | --- | --- |
 | `alert` | Set to `true` on records marked for operator attention. |
 | `alert_type` | Identifies the category of the condition. |
-| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity` and `federation`. |
+| `alert_condition` | Names the specific condition within the category. Only set on some alert types, such as `agent_identity`, `ca` and `federation`. |
 
 Filter on `alert=true` to find marked records, and use `alert_type` to distinguish the conditions you want to monitor. The fields are present in both text and JSON output, and normal `log_level` filtering applies.
 
@@ -56,6 +56,7 @@ The following alert types are currently emitted:
 | Alert type | Component | Meaning |
 | --- | --- | --- |
 | `agent_identity` | Agent | A condition affecting the agent's own identity. The `alert_condition` field names which one; see [agent identity conditions](#agent-identity-conditions). |
+| `ca` | Server | The server keeps failing to rotate its X509 CA, JWT key or WIT key, and the repeated failures have made the CA rotator health check unhealthy. The record carries `alert_condition=rotation_failed` and includes `failures`, the number of failed rotations since the last fully successful rotation. Earlier failures are logged without the alert fields. |
 | `deprecated_config` | Server and Agent | A deprecated configuration setting or behavior is in use. See [upgrade guidance](upgrading.md#configuration-and-behavior-compatibility). |
 | `deprecated_service` | Server and Agent | A plugin implements a deprecated service interface. See [plugin interface compatibility](upgrading.md#interface-compatibility). |
 | `federation` | Server | A problem with federation with another trust domain. The `alert_condition` field names which one; see [federation conditions](#federation-conditions). |
