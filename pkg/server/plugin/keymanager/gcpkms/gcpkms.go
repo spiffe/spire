@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint: gosec // We use sha1 to hash trust domain names in 128 bytes to avoid label value restrictions
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -67,6 +68,16 @@ const (
 	labelNameLastUpdate = "spire-last-update"
 	labelNameServerTD   = "spire-server-td"
 	labelNameActive     = "spire-active"
+
+	// labelNameSPIREKeyIDPrefix prefixes the labels that hold a SPIRE key ID
+	// whose CryptoKey ID cannot carry it directly.
+	labelNameSPIREKeyIDPrefix = "spire-key-id-"
+
+	// derivedCryptoKeyIDSeparator marks a CryptoKey ID that does not contain
+	// the SPIRE key ID directly.
+	derivedCryptoKeyIDSeparator = "h"
+
+	spireKeyIDLabelChunkLength = 63
 
 	getPublicKeyMaxAttempts = 10
 )
@@ -440,12 +451,12 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 		return nil, err
 	}
 
-	cryptoKeyID, err := p.generateCryptoKeyID(spireKeyID)
+	cryptoKeyID, derivedKeyID, err := p.generateCryptoKeyID(spireKeyID)
 	if err != nil {
 		return nil, fmt.Errorf("could not generate CryptoKeyID: %w", err)
 	}
 
-	cryptoKeyLabels, err := p.getCryptoKeyLabels()
+	cryptoKeyLabels, err := p.getCryptoKeyLabels(spireKeyID, derivedKeyID)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "could not get CryptoKey labels: %v", err)
 	}
@@ -686,17 +697,24 @@ func (p *Plugin) getConfig() (*Config, error) {
 }
 
 // getCryptoKeyLabels gets the labels that must be set to a new CryptoKey
-// that is being created.
-func (p *Plugin) getCryptoKeyLabels() (map[string]string, error) {
+// that is being created. When the CryptoKey ID cannot carry the SPIRE key ID
+// directly, the SPIRE key ID is stored in chunked labels instead.
+func (p *Plugin) getCryptoKeyLabels(spireKeyID string, derivedKeyID bool) (map[string]string, error) {
 	pd, err := p.getPluginData()
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{
+	labels := map[string]string{
 		labelNameServerTD: pd.tdHash,
 		labelNameServerID: pd.serverID,
 		labelNameActive:   "true",
-	}, nil
+	}
+	if derivedKeyID {
+		for name, value := range encodeSPIREKeyIDLabels(spireKeyID) {
+			labels[name] = value
+		}
+	}
+	return labels, nil
 }
 
 // getDisposeCryptoKeysFilter gets the filter to be used to get the list of
@@ -1049,12 +1067,82 @@ func cryptoKeyVersionAlgorithmFromKeyType(keyType keymanagerv1.KeyType) (kmspb.C
 // where serverID is the configured server ID (a UUID when key_identifier_file
 // is used, or an arbitrary value when key_identifier_value is used) and
 // SPIRE-KEY-ID is provided through the spireKeyID parameter.
-func (p *Plugin) generateCryptoKeyID(spireKeyID string) (cryptoKeyID string, err error) {
+//
+// When that identifier is not a valid CryptoKey ID (Cloud KMS only allows
+// letters, digits, underscores and dashes, up to 63 characters), the returned
+// identifier is derived from hashes instead and derivedKeyID is true. In that
+// case the SPIRE key ID is kept in labels so it can be recovered when the
+// CryptoKeys are listed.
+func (p *Plugin) generateCryptoKeyID(spireKeyID string) (cryptoKeyID string, derivedKeyID bool, err error) {
 	pd, err := p.getPluginData()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return fmt.Sprintf("%s-%s-%s", cryptoKeyNamePrefix, pd.serverID, spireKeyID), nil
+	cryptoKeyID = fmt.Sprintf("%s-%s-%s", cryptoKeyNamePrefix, pd.serverID, spireKeyID)
+	if isValidCryptoKeyID(cryptoKeyID) {
+		return cryptoKeyID, false, nil
+	}
+
+	serverIDHash := sha256.Sum256([]byte(pd.serverID))
+	spireKeyIDHash := sha256.Sum256([]byte(cryptoKeyID))
+	cryptoKeyID = fmt.Sprintf("%s-%s-%s%s",
+		cryptoKeyNamePrefix,
+		hex.EncodeToString(serverIDHash[:8]),
+		derivedCryptoKeyIDSeparator,
+		hex.EncodeToString(spireKeyIDHash[:16]),
+	)
+	return cryptoKeyID, true, nil
+}
+
+func isValidCryptoKeyID(id string) bool {
+	if id == "" || len(id) > maxCryptoKeyIDLength {
+		return false
+	}
+	for _, c := range id {
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9':
+		case c == '_' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func encodeSPIREKeyIDLabels(spireKeyID string) map[string]string {
+	encoding := base32.HexEncoding.WithPadding(base32.NoPadding)
+	encoded := strings.ToLower(encoding.EncodeToString([]byte(spireKeyID)))
+	labels := make(map[string]string, len(encoded)/spireKeyIDLabelChunkLength+1)
+	for i := 0; i*spireKeyIDLabelChunkLength < len(encoded); i++ {
+		end := (i + 1) * spireKeyIDLabelChunkLength
+		if end > len(encoded) {
+			end = len(encoded)
+		}
+		labels[fmt.Sprintf("%s%d", labelNameSPIREKeyIDPrefix, i)] = encoded[i*spireKeyIDLabelChunkLength : end]
+	}
+	return labels
+}
+
+func decodeSPIREKeyIDLabels(labels map[string]string) (string, bool) {
+	var encoded strings.Builder
+	for i := 0; ; i++ {
+		chunk, ok := labels[fmt.Sprintf("%s%d", labelNameSPIREKeyIDPrefix, i)]
+		if !ok {
+			break
+		}
+		encoded.WriteString(strings.ToUpper(chunk))
+	}
+	if encoded.Len() == 0 {
+		return "", false
+	}
+	encoding := base32.HexEncoding.WithPadding(base32.NoPadding)
+	spireKeyID, err := encoding.DecodeString(encoded.String())
+	if err != nil {
+		return "", false
+	}
+	return string(spireKeyID), true
 }
 
 // crc32Checksum returns the CRC-32 checksum of data using the polynomial
