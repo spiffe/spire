@@ -409,9 +409,7 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 		p.keyTags = nil
 	}
 
-	hasMultiRegionKeys := false
 	for spireKeyID, entry := range p.entries {
-		hasMultiRegionKeys = hasMultiRegionKeys || entry.MultiRegion
 		p.enqueueReplication(spireKeyID, &entry, "")
 	}
 
@@ -423,12 +421,8 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 	// Start background tasks based on discovery mode
 	ctx, p.cancelTasks = context.WithCancel(context.Background())
 	go p.scheduleDeleteTask(ctx)
-	serverAliasPrefix := p.aliasPrefixForServer() + "/"
 	for region, replicaClient := range replicaClients {
-		go p.replicateTask(ctx, region, kc, replicaClient, replicateQueues[region], serverAliasPrefix)
-	}
-	if hasMultiRegionKeys || len(replicaClients) > 0 {
-		go p.replicaCleanupTask(ctx, kc, newConfig.Region, serverAliasPrefix)
+		go p.replicateTask(ctx, region, kc, replicaClient, replicateQueues[region])
 	}
 
 	// Always refresh aliases so a downgrade to a version without
@@ -738,20 +732,18 @@ func (p *Plugin) isCurrentKey(spireKeyID, keyArn string) bool {
 // replica region, and creates the alias that region needs to make the replica
 // discoverable. There is one of these per region, so a region that is
 // unreachable delays only its own replication and does not hold up the others.
-func (p *Plugin) replicateTask(ctx context.Context, region string, primaryClient, replicaClient kmsClient, queue *replicationQueue, serverAliasPrefix string) {
+func (p *Plugin) replicateTask(ctx context.Context, region string, primaryClient, replicaClient kmsClient, queue *replicationQueue) {
 	const backoffMin, backoffMax = time.Second, time.Minute
 	backoff := backoffMin
 	refresh := p.hooks.clk.Ticker(refreshAliasesFrequency)
 	defer refresh.Stop()
 
-	p.reconcileReplicaCleanup(ctx, replicaClient, region, serverAliasPrefix)
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-refresh.C:
 			p.refreshReplicaMetadata(ctx, region, replicaClient)
-			p.reconcileReplicaCleanup(ctx, replicaClient, region, serverAliasPrefix)
 		case <-queue.ready:
 			req := queue.pop()
 			log := p.log.With(keyArnTag, req.keyArn, replicaTag, region)
@@ -936,9 +928,6 @@ func (p *Plugin) replicateKeyToRegion(ctx context.Context, req *replicateRequest
 	}
 
 	if aliasExists && aliasTargetArn != replicaArn {
-		if err := recordReplicaCleanup(ctx, replicaClient, req.aliasName, aliasTargetArn); err != nil {
-			return err
-		}
 		_, err = replicaClient.UpdateAlias(ctx, &kms.UpdateAliasInput{
 			AliasName:   aws.String(req.aliasName),
 			TargetKeyId: aws.String(replicaArn),
@@ -996,8 +985,7 @@ func (p *Plugin) deleteSupersededReplicas(ctx context.Context, req *replicateReq
 			continue
 		}
 		seen[keyID] = struct{}{}
-		cleanupAlias := replicaCleanupSlot(req.aliasName) + "/" + keyID
-		if err := p.finishReplicaCleanup(ctx, replicaClient, region, keyArn, keyID, cleanupAlias); err != nil {
+		if err := p.deleteSupersededReplica(ctx, keyArn, keyID, region, replicaClient); err != nil {
 			return err
 		}
 	}
@@ -1026,8 +1014,11 @@ func (p *Plugin) deleteSupersededReplica(ctx context.Context, keyArn, keyID, reg
 			return nil
 		case describeErr != nil:
 			return fmt.Errorf("describing superseded replica: %w", describeErr)
-		case out != nil && out.KeyMetadata != nil && isPendingDeletion(out.KeyMetadata.KeyState):
-			return nil
+		case out != nil && out.KeyMetadata != nil:
+			switch out.KeyMetadata.KeyState {
+			case types.KeyStatePendingDeletion, types.KeyStatePendingReplicaDeletion:
+				return nil
+			}
 		}
 	}
 	return fmt.Errorf("scheduling superseded replica for deletion: %w", err)
