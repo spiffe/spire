@@ -27,7 +27,7 @@ As a result, the SPIRE Agent sees the gofer as the caller:
    Unix sockets unless `--host-uds` is `open` or `all`. Set it in the `runsc` configuration
    for the runtime handler, or per pod with the annotation
    `dev.gvisor.flag.host-uds: "open"` where the container runtime passes `dev.gvisor.*`
-   annotations through to `runsc` and `runsc` accepts flag overrides. `open` only allows
+   annotations through to `runsc`. `open` only allows
    connecting to sockets that already exist on the host; it does not let the sandbox
    create host sockets.
 
