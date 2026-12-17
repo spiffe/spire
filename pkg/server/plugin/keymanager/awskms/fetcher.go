@@ -14,7 +14,6 @@ import (
 	rgtatypes "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi/types"
 	"github.com/aws/smithy-go"
 	"github.com/hashicorp/go-hclog"
-	keymanagerv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/keymanager/v1"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -128,17 +127,11 @@ func (kf *keyFetcher) fetchKeyEntryDetails(ctx context.Context, alias types.Alia
 		return nil, status.Error(codes.Internal, "malformed get public key response")
 	}
 
-	entry := &keyEntry{
-		Arn:         *describeResp.KeyMetadata.Arn,
-		AliasName:   *alias.AliasName,
-		MultiRegion: aws.ToBool(describeResp.KeyMetadata.MultiRegion),
-		PublicKey: &keymanagerv1.PublicKey{
-			Id:          spireKeyID,
-			Type:        keyType,
-			PkixData:    publicKeyResp.PublicKey,
-			Fingerprint: makeFingerprint(publicKeyResp.PublicKey),
-		},
+	entry, err := newKeyEntry(*describeResp.KeyMetadata.Arn, *alias.AliasName, spireKeyID, keyType, publicKeyResp.PublicKey)
+	if err != nil {
+		return nil, err
 	}
+	entry.MultiRegion = aws.ToBool(describeResp.KeyMetadata.MultiRegion)
 	if describeResp.KeyMetadata.MultiRegionConfiguration != nil {
 		entry.MultiRegionKeyType = describeResp.KeyMetadata.MultiRegionConfiguration.MultiRegionKeyType
 	}
@@ -282,17 +275,11 @@ func (kf *keyFetcher) fetchKeyEntryDetailsFromArn(ctx context.Context, keyArn st
 	trustDomain := sanitizeTrustDomain(kf.trustDomain)
 	aliasName := path.Join(aliasPrefix, trustDomain, kf.serverID, encodeKeyID(spireKeyID))
 
-	entry := &keyEntry{
-		Arn:         *describeResp.KeyMetadata.Arn,
-		AliasName:   aliasName,
-		MultiRegion: aws.ToBool(describeResp.KeyMetadata.MultiRegion),
-		PublicKey: &keymanagerv1.PublicKey{
-			Id:          spireKeyID,
-			Type:        keyType,
-			PkixData:    publicKeyResp.PublicKey,
-			Fingerprint: makeFingerprint(publicKeyResp.PublicKey),
-		},
+	entry, err := newKeyEntry(*describeResp.KeyMetadata.Arn, aliasName, spireKeyID, keyType, publicKeyResp.PublicKey)
+	if err != nil {
+		return nil, err
 	}
+	entry.MultiRegion = aws.ToBool(describeResp.KeyMetadata.MultiRegion)
 	if describeResp.KeyMetadata.MultiRegionConfiguration != nil {
 		entry.MultiRegionKeyType = describeResp.KeyMetadata.MultiRegionConfiguration.MultiRegionKeyType
 	}

@@ -298,8 +298,19 @@ const (
 	// with the server for a while.
 	SynchronizeAlertType = "synchronize"
 
+	// CAAlertType tags alerts about the server failing to rotate its X509 CA,
+	// JWT key or WIT key repeatedly.
+	CAAlertType = "ca"
+
 	// LastSync tags the time of the last successful synchronization.
 	LastSync = "last_sync"
+
+	// LastRefresh tags the time of the last successful bundle refresh.
+	LastRefresh = "last_refresh"
+
+	// FederationAlertType tags alerts about federation with other trust
+	// domains. The specific condition is named by the AlertCondition field.
+	FederationAlertType = "federation"
 
 	// AlertCondition names the specific condition behind an alert log event,
 	// so alerts that share an alert type can be told apart.
@@ -323,6 +334,14 @@ const (
 	// RebootstrapAlertCondition marks an agent that is rebootstrapping its
 	// trust bundle because it no longer agrees with the server.
 	RebootstrapAlertCondition = "rebootstrap"
+
+	// BundleRefreshOverdueAlertCondition marks a federated trust bundle that
+	// the server has failed to refresh for longer than its refresh hint.
+	BundleRefreshOverdueAlertCondition = "bundle_refresh_overdue"
+
+	// RotationFailedAlertCondition marks a server that keeps failing to rotate
+	// its X509 CA, JWT key or WIT key.
+	RotationFailedAlertCondition = "rotation_failed"
 
 	// DeprecatedServiceName tags the deprecated service name
 	DeprecatedServiceName = "deprecated_service_name"

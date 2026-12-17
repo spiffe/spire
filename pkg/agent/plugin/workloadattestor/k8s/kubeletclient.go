@@ -13,6 +13,7 @@ import (
 	"strconv"
 
 	"github.com/spiffe/spire/pkg/common/pemutil"
+	"github.com/spiffe/spire/pkg/common/util"
 )
 
 // kubeletTransportConfig holds the config items from which the http.Transport object
@@ -57,7 +58,7 @@ func newKubeletClient(config kubeletTransportConfig, token string) (*kubeletClie
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse kubelet CA: %w", err)
 		}
-		rootCAs = newCertPool(certs)
+		rootCAs = util.NewCertPool(certs...)
 	}
 
 	switch {
@@ -127,14 +128,6 @@ func tryRead(r io.Reader) string {
 	return string(buf[:n])
 }
 
-func newCertPool(certs []*x509.Certificate) *x509.CertPool {
-	certPool := x509.NewCertPool()
-	for _, cert := range certs {
-		certPool.AddCert(cert)
-	}
-	return certPool
-}
-
 func verifyKubeletCertificate(rootCAs *x509.CertPool) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		var certs []*x509.Certificate
@@ -152,7 +145,7 @@ func verifyKubeletCertificate(rootCAs *x509.CertPool) func([][]byte, [][]*x509.C
 
 		_, err := certs[0].Verify(x509.VerifyOptions{
 			Roots:         rootCAs,
-			Intermediates: newCertPool(certs[1:]),
+			Intermediates: util.NewCertPool(certs[1:]...),
 		})
 		return err
 	}

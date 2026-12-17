@@ -728,9 +728,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		sc.JWTKeyType = keyType
 		sc.WITKeyType = keyType
 	} else {
-		sc.CAKeyType = keymanager.ECP256
-		sc.JWTKeyType = keymanager.ECP256
-		sc.WITKeyType = keymanager.ECP256
+		sc.CAKeyType = keymanager.ECP384
+		sc.JWTKeyType = keymanager.ECP384
+		sc.WITKeyType = keymanager.ECP384
 	}
 
 	if c.Server.JWTKeyType != "" {
@@ -789,6 +789,11 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		expiredFor, err := time.ParseDuration(c.Server.PruneAttestedNodesExpiredFor)
 		if err != nil {
 			return nil, fmt.Errorf("could not parse prune_attested_nodes_expired_for: %w", err)
+		}
+		// A negative value would move the cutoff into the future and prune
+		// nodes whose SVIDs have not expired yet.
+		if expiredFor < 0 {
+			return nil, fmt.Errorf("prune_attested_nodes_expired_for (%s) must not be negative", expiredFor)
 		}
 		sc.PruneAttestedNodesExpiredFor = expiredFor
 		if c.Server.PruneNonReattestableNodes {

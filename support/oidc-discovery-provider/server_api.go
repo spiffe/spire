@@ -9,8 +9,10 @@ import (
 	"github.com/andres-erbsen/clock"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus"
+	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
 	bundlev1 "github.com/spiffe/spire-api-sdk/proto/spire/api/server/bundle/v1"
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
+	"github.com/spiffe/spire/pkg/common/bundleutil"
 	"github.com/spiffe/spire/pkg/common/util"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -25,6 +27,12 @@ type ServerAPISourceConfig struct {
 	GRPCTarget   string
 	PollInterval time.Duration
 	Clock        clock.Clock
+
+	// FetchBundle, if true, has the source also fetch the X.509 authorities,
+	// refresh hint and sequence number, so that the full trust bundle is
+	// available through FetchBundle. Otherwise only the JWT authorities are
+	// fetched and FetchBundle never returns a bundle.
+	FetchBundle bool
 }
 
 type ServerAPISource struct {
@@ -32,12 +40,15 @@ type ServerAPISource struct {
 	clock  clock.Clock
 	cancel context.CancelFunc
 
-	mu       sync.RWMutex
-	wg       sync.WaitGroup
-	bundle   *types.Bundle
-	jwks     *jose.JSONWebKeySet
-	modTime  time.Time
-	pollTime time.Time
+	fetchBundle bool
+
+	mu           sync.RWMutex
+	wg           sync.WaitGroup
+	bundle       *types.Bundle
+	spiffeBundle *spiffebundle.Bundle
+	jwks         *jose.JSONWebKeySet
+	modTime      time.Time
+	pollTime     time.Time
 }
 
 func NewServerAPISource(config ServerAPISourceConfig) (*ServerAPISource, error) {
@@ -58,6 +69,8 @@ func NewServerAPISource(config ServerAPISourceConfig) (*ServerAPISource, error) 
 		log:    config.Log,
 		clock:  config.Clock,
 		cancel: cancel,
+
+		fetchBundle: config.FetchBundle,
 	}
 
 	s.wg.Go(func() {
@@ -79,6 +92,15 @@ func (s *ServerAPISource) FetchKeySet() (*jose.JSONWebKeySet, time.Time, bool) {
 		return nil, time.Time{}, false
 	}
 	return s.jwks, s.modTime, true
+}
+
+func (s *ServerAPISource) FetchBundle() (*spiffebundle.Bundle, time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.spiffeBundle == nil {
+		return nil, time.Time{}, false
+	}
+	return s.spiffeBundle, s.modTime, true
 }
 
 func (s *ServerAPISource) LastSuccessfulPoll() time.Time {
@@ -108,10 +130,17 @@ func (s *ServerAPISource) pollOnce(ctx context.Context, client bundlev1.BundleCl
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	outputMask := &types.BundleMask{
+		JwtAuthorities: true,
+	}
+	if s.fetchBundle {
+		outputMask.X509Authorities = true
+		outputMask.RefreshHint = true
+		outputMask.SequenceNumber = true
+	}
+
 	bundle, err := client.GetBundle(ctx, &bundlev1.GetBundleRequest{
-		OutputMask: &types.BundleMask{
-			JwtAuthorities: true,
-		},
+		OutputMask: outputMask,
 	})
 	if err != nil {
 		s.log.WithError(err).Warn("Failed to fetch bundle")
@@ -147,9 +176,34 @@ func (s *ServerAPISource) parseBundle(bundle *types.Bundle) {
 		})
 	}
 
+	// Convert the bundle into the SPIFFE representation served by the SPIFFE
+	// bundle endpoint. If the conversion fails, hold on to the previously
+	// converted bundle rather than serving a partial one.
+	var spiffeBundle *spiffebundle.Bundle
+	if s.fetchBundle {
+		var err error
+		spiffeBundle, err = spiffeBundleFromAPIBundle(bundle)
+		if err != nil {
+			s.log.WithError(err).Warn("Failed to convert bundle into SPIFFE trust bundle")
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.bundle = bundle
 	s.jwks = jwks
+	if spiffeBundle != nil {
+		s.spiffeBundle = spiffeBundle
+	}
 	s.modTime = s.clock.Now()
+}
+
+// spiffeBundleFromAPIBundle converts a bundle returned by the SPIRE Server API
+// into a SPIFFE trust bundle, preserving the refresh hint and sequence number.
+func spiffeBundleFromAPIBundle(bundle *types.Bundle) (*spiffebundle.Bundle, error) {
+	commonBundle, err := bundleutil.CommonBundleFromProto(bundle)
+	if err != nil {
+		return nil, err
+	}
+	return bundleutil.SPIFFEBundleFromProto(commonBundle)
 }
