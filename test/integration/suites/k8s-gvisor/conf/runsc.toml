@@ -1,0 +1,5 @@
+[runsc_config]
+  # Allow connect() to existing host Unix sockets (the Workload API socket).
+  host-uds = "open"
+  # kind's kubelet uses the systemd cgroup driver.
+  systemd-cgroup = "true"
