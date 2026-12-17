@@ -281,7 +281,10 @@ func ValidatePluginConfigs(ctx context.Context, config Config, repo Repository) 
 				pluginNotes[pluginNotesID] = append(pluginNotes[pluginNotesID], err.Error())
 			}
 
-			if resp != nil && len(resp.Notes) != 0 {
+			// Plugins may return informational notes (e.g. about defaults
+			// being applied) for a valid configuration. Only report the
+			// notes when the plugin says the configuration is invalid.
+			if resp != nil && !resp.Valid && len(resp.Notes) != 0 {
 				pluginNotes[pluginNotesID] = append(pluginNotes[pluginNotesID], resp.Notes...)
 			}
 		}

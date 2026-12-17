@@ -67,6 +67,28 @@ UpstreamAuthority "disk" {
 			expectedStderr: "",
 		},
 		{
+			name: "valid config with informational plugin notes",
+			config: serverConfigWithPlugins(`
+DataStore "sql" {
+    plugin_data {
+        database_type = "sqlite3"
+        connection_string = "/some/path/to/the/datastore.sqlite3"
+    }
+}
+KeyManager "memory" {
+    plugin_data = {}
+}
+
+UpstreamAuthority "cert-manager" {
+	plugin_data = {
+		namespace = "spire"
+		issuer_name = "spire-ca"
+	}
+}
+`),
+			expectedStderr: "",
+		},
+		{
 			name: "unknown plugin",
 			config: serverConfigWithPlugins(`
 DataStore "sql" {
