@@ -540,6 +540,13 @@ func TestPurge(t *testing.T) {
 			expectedReturnCode: 1,
 		},
 		{
+			name:               "negative expiredFor flag",
+			args:               []string{"-expiredFor", "-1h"},
+			existentAgents:     append(activeAgents, expiredAgents...),
+			expectedStderr:     "Error: expiredFor (-1h0m0s) must not be negative\n",
+			expectedReturnCode: 1,
+		},
+		{
 			name:           "error deleting expired agents",
 			args:           []string{"-expiredFor", "24h"},
 			existentAgents: append(activeAgents, expiredAgents...),

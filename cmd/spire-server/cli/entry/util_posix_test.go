@@ -41,6 +41,8 @@ const (
     	The SPIFFE ID that this record represents
   -storeSVID
     	A boolean value that, when set, indicates that the resulting issued SVID from this entry must be stored through an SVIDStore plugin
+  -witSVIDTTL int
+    	The lifetime, in seconds, for WIT-SVIDs issued based on this registration entry.
   -x509SVIDTTL int
     	The lifetime, in seconds, for x509-SVIDs issued based on this registration entry.
 `
@@ -106,6 +108,8 @@ const (
     	The SPIFFE ID that this record represents
   -storeSVID
     	A boolean value that, when set, indicates that the resulting issued SVID from this entry must be stored through an SVIDStore plugin
+  -witSVIDTTL int
+    	The lifetime, in seconds, for WIT-SVIDs issued based on this registration entry.
   -x509SVIDTTL int
     	The lifetime, in seconds, for x509-SVIDs issued based on this registration entry.
 `

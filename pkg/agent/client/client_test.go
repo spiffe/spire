@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"sync"
@@ -650,6 +651,61 @@ func TestSyncUpdatesReleaseConnectionIfItFailsToFetch(t *testing.T) {
 	assertConnectionIsNil(t, client)
 }
 
+func TestSyncUpdatesReturnsStatusOfRejectedEntrySync(t *testing.T) {
+	client, tc := createClient(t)
+	tc.entryServer.syncErr = status.Error(codes.PermissionDenied, "agent is not active")
+
+	// The server ends the stream without reading the request, so the client
+	// may find the stream already ended when it sends. Either way it has to
+	// report the status the server ended the stream with.
+	stats, err := client.SyncUpdates(ctx, make(map[string]*common.RegistrationEntry), make(map[string]*common.Bundle))
+	assert.Zero(t, stats)
+	require.EqualError(t, err, "failed to fetch authorized entries: rpc error: code = PermissionDenied desc = agent is not active")
+	assertConnectionIsNil(t, client)
+}
+
+func TestSendSyncAuthorizedEntriesRequest(t *testing.T) {
+	sendErr := errors.New("send failed")
+	statusErr := status.Error(codes.Unavailable, "server unavailable")
+
+	for _, tt := range []struct {
+		name      string
+		stream    *fakeEntrySyncStream
+		expectErr error
+	}{
+		{
+			name:   "request is sent",
+			stream: &fakeEntrySyncStream{recvErr: statusErr},
+		},
+		{
+			name:      "send failure is returned",
+			stream:    &fakeEntrySyncStream{sendErr: sendErr, recvErr: statusErr},
+			expectErr: sendErr,
+		},
+		{
+			name:      "stream ended with a status",
+			stream:    &fakeEntrySyncStream{sendErr: io.EOF, recvErr: statusErr},
+			expectErr: statusErr,
+		},
+		{
+			name:      "stream ended with a status after sending responses",
+			stream:    &fakeEntrySyncStream{sendErr: io.EOF, pendingResponses: 2, recvErr: statusErr},
+			expectErr: statusErr,
+		},
+		{
+			name:      "stream ended without an error",
+			stream:    &fakeEntrySyncStream{sendErr: io.EOF, recvErr: io.EOF},
+			expectErr: io.EOF,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := sendSyncAuthorizedEntriesRequest(tt.stream, &entryv1.SyncAuthorizedEntriesRequest{})
+			require.Equal(t, tt.expectErr, err)
+			require.Zero(t, tt.stream.pendingResponses)
+		})
+	}
+}
+
 func TestSyncUpdatesAddStructuredLoggingIfCallToFetchBundlesFails(t *testing.T) {
 	logHook.Reset()
 	client, tc := createClient(t)
@@ -1191,6 +1247,8 @@ type fakeEntryServer struct {
 	entryv1.UnimplementedEntryServer
 
 	entries []*types.Entry
+	// syncErr, when set, ends the stream before any request is read.
+	syncErr error
 }
 
 func (c *fakeEntryServer) SetEntries(entries ...*types.Entry) {
@@ -1198,6 +1256,10 @@ func (c *fakeEntryServer) SetEntries(entries ...*types.Entry) {
 }
 
 func (c *fakeEntryServer) SyncAuthorizedEntries(stream entryv1.Entry_SyncAuthorizedEntriesServer) error {
+	if c.syncErr != nil {
+		return c.syncErr
+	}
+
 	const entryPageSize = 2
 
 	entries := []api.ReadOnlyEntry{}
@@ -1206,6 +1268,28 @@ func (c *fakeEntryServer) SyncAuthorizedEntries(stream entryv1.Entry_SyncAuthori
 	}
 
 	return entry.SyncAuthorizedEntries(stream, entries, entryPageSize)
+}
+
+// fakeEntrySyncStream is the client side of an entry sync stream. Send fails
+// with sendErr, and Recv returns the pending responses followed by recvErr.
+type fakeEntrySyncStream struct {
+	grpc.ClientStream
+
+	sendErr          error
+	pendingResponses int
+	recvErr          error
+}
+
+func (s *fakeEntrySyncStream) Send(*entryv1.SyncAuthorizedEntriesRequest) error {
+	return s.sendErr
+}
+
+func (s *fakeEntrySyncStream) Recv() (*entryv1.SyncAuthorizedEntriesResponse, error) {
+	if s.pendingResponses > 0 {
+		s.pendingResponses--
+		return &entryv1.SyncAuthorizedEntriesResponse{}, nil
+	}
+	return nil, s.recvErr
 }
 
 type fakeBundleServer struct {
