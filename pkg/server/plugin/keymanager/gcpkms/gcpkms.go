@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -92,7 +93,10 @@ func builtin(p *Plugin) catalog.BuiltIn {
 type keyEntry struct {
 	cryptoKey            *kmspb.CryptoKey
 	cryptoKeyVersionName string
-	publicKey            *keymanagerv1.PublicKey
+	// createTime is the creation time of the CryptoKeyVersion, used to choose
+	// between CryptoKeys that hold the same SPIRE key (see setCache).
+	createTime time.Time
+	publicKey  *keymanagerv1.PublicKey
 }
 
 type pluginHooks struct {
@@ -291,8 +295,9 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 		return nil, err
 	}
 
-	p.setCache(keyEntries)
+	superseded := p.setCache(keyEntries)
 	p.kmsClient = kc
+	p.retireSupersededCryptoKeys(ctx, superseded)
 
 	// Cancel previous tasks in case of re-configure.
 	if p.cancelTasks != nil {
@@ -514,15 +519,7 @@ func (p *Plugin) createCryptoKey(ctx context.Context, config *Config, spireKeyID
 		Parent:      config.KeyRing,
 	})
 	if status.Code(err) == codes.AlreadyExists {
-		return p.reactivateCryptoKey(ctx, &kmspb.CryptoKey{
-			Name:    config.KeyRing + "/cryptoKeys/" + cryptoKeyID,
-			Labels:  cryptoKeyLabels,
-			Purpose: kmspb.CryptoKey_ASYMMETRIC_SIGN,
-			VersionTemplate: &kmspb.CryptoKeyVersionTemplate{
-				Algorithm:       algorithm,
-				ProtectionLevel: protectionLevel,
-			},
-		}, spireKeyID, keyType)
+		return p.reactivateCryptoKey(ctx, config.KeyRing+"/cryptoKeys/"+cryptoKeyID, algorithm, protectionLevel, spireKeyID, keyType)
 	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to create CryptoKey: %v", err)
@@ -1059,16 +1056,48 @@ func (p *Plugin) setInactive(ctx context.Context, cryptoKey *kmspb.CryptoKey) {
 	p.notifySetInactive(err)
 }
 
-// setCache sets the cached entries with the provided entries.
-func (p *Plugin) setCache(keyEntries []*keyEntry) {
+// setCache sets the cached entries with the provided entries. When several
+// entries hold the same SPIRE key, for example the CryptoKeys at both
+// protection levels after a move that was interrupted before the previous
+// CryptoKey was retired, the most recently created CryptoKeyVersion is used.
+// The entries that were not used are returned.
+func (p *Plugin) setCache(keyEntries []*keyEntry) (superseded []*keyEntry) {
 	p.entriesMtx.Lock()
 	defer p.entriesMtx.Unlock()
 
 	p.entries = make(map[string]keyEntry)
 
 	for _, e := range keyEntries {
+		if current, ok := p.entries[e.publicKey.Id]; ok {
+			if !e.createTime.After(current.createTime) {
+				superseded = append(superseded, e)
+				continue
+			}
+			superseded = append(superseded, &current)
+		}
 		p.entries[e.publicKey.Id] = *e
 		p.log.Debug("Cloud KMS key loaded", cryptoKeyVersionNameTag, e.cryptoKeyVersionName, algorithmTag, e.cryptoKey.VersionTemplate.Algorithm)
+	}
+	return superseded
+}
+
+// retireSupersededCryptoKeys retires the CryptoKeys that hold a SPIRE key whose
+// cached entry is in another CryptoKey: their CryptoKeyVersions are enqueued for
+// destruction and the CryptoKeys are set inactive.
+func (p *Plugin) retireSupersededCryptoKeys(ctx context.Context, superseded []*keyEntry) {
+	retired := make(map[string]*kmspb.CryptoKey)
+	for _, e := range superseded {
+		if current, ok := p.getKeyEntry(e.publicKey.Id); ok && current.cryptoKey.Name == e.cryptoKey.Name {
+			continue
+		}
+		p.log.Warn("CryptoKey superseded by a more recent CryptoKey for the same key", cryptoKeyNameTag, e.cryptoKey.Name)
+		if err := p.enqueueDestruction(e.cryptoKeyVersionName); err != nil {
+			p.log.Error("Failed to enqueue CryptoKeyVersion for destruction", cryptoKeyVersionNameTag, e.cryptoKeyVersionName, reasonTag, err)
+		}
+		retired[e.cryptoKey.Name] = e.cryptoKey
+	}
+	for _, cryptoKey := range retired {
+		p.setInactive(ctx, cryptoKey)
 	}
 }
 
@@ -1151,20 +1180,51 @@ func (p *Plugin) retireCryptoKey(ctx context.Context, entry keyEntry) {
 	p.setInactive(ctx, entry.cryptoKey)
 }
 
-// reactivateCryptoKey makes an existing CryptoKey of this server active again,
-// with the given labels and algorithm, and adds a new CryptoKeyVersion to it.
-func (p *Plugin) reactivateCryptoKey(ctx context.Context, cryptoKey *kmspb.CryptoKey, spireKeyID string, keyType keymanagerv1.KeyType) (*keymanagerv1.PublicKey, error) {
+// reactivateCryptoKey makes an existing CryptoKey of this server active again
+// and adds a new CryptoKeyVersion to it. It refuses a CryptoKey that does not
+// carry this server's trust domain and server ID labels, that is still active,
+// or that is at another protection level, and leaves it unchanged. Labels set
+// on the CryptoKey by operators are kept.
+func (p *Plugin) reactivateCryptoKey(ctx context.Context, cryptoKeyName string, algorithm kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm, protectionLevel kmspb.ProtectionLevel, spireKeyID string, keyType keymanagerv1.KeyType) (*keymanagerv1.PublicKey, error) {
+	existing, err := p.kmsClient.GetCryptoKey(ctx, &kmspb.GetCryptoKeyRequest{Name: cryptoKeyName})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get CryptoKey %q: %v", cryptoKeyName, err)
+	}
+
+	pd, err := p.getPluginData()
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case existing.Labels[labelNameServerTD] != pd.tdHash || existing.Labels[labelNameServerID] != pd.serverID:
+		return nil, status.Errorf(codes.FailedPrecondition, "CryptoKey %q already exists and does not belong to this server", cryptoKeyName)
+	case existing.Labels[labelNameActive] == "true":
+		return nil, status.Errorf(codes.FailedPrecondition, "CryptoKey %q already exists and is active", cryptoKeyName)
+	case cryptoKeyProtectionLevel(existing) != protectionLevel:
+		return nil, status.Errorf(codes.FailedPrecondition, "CryptoKey %q exists at protection level %s, expected %s", cryptoKeyName, cryptoKeyProtectionLevel(existing), protectionLevel)
+	}
+
+	cryptoKeyLabels, err := p.getCryptoKeyLabels()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "could not get CryptoKey labels: %v", err)
+	}
+	labels := make(map[string]string, len(existing.Labels)+len(cryptoKeyLabels))
+	maps.Copy(labels, existing.Labels)
+	maps.Copy(labels, cryptoKeyLabels)
+	existing.Labels = labels
+	if existing.VersionTemplate == nil {
+		existing.VersionTemplate = &kmspb.CryptoKeyVersionTemplate{}
+	}
+	existing.VersionTemplate.Algorithm = algorithm
+
 	updated, err := p.kmsClient.UpdateCryptoKey(ctx, &kmspb.UpdateCryptoKeyRequest{
-		CryptoKey: cryptoKey,
+		CryptoKey: existing,
 		UpdateMask: &fieldmaskpb.FieldMask{
 			Paths: []string{"labels", "version_template.algorithm"},
 		},
 	})
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to reactivate CryptoKey: %v", err)
-	}
-	if cryptoKeyProtectionLevel(updated) != cryptoKeyProtectionLevel(cryptoKey) {
-		return nil, status.Errorf(codes.Internal, "CryptoKey %q exists at protection level %s, expected %s", updated.Name, cryptoKeyProtectionLevel(updated), cryptoKeyProtectionLevel(cryptoKey))
 	}
 	p.log.Debug("CryptoKey reactivated", cryptoKeyNameTag, updated.Name)
 

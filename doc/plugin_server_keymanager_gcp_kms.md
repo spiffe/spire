@@ -94,7 +94,14 @@ generates them again: at the next key preparation (or after running
 the key is created in the CryptoKey for the new protection level, and the
 CryptoKey at the previous protection level is set inactive and its
 CryptoKeyVersion is scheduled for destruction. Changing the setting back makes
-the earlier CryptoKey active again with a new CryptoKeyVersion.
+the earlier CryptoKey active again with a new CryptoKeyVersion, keeping the
+labels set on it. The plugin only reuses a CryptoKey that carries the labels of
+the server and that is inactive.
+
+If the server finds an active CryptoKey at each protection level for the same
+key when it starts, for example after a change that was interrupted before the
+previous CryptoKey was set inactive, it uses the key whose CryptoKeyVersion was
+created most recently and retires the other CryptoKey.
 
 The plugin attempts to detect and prune stale CryptoKeys. To facilitate stale
 CryptoKey detection, the plugin actively updates the `spire-last-update` label
@@ -114,6 +121,7 @@ authenticated service account in the configured key ring:
 
 ```text
 cloudkms.cryptoKeys.create
+cloudkms.cryptoKeys.get
 cloudkms.cryptoKeys.getIamPolicy
 cloudkms.cryptoKeys.list
 cloudkms.cryptoKeys.setIamPolicy

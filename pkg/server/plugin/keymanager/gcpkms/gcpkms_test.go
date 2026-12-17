@@ -29,6 +29,7 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -2049,4 +2050,147 @@ func TestGenerateKeyProtectionLevelChange(t *testing.T) {
 
 	configure("SOFTWARE")
 	require.Equal(t, back, current())
+}
+
+func TestReactivateCryptoKey(t *testing.T) {
+	softwareName := path.Join(validKeyRing, "cryptoKeys", fmt.Sprintf("spire-key-%s-%s", validServerID, spireKeyID1))
+
+	for _, tt := range []struct {
+		name        string
+		mutate      func(*kmspb.CryptoKey)
+		expectedErr string
+	}{
+		{
+			name: "reactivated, keeping the labels set by operators",
+		},
+		{
+			name: "other trust domain",
+			mutate: func(ck *kmspb.CryptoKey) {
+				ck.Labels[labelNameServerTD] = "other-trust-domain"
+			},
+			expectedErr: "does not belong to this server",
+		},
+		{
+			name: "other server",
+			mutate: func(ck *kmspb.CryptoKey) {
+				ck.Labels[labelNameServerID] = "other-server"
+			},
+			expectedErr: "does not belong to this server",
+		},
+		{
+			name: "still active",
+			mutate: func(ck *kmspb.CryptoKey) {
+				ck.Labels[labelNameActive] = "true"
+			},
+			expectedErr: "already exists and is active",
+		},
+		{
+			name: "other protection level",
+			mutate: func(ck *kmspb.CryptoKey) {
+				ck.VersionTemplate.ProtectionLevel = kmspb.ProtectionLevel_HSM
+			},
+			expectedErr: "exists at protection level HSM, expected SOFTWARE",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := setupTest(t)
+			ts.fakeKMSClient.setDestroyTime(fakeTime)
+			keyIdentifierFile := createKeyIdentifierFile(t, validServerID)
+			_, err := ts.plugin.Configure(ctx, configureRequestFromConfig(&Config{
+				KeyIdentifierFile: keyIdentifierFile,
+				KeyRing:           validKeyRing,
+			}))
+			require.NoError(t, err)
+			_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID1,
+				KeyType: keymanagerv1.KeyType_EC_P384,
+			})
+			require.NoError(t, err)
+
+			// The CryptoKey was retired by a move to another protection
+			// level, and an operator added a label to it.
+			fck, ok := ts.fakeKMSClient.store.fetchFakeCryptoKey(softwareName)
+			require.True(t, ok)
+			fck.mu.Lock()
+			fck.Labels[labelNameActive] = "false"
+			fck.Labels["owner"] = "platform-team"
+			if tt.mutate != nil {
+				tt.mutate(fck.CryptoKey)
+			}
+			before := proto.Clone(fck.CryptoKey).(*kmspb.CryptoKey)
+			fck.mu.Unlock()
+
+			_, err = ts.plugin.reactivateCryptoKey(ctx, softwareName, kmspb.CryptoKeyVersion_EC_SIGN_P384_SHA384, kmspb.ProtectionLevel_SOFTWARE, spireKeyID1, keymanagerv1.KeyType_EC_P384)
+
+			fck, ok = ts.fakeKMSClient.store.fetchFakeCryptoKey(softwareName)
+			require.True(t, ok)
+			if tt.expectedErr != "" {
+				spiretest.RequireGRPCStatusContains(t, err, codes.FailedPrecondition, tt.expectedErr)
+				spiretest.AssertProtoEqual(t, before, fck.CryptoKey)
+				require.Len(t, fck.fakeCryptoKeyVersions, 1)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "true", fck.Labels[labelNameActive])
+			require.Equal(t, "platform-team", fck.Labels["owner"])
+			require.Len(t, fck.fakeCryptoKeyVersions, 2)
+		})
+	}
+}
+
+func TestConfigureUsesMostRecentCryptoKey(t *testing.T) {
+	ts := setupTest(t)
+	ts.fakeKMSClient.setDestroyTime(fakeTime)
+	ts.fakeKMSClient.setInitialCryptoKeyVersionState(kmspb.CryptoKeyVersion_ENABLED)
+	keyIdentifierFile := createKeyIdentifierFile(t, validServerID)
+
+	configure := func(protectionLevel string) {
+		_, err := ts.plugin.Configure(ctx, configureRequestFromConfig(&Config{
+			KeyIdentifierFile: keyIdentifierFile,
+			KeyRing:           validKeyRing,
+			ProtectionLevel:   protectionLevel,
+		}))
+		require.NoError(t, err)
+	}
+	softwareName := path.Join(validKeyRing, "cryptoKeys", fmt.Sprintf("spire-key-%s-%s", validServerID, spireKeyID1))
+	hsmName := softwareName + "-HSM"
+
+	configure("SOFTWARE")
+	_, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID1,
+		KeyType: keymanagerv1.KeyType_EC_P384,
+	})
+	require.NoError(t, err)
+
+	// A move to HSM created the HSM CryptoKey but stopped before the
+	// SOFTWARE CryptoKey was set inactive: both are active.
+	labels, err := ts.plugin.getCryptoKeyLabels()
+	require.NoError(t, err)
+	_, err = ts.fakeKMSClient.CreateCryptoKey(ctx, &kmspb.CreateCryptoKeyRequest{
+		Parent:      validKeyRing,
+		CryptoKeyId: path.Base(hsmName),
+		CryptoKey: &kmspb.CryptoKey{
+			Labels:  labels,
+			Purpose: kmspb.CryptoKey_ASYMMETRIC_SIGN,
+			VersionTemplate: &kmspb.CryptoKeyVersionTemplate{
+				Algorithm:       kmspb.CryptoKeyVersion_EC_SIGN_P384_SHA384,
+				ProtectionLevel: kmspb.ProtectionLevel_HSM,
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	// The most recent key is used, whatever the configured protection level,
+	// and the other CryptoKey is retired.
+	configure("SOFTWARE")
+	entry, ok := ts.plugin.getKeyEntry(spireKeyID1)
+	require.True(t, ok)
+	require.Equal(t, hsmName+"/cryptoKeyVersions/1", entry.cryptoKeyVersionName)
+
+	software, ok := ts.fakeKMSClient.store.fetchFakeCryptoKey(softwareName)
+	require.True(t, ok)
+	require.Equal(t, "false", software.getLabelValue(labelNameActive))
+	hsm, ok := ts.fakeKMSClient.store.fetchFakeCryptoKey(hsmName)
+	require.True(t, ok)
+	require.Equal(t, "true", hsm.getLabelValue(labelNameActive))
 }

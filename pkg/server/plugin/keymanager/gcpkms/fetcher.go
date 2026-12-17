@@ -114,6 +114,7 @@ func (kf *keyFetcher) getKeyEntriesFromCryptoKey(ctx context.Context, cryptoKey 
 		keyEntry := &keyEntry{
 			cryptoKey:            cryptoKey,
 			cryptoKeyVersionName: cryptoKeyVersion.Name,
+			createTime:           cryptoKeyVersion.GetCreateTime().AsTime(),
 			publicKey: &keymanagerv1.PublicKey{
 				Id:          spireKeyID,
 				Type:        keyType,
