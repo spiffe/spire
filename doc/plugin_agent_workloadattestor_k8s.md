@@ -55,7 +55,7 @@ since [hostprocess](https://kubernetes.io/docs/tasks/configure-pod-container/cre
 
 | Configuration                           | Description                                                                                                                                                                                                                                 |
 |-----------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `disable_container_selectors`           | If true, container selectors are not produced. This can be used to produce pod selectors when the workload pod is known but the workload container is not ready at the time of attestation. Workloads running in gVisor sandboxes need it, see [Workload attestation for gVisor workloads](gvisor.md). |
+| `disable_container_selectors`           | If true, container selectors are not produced. This can be used to produce pod selectors when the workload pod is known but the workload container is not ready at the time of attestation.                                                 |
 | `disable_kubelet_client`                | If true, disables kubelet client setup and kubelet pod-list calls. PID-based workload attestation and `pod_reference_scope = "agent_node"` pod references are unavailable. Mutually exclusive with kubelet client settings.                 |
 | `enable_namespace_labels`               | If true, namespace labels are fetched from the Kubernetes API server and produced as selectors. Requires RBAC `get`, `list` and `watch` on `namespaces`. Disabled by default.                                                               |
 | `exclude_completed_pods`                | If true, pods in a terminal `status.phase` (`Failed` or `Succeeded`) with no running containers left are dropped as the kubelet response is parsed, so they never enter the pod-list cache. Disabled by default; see the note below.        |
@@ -76,6 +76,8 @@ since [hostprocess](https://kubernetes.io/docs/tasks/configure-pod-container/cre
 | `sigstore`                              | Sigstore options. Options described below. See [Sigstore options](#sigstore-options). When set, enables verification of container image signatures and attestations.                                                                        |
 | `use_new_container_locator`             | If true, enables the new container locator algorithm that has support for cgroups v2. Defaults to true.                                                                                                                                     |
 | `verbose_container_locator_logs`        | If true, enables verbose logging of cgroup information used to locate containers. Defaults to false.                                                                                                                                        |
+
+**Note** Workloads running in gVisor sandboxes need `disable_container_selectors` set to true. See [Workload attestation for gVisor workloads](gvisor.md).
 
 **Note** Enabling `exclude_completed_pods` trades away the ability to resolve terminal pods in exchange for a smaller memory footprint. It mainly helps on nodes that accumulate many terminated pods, such as evicted pods, pods left in `ContainerStatusUnknown` after a node problem, or completed jobs. Before enabling it, be aware that:
 
