@@ -161,7 +161,7 @@ connection_string = "test.db"`},
 				extra.Name = "sql_v2"
 				pluginConfigs = append(pluginConfigs, extra)
 			}
-			notes, err := catalog.ValidateConfig(context.Background(), catalog.Config{
+			notes, _, err := catalog.ValidateConfig(context.Background(), catalog.Config{
 				Log:           log,
 				PluginConfigs: pluginConfigs,
 			})

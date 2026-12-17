@@ -205,9 +205,9 @@ func Load(ctx context.Context, config Config) (_ *Repository, err error) {
 	return repo, nil
 }
 
-func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string][]string, err error) {
+func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string][]string, valid bool, err error) {
 	if c, ok := config.PluginConfigs.Find(nodeAttestorType, jointoken.PluginName); ok && c.IsEnabled() && c.IsExternal() {
-		return nil, errors.New("the built-in join_token node attestor cannot be overridden by an external plugin")
+		return nil, false, errors.New("the built-in join_token node attestor cannot be overridden by an external plugin")
 	}
 
 	repo := &Repository{
@@ -228,11 +228,12 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 		dsName = dataStoreConfigs[0].Name
 	}
 	datastorePluginId := fmt.Sprintf("%s \"%s\"", dataStoreType, dsName)
-	if dsNotes := validateDataStore(ctx, config, coreConfig, dataStoreConfigs, repo); len(dsNotes) != 0 {
+	dsNotes, dsValid := validateDataStore(ctx, config, coreConfig, dataStoreConfigs, repo)
+	if len(dsNotes) != 0 {
 		pluginNotes[datastorePluginId] = dsNotes
 	}
 
-	validateResp, err := catalog.ValidatePluginConfigs(ctx, catalog.Config{
+	validateResp, pluginsValid, err := catalog.ValidatePluginConfigs(ctx, catalog.Config{
 		Log:           config.Log,
 		CoreConfig:    coreConfig,
 		PluginConfigs: pluginConfigs,
@@ -247,39 +248,43 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 		maps.Copy(pluginNotes, validateResp)
 	}
 
-	return pluginNotes, err
+	return pluginNotes, dsValid && pluginsValid, err
 }
 
-// validateDataStore returns the notes for the DataStore configuration.
-func validateDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, dataStoreConfigs catalog.PluginConfigs, repo *Repository) []string {
+// validateDataStore returns the notes for the DataStore configuration and
+// whether the configuration is valid. Notes can be informational, so they do
+// not by themselves make the configuration invalid.
+func validateDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, dataStoreConfigs catalog.PluginConfigs, repo *Repository) ([]string, bool) {
 	switch {
 	case len(dataStoreConfigs) == 0:
-		return []string{"'datastore' must be configured"}
+		return []string{"'datastore' must be configured"}, false
 	case len(dataStoreConfigs) > 1:
-		return []string{"only one DataStore plugin is allowed"}
+		return []string{"only one DataStore plugin is allowed"}, false
 	}
 	dsConfig := dataStoreConfigs[0]
 	if dsConfig.IsExternal() {
-		return []string{errDataStorePluggability.Error()}
+		return []string{errDataStorePluggability.Error()}, false
 	}
 	ds, err := newSQLDataStore(dsConfig.Name, config.Log)
 	if err != nil {
-		return []string{err.Error()}
+		return []string{err.Error()}, false
 	}
 	repo.dsCloser = ds
 
 	dsConfigString, dsConfigFormat, err := catalog.GetPluginConfigString(dsConfig)
 	if err != nil {
-		return []string{fmt.Sprintf("failed to read plugin configuration: %s", err)}
+		return []string{fmt.Sprintf("failed to read plugin configuration: %s", err)}, false
 	}
 	resp, err := ds.Validate(ctx, coreConfig, dsConfigString, dsConfigFormat)
 	switch {
 	case resp != nil && len(resp.Notes) != 0:
-		return resp.Notes
+		return resp.Notes, err == nil && resp.Valid
 	case err != nil:
-		return []string{err.Error()}
+		return []string{err.Error()}, false
+	case resp != nil:
+		return nil, resp.Valid
 	}
-	return nil
+	return nil, true
 }
 
 func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, datastoreConfigs catalog.PluginConfigs) (sqlDataStorePlugin, error) {

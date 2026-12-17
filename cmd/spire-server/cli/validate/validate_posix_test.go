@@ -33,6 +33,7 @@ func TestValidateConfig(t *testing.T) {
 		config                 string
 		expectedErrors         []string
 		expectedStderr         string
+		expectedStdout         []string
 		pluginDataFileName     string
 		pluginDataFileContents string
 	}{
@@ -87,6 +88,11 @@ UpstreamAuthority "cert-manager" {
 }
 `),
 			expectedStderr: "",
+			expectedStdout: []string{
+				"SPIRE server configuration file is valid.\nNotes:\n",
+				"UpstreamAuthority \"cert-manager\":\n",
+				"plugin configuration has empty issuer_kind property, defaulting to value 'Issuer'\n",
+			},
 		},
 		{
 			name: "unknown plugin",
@@ -290,6 +296,9 @@ UpstreamAuthority "disk" {}
 			}
 			if testCase.expectedStderr != "" {
 				require.Equal(t, testCase.expectedStderr, stderr.String())
+			}
+			for _, expectedOutput := range testCase.expectedStdout {
+				require.Contains(t, stdout.String(), expectedOutput)
 			}
 		})
 	}
