@@ -146,6 +146,16 @@ func TestConfigure(t *testing.T) {
 			code:             codes.InvalidArgument,
 		},
 		{
+			name:             "pass with hsm protection level",
+			configureRequest: configureRequestWithString(fmt.Sprintf(`{"key_identifier_value":"server-id","key_vault_uri":"%s","protection_level":"hsm"}`, validKeyVaultURI)),
+		},
+		{
+			name:             "unsupported protection level",
+			configureRequest: configureRequestWithString(fmt.Sprintf(`{"key_identifier_value":"server-id","key_vault_uri":"%s","protection_level":"HSM"}`, validKeyVaultURI)),
+			err:              `unsupported protection level "HSM"`,
+			code:             codes.InvalidArgument,
+		},
+		{
 			name:             "missing client authentication config",
 			configureRequest: configureRequestWithVars(KeyIdentifierFile, createKeyIdentifierFile(t), validKeyVaultURI, "", "", "", ""),
 		},
@@ -251,6 +261,7 @@ func TestGenerateKey(t *testing.T) {
 		appID           string
 		appSecret       string
 		configureReq    *configv1.ConfigureRequest
+		expectKty       azkeys.KeyType
 	}{
 		{
 			name: "success: non existing key",
@@ -286,6 +297,33 @@ func TestGenerateKey(t *testing.T) {
 				KeyId:   spireKeyID,
 				KeyType: keymanagerv1.KeyType_RSA_4096,
 			},
+		},
+		{
+			name: "success: EC P256 HSM",
+			request: &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_EC_P256,
+			},
+			configureReq: configureRequestWithProtectionLevel(t, protectionLevelHSM),
+			expectKty:    azkeys.KeyTypeECHSM,
+		},
+		{
+			name: "success: RSA 2048 HSM",
+			request: &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_RSA_2048,
+			},
+			configureReq: configureRequestWithProtectionLevel(t, protectionLevelHSM),
+			expectKty:    azkeys.KeyTypeRSAHSM,
+		},
+		{
+			name: "success: EC P256 software",
+			request: &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_EC_P256,
+			},
+			configureReq: configureRequestWithProtectionLevel(t, protectionLevelSoftware),
+			expectKty:    azkeys.KeyTypeEC,
 		},
 		{
 			name: "missing key id",
@@ -348,6 +386,14 @@ func TestGenerateKey(t *testing.T) {
 				KeyId: tt.request.KeyId,
 			})
 			require.NoError(t, err)
+
+			if tt.expectKty != "" {
+				entry, ok := ts.plugin.getKeyEntry(tt.request.KeyId)
+				require.True(t, ok)
+				created, err := ts.kmsClient.store.FetchKeyEntry(entry.KeyName)
+				require.NoError(t, err)
+				require.Equal(t, tt.expectKty, *created.KeyBundle.Key.Kty)
+			}
 
 			if !tt.waitForDelete {
 				spiretest.AssertLogsContainEntries(t, ts.logHook.AllEntries(), tt.logs)
@@ -1166,6 +1212,10 @@ func configureRequestWithDefaults(t *testing.T) *configv1.ConfigureRequest {
 		Configuration:     serializedConfiguration(KeyIdentifierFile, createKeyIdentifierFile(t), validKeyVaultURI, validTenantID, validSubscriptionID, validAppID, validAppSecret),
 		CoreConfiguration: &configv1.CoreConfiguration{TrustDomain: trustDomain},
 	}
+}
+
+func configureRequestWithProtectionLevel(t *testing.T, protectionLevel string) *configv1.ConfigureRequest {
+	return configureRequestWithString(fmt.Sprintf(`{"key_identifier_file":"%s","key_vault_uri":"%s","protection_level":"%s"}`, createKeyIdentifierFile(t), validKeyVaultURI, protectionLevel))
 }
 
 func getUUID(t *testing.T) string {
