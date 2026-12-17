@@ -80,7 +80,7 @@ type serverConfig struct {
 	CAKeyType                    string               `hcl:"ca_key_type" yaml:"ca_key_type"`
 	CASubject                    *caSubjectConfig     `hcl:"ca_subject" yaml:"ca_subject"`
 	CATTL                        string               `hcl:"ca_ttl" yaml:"ca_ttl"`
-	X509CAPreparationWindow      string               `hcl:"x509_ca_preparation_window" yaml:"x509_ca_preparation_window"`
+	KeyPreparationWindow         string               `hcl:"key_preparation_window" yaml:"key_preparation_window"`
 	DataDir                      string               `hcl:"data_dir" yaml:"data_dir"`
 	DefaultX509SVIDTTL           string               `hcl:"default_x509_svid_ttl" yaml:"default_x509_svid_ttl"`
 	DefaultJWTSVIDTTL            string               `hcl:"default_jwt_svid_ttl" yaml:"default_jwt_svid_ttl"`
@@ -643,15 +643,15 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		sc.CATTL = ttl
 	}
 
-	if value := c.Server.X509CAPreparationWindow; value != "" {
+	if value := c.Server.KeyPreparationWindow; value != "" {
 		window, err := time.ParseDuration(value)
 		if err != nil {
-			return nil, fmt.Errorf("could not parse x509_ca_preparation_window %q: %w", value, err)
+			return nil, fmt.Errorf("could not parse key_preparation_window %q: %w", value, err)
 		}
 		if window <= 0 || window >= sc.CATTL {
-			return nil, fmt.Errorf("x509_ca_preparation_window must be greater than zero and less than ca_ttl (%s)", sc.CATTL)
+			return nil, fmt.Errorf("key_preparation_window must be greater than zero and less than ca_ttl (%s)", sc.CATTL)
 		}
-		sc.X509CAPreparationWindow = window
+		sc.KeyPreparationWindow = window
 	}
 
 	sc.Experimental.AgentSpiffeIdAsSelector = c.Server.Experimental.AgentSpiffeIdAsSelector

@@ -76,6 +76,12 @@ func TestX509CASlotShouldPrepareNextWithCustomWindow(t *testing.T) {
 	require.False(t, slot.ShouldPrepareNext(threshold))
 	require.True(t, slot.ShouldPrepareNext(threshold.Add(time.Second)))
 	require.False(t, slot.ShouldActivateNext(threshold.Add(time.Second)))
+
+	// The issuer chain can cap the usable lifetime below the requested window.
+	slot.notAfter = now.Add(24 * time.Hour)
+	threshold = now.Add(12 * time.Hour)
+	require.False(t, slot.ShouldPrepareNext(threshold))
+	require.True(t, slot.ShouldPrepareNext(threshold.Add(time.Second)))
 }
 
 func TestX509CASlotShouldActivateNext(t *testing.T) {
@@ -275,6 +281,10 @@ func TestJWTKeySlotShouldPrepareNext(t *testing.T) {
 
 	// Advance to preparation time
 	require.True(t, slot.ShouldPrepareNext(now.Add(31*time.Second)))
+
+	slot.preparationWindow = 45 * time.Second
+	require.False(t, slot.ShouldPrepareNext(now.Add(15*time.Second)))
+	require.True(t, slot.ShouldPrepareNext(now.Add(16*time.Second)))
 }
 
 func TestJWTKeySlotShouldActivateNext(t *testing.T) {
@@ -328,6 +338,10 @@ func TestWITKeySlotShouldPrepareNext(t *testing.T) {
 
 	// Advance to preparation time
 	require.True(t, slot.ShouldPrepareNext(now.Add(31*time.Second)))
+
+	slot.preparationWindow = 45 * time.Second
+	require.False(t, slot.ShouldPrepareNext(now.Add(15*time.Second)))
+	require.True(t, slot.ShouldPrepareNext(now.Add(16*time.Second)))
 }
 
 func TestWITKeySlotShouldActivateNext(t *testing.T) {

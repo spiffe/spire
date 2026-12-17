@@ -77,7 +77,7 @@ type AuthorityManager interface {
 }
 
 type Config struct {
-	X509CAPreparationWindow time.Duration
+	KeyPreparationWindow time.Duration
 
 	CredBuilder     *credtemplate.Builder
 	CredValidator   *credvalidator.Validator
@@ -171,7 +171,7 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 	m.journal = journal
 	if currentX509CA, ok := slots[CurrentX509CASlot]; ok {
 		m.currentX509CA = currentX509CA.(*x509CASlot)
-		m.currentX509CA.preparationWindow = c.X509CAPreparationWindow
+		m.currentX509CA.preparationWindow = c.KeyPreparationWindow
 
 		if !currentX509CA.IsEmpty() && !currentX509CA.ShouldActivateNext(now) {
 			// activate the X509 CA immediately if it is set and not within
@@ -182,11 +182,12 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 
 	if nextX509CA, ok := slots[NextX509CASlot]; ok {
 		m.nextX509CA = nextX509CA.(*x509CASlot)
-		m.nextX509CA.preparationWindow = c.X509CAPreparationWindow
+		m.nextX509CA.preparationWindow = c.KeyPreparationWindow
 	}
 
 	if currentJWTKey, ok := slots[CurrentJWTKeySlot]; ok {
 		m.currentJWTKey = currentJWTKey.(*jwtKeySlot)
+		m.currentJWTKey.preparationWindow = c.KeyPreparationWindow
 
 		// TODO: Activation on journal depends on dates, it will need to be
 		// refactored to allow to set a status, because when forcing a rotation,
@@ -200,10 +201,12 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 
 	if nextJWTKey, ok := slots[NextJWTKeySlot]; ok {
 		m.nextJWTKey = nextJWTKey.(*jwtKeySlot)
+		m.nextJWTKey.preparationWindow = c.KeyPreparationWindow
 	}
 
 	if currentWITKey, ok := slots[CurrentWITKeySlot]; ok {
 		m.currentWITKey = currentWITKey.(*witKeySlot)
+		m.currentWITKey.preparationWindow = c.KeyPreparationWindow
 
 		if !currentWITKey.IsEmpty() && !currentWITKey.ShouldActivateNext(now) {
 			// activate the WIT key immediately if it is set and not within
@@ -214,6 +217,7 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 
 	if nextWITKey, ok := slots[NextWITKeySlot]; ok {
 		m.nextWITKey = nextWITKey.(*witKeySlot)
+		m.nextWITKey.preparationWindow = c.KeyPreparationWindow
 	}
 
 	if m.nextX509CA != nil && !m.nextX509CA.IsEmpty() {

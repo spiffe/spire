@@ -404,7 +404,7 @@ func (s *Server) newCA(metrics telemetry.Metrics, credBuilder *credtemplate.Buil
 
 func (s *Server) newCAManager(ctx context.Context, cat catalog.Catalog, metrics telemetry.Metrics, serverCA *ca.CA, credBuilder *credtemplate.Builder, credValidator *credvalidator.Validator) (*manager.Manager, error) {
 	caManager, err := manager.NewManager(ctx, manager.Config{
-		X509CAPreparationWindow: s.config.X509CAPreparationWindow,
+		KeyPreparationWindow: s.config.KeyPreparationWindow,
 
 		CA:              serverCA,
 		Catalog:         cat,

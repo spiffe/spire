@@ -82,8 +82,8 @@ type Config struct {
 	// self-signed CA certificates, otherwise it is up to the upstream CA.
 	CATTL time.Duration
 
-	// X509CAPreparationWindow overrides the default window before X.509 CA expiration.
-	X509CAPreparationWindow time.Duration
+	// KeyPreparationWindow overrides the default preparation window for X.509 CAs and JWT and WIT signing keys.
+	KeyPreparationWindow time.Duration
 
 	// JWTIssuer is used as the issuer claim in JWT-SVIDs minted by the server.
 	// If unset, the JWT-SVID will not have an issuer claim.
