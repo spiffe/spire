@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -284,6 +285,8 @@ type fakeKMSClient struct {
 	tokeninfo                    *oauth2.Tokeninfo
 	updateCryptoKeyErr           error
 	keyIsDisabled                bool
+	// versionCount orders the creation times of the CryptoKeyVersions.
+	versionCount atomic.Int64
 }
 
 func (k *fakeKMSClient) setAsymmetricSignErr(fakeError error) {
@@ -469,9 +472,12 @@ func (k *fakeKMSClient) CreateCryptoKey(_ context.Context, req *kmspb.CreateCryp
 	}
 
 	cryptoKey := &kmspb.CryptoKey{
-		Name:            path.Join(req.Parent, req.CryptoKeyId),
+		Name:            path.Join(req.Parent, "cryptoKeys", req.CryptoKeyId),
 		Labels:          req.CryptoKey.Labels,
 		VersionTemplate: req.CryptoKey.VersionTemplate,
+	}
+	if _, exists := k.store.fetchFakeCryptoKey(cryptoKey.Name); exists {
+		return nil, status.Errorf(codes.AlreadyExists, "CryptoKey %q already exists", cryptoKey.Name)
 	}
 	version := "1"
 	fckv, err := k.createFakeCryptoKeyVersion(cryptoKey, version)
@@ -513,9 +519,10 @@ func (k *fakeKMSClient) CreateCryptoKeyVersion(_ context.Context, req *kmspb.Cre
 	fck.putFakeCryptoKeyVersion(fckv)
 
 	return &kmspb.CryptoKeyVersion{
-		Algorithm: req.CryptoKeyVersion.Algorithm,
-		Name:      fckv.Name,
-		State:     kmspb.CryptoKeyVersion_ENABLED,
+		Algorithm:  req.CryptoKeyVersion.Algorithm,
+		CreateTime: fckv.CreateTime,
+		Name:       fckv.Name,
+		State:      kmspb.CryptoKeyVersion_ENABLED,
 	}, nil
 }
 
@@ -552,6 +559,17 @@ func (k *fakeKMSClient) DestroyCryptoKeyVersion(_ context.Context, req *kmspb.De
 	fck.putFakeCryptoKeyVersion(&fckv)
 
 	return cryptoKeyVersion, nil
+}
+
+func (k *fakeKMSClient) GetCryptoKey(_ context.Context, req *kmspb.GetCryptoKeyRequest, _ ...gax.CallOption) (*kmspb.CryptoKey, error) {
+	fck, ok := k.store.fetchFakeCryptoKey(req.Name)
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "CryptoKey %q not found", req.Name)
+	}
+
+	fck.mu.RLock()
+	defer fck.mu.RUnlock()
+	return proto.Clone(fck.CryptoKey).(*kmspb.CryptoKey), nil
 }
 
 func (k *fakeKMSClient) GetCryptoKeyVersion(_ context.Context, req *kmspb.GetCryptoKeyVersionRequest, _ ...gax.CallOption) (*kmspb.CryptoKeyVersion, error) {
@@ -616,8 +634,10 @@ func (k *fakeKMSClient) ListCryptoKeys(_ context.Context, req *kmspb.ListCryptoK
 	for _, fck := range fakeCryptoKeys {
 		// Make sure that it's within the same Key Ring.
 		// The Key Ring name es specified in req.Parent.
-		// The Key Ring name is three levels up from the CryptoKey name.
-		if req.Parent != path.Dir(path.Dir(path.Dir(fck.Name))) {
+		// The Key Ring name is three levels up from the CryptoKey name in the
+		// test fixtures, and two levels up (<keyRing>/cryptoKeys/<id>) for the
+		// CryptoKeys created through CreateCryptoKey, as in Cloud KMS.
+		if req.Parent != path.Dir(path.Dir(path.Dir(fck.Name))) && req.Parent != path.Dir(path.Dir(fck.Name)) {
 			// Key Ring doesn't match.
 			continue
 		}
@@ -759,9 +779,10 @@ func (k *fakeKMSClient) createFakeCryptoKeyVersion(cryptoKey *kmspb.CryptoKey, v
 			PemCrc32C: &wrapperspb.Int64Value{Value: int64(crc32Checksum(pemCert.Bytes()))},
 		},
 		CryptoKeyVersion: &kmspb.CryptoKeyVersion{
-			Name:      path.Join(cryptoKey.Name, "cryptoKeyVersions", version),
-			State:     k.initialCryptoKeyVersionState,
-			Algorithm: cryptoKey.VersionTemplate.Algorithm,
+			Name:       path.Join(cryptoKey.Name, "cryptoKeyVersions", version),
+			State:      k.initialCryptoKeyVersionState,
+			Algorithm:  cryptoKey.VersionTemplate.Algorithm,
+			CreateTime: timestamppb.New(time.Unix(1700000000+k.versionCount.Add(1), 0)),
 		},
 	}, nil
 }

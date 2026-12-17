@@ -114,6 +114,7 @@ func (kf *keyFetcher) getKeyEntriesFromCryptoKey(ctx context.Context, cryptoKey 
 		keyEntry := &keyEntry{
 			cryptoKey:            cryptoKey,
 			cryptoKeyVersionName: cryptoKeyVersion.Name,
+			createTime:           cryptoKeyVersion.GetCreateTime().AsTime(),
 			publicKey: &keymanagerv1.PublicKey{
 				Id:          spireKeyID,
 				Type:        keyType,
@@ -148,7 +149,12 @@ func getSPIREKeyIDFromCryptoKeyName(cryptoKeyName, serverID string) (string, boo
 	cryptoKeyID := after
 	prefix := fmt.Sprintf("%s-%s-", cryptoKeyNamePrefix, serverID)
 	spireKeyID, ok := strings.CutPrefix(cryptoKeyID, prefix)
-	if !ok || spireKeyID == "" {
+	if !ok {
+		return "", false
+	}
+	// Keys at the HSM protection level carry a suffix (see generateCryptoKeyID).
+	spireKeyID = strings.TrimSuffix(spireKeyID, hsmCryptoKeyIDSuffix)
+	if spireKeyID == "" {
 		return "", false
 	}
 	return spireKeyID, true
