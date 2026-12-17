@@ -217,7 +217,7 @@ func Load(ctx context.Context, config Config, repo Repository) (_ *Catalog, err 
 	}, nil
 }
 
-func ValidatePluginConfigs(ctx context.Context, config Config, repo Repository) (pluginNotes map[string][]string, err error) {
+func ValidatePluginConfigs(ctx context.Context, config Config, repo Repository) (pluginNotes map[string][]string, valid bool, err error) {
 	closers := make(closerGroup, 0)
 	defer func() {
 		// If loading fails, clear out the catalog and close down all plugins
@@ -235,20 +235,21 @@ func ValidatePluginConfigs(ctx context.Context, config Config, repo Repository) 
 
 	pluginRepos, err := makeBindablePluginRepos(repo.Plugins())
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	serviceRepos, err := makeBindableServiceRepos(repo.Services())
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	pluginCounts := make(map[string]int)
 
 	pluginNotes = make(map[string][]string)
+	valid = true
 	for _, pluginConfig := range config.PluginConfigs {
 		pluginRepo, ok := pluginRepos[pluginConfig.Type]
 		if !ok {
-			return nil, fmt.Errorf("unsupported plugin type %q", pluginConfig.Type)
+			return nil, false, fmt.Errorf("unsupported plugin type %q", pluginConfig.Type)
 		}
 
 		if pluginConfig.Disabled {
@@ -259,18 +260,19 @@ func ValidatePluginConfigs(ctx context.Context, config Config, repo Repository) 
 
 		plugin, err := loadPlugin(ctx, pluginRepo.BuiltIns(), pluginConfig, config.Log, config.HostServices)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load plugin %q: %w", pluginConfig.Name, err)
+			return nil, false, fmt.Errorf("failed to load plugin %q: %w", pluginConfig.Name, err)
 		}
 
 		closers = append(closers, pluginCloser{plugin: plugin, log: config.Log})
 		configurer, err := plugin.bindRepos(pluginRepo, serviceRepos)
 		if err != nil {
-			return nil, fmt.Errorf("failed to bind plugin %q: %w", pluginConfig.Name, err)
+			return nil, false, fmt.Errorf("failed to bind plugin %q: %w", pluginConfig.Name, err)
 		}
 
 		configString, configFormat, err := GetPluginConfigString(pluginConfig)
 		if err != nil {
 			pluginNotes[pluginNotesID] = append(pluginNotes[pluginNotesID], fmt.Sprintf("failed to read plugin configuration: %s", err))
+			valid = false
 			continue
 		}
 
@@ -279,10 +281,17 @@ func ValidatePluginConfigs(ctx context.Context, config Config, repo Repository) 
 			resp, err := configurer.Validate(ctx, config.CoreConfig, configString, configFormat)
 			if err != nil && status.Code(err) != codes.Unimplemented {
 				pluginNotes[pluginNotesID] = append(pluginNotes[pluginNotesID], err.Error())
+				valid = false
 			}
 
-			if resp != nil && len(resp.Notes) != 0 {
-				pluginNotes[pluginNotesID] = append(pluginNotes[pluginNotesID], resp.Notes...)
+			if resp != nil {
+				// Plugins may return informational notes (e.g. about defaults
+				// being applied) for a valid configuration, so validity is
+				// decided by resp.Valid and not by the presence of notes.
+				valid = valid && resp.Valid
+				if len(resp.Notes) != 0 {
+					pluginNotes[pluginNotesID] = append(pluginNotes[pluginNotesID], resp.Notes...)
+				}
 			}
 		}
 
@@ -293,11 +302,12 @@ func ValidatePluginConfigs(ctx context.Context, config Config, repo Repository) 
 	for pluginType, pluginRepo := range pluginRepos {
 		if err := pluginRepo.Constraints().Check(pluginCounts[pluginType]); err != nil {
 			pluginNotes[pluginType] = append(pluginNotes[pluginType], fmt.Sprintf("constraint not satisfied: %s", err))
+			valid = false
 			continue
 		}
 	}
 
-	return pluginNotes, nil
+	return pluginNotes, valid, nil
 }
 
 func GetPluginConfigString(c PluginConfig) (string, ConfigFormat, error) {
