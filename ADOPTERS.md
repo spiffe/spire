@@ -32,6 +32,7 @@ SPIFFE and SPIRE are being used by numerous other companies, both large and smal
 * Intel
 * Google
 * IBM
+* Okta
 * SAP
 * Tigera
 * TestifySec
@@ -94,6 +95,9 @@ SPIFFE and SPIRE have integrations available with a number of open-source projec
 
 * NGINX/F5 on how NGINX service mesh leverages SPIFFE and SPIRE:
 <https://youtu.be/plRkDK5xFpM>
+
+* Okta describes how AI agents authenticate as OAuth clients using JWT-SVIDs:
+<https://www.okta.com/blog/ai/authenticate-ai-agents-spiffe-okta/>
 
 * Styra demonstrates fortifying microservices with SPIRE and OPA:
 <https://www.youtube.com/watch?v=iQ5ctLQswUc>
