@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -1043,12 +1042,14 @@ func cryptoKeyVersionAlgorithmFromKeyType(keyType keymanagerv1.KeyType) (kmspb.C
 		return kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_2048_SHA256, nil
 	case keymanagerv1.KeyType_RSA_4096:
 		return kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256, nil
+	// The plugin signs ML-DSA over an externally computed μ, which the
+	// *_EXTERNAL_MU algorithms are meant for.
 	case keymanagerv1.KeyType_ML_DSA_44:
-		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, nil
+		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU, nil
 	case keymanagerv1.KeyType_ML_DSA_65:
-		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, nil
+		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU, nil
 	case keymanagerv1.KeyType_ML_DSA_87:
-		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87, nil
+		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU, nil
 	default:
 		return kmspb.CryptoKeyVersion_CRYPTO_KEY_VERSION_ALGORITHM_UNSPECIFIED, fmt.Errorf("unsupported key type %q", keyType)
 	}
@@ -1173,7 +1174,7 @@ func getPublicKeyFromCryptoKeyVersion(ctx context.Context, log hclog.Logger, kms
 	backoffMin := 10 * time.Millisecond
 	backoffMax := time.Second
 	backoff := backoffMin
-	kmsPublicKey, errGetPublicKey := kmsClient.GetPublicKey(ctx, &kmspb.GetPublicKeyRequest{Name: cryptoKeyVersionName})
+	kmsPublicKey, errGetPublicKey := kmsClient.GetPublicKey(ctx, newGetPublicKeyRequest(cryptoKeyVersionName))
 	attempts := 1
 
 	log = log.With(cryptoKeyVersionNameTag, cryptoKeyVersionName)
@@ -1207,7 +1208,7 @@ func getPublicKeyFromCryptoKeyVersion(ctx context.Context, log hclog.Logger, kms
 
 		log.Warn("Could not get the public key because the CryptoKeyVersion is still being generated. Trying again.")
 		attempts++
-		kmsPublicKey, errGetPublicKey = kmsClient.GetPublicKey(ctx, &kmspb.GetPublicKeyRequest{Name: cryptoKeyVersionName})
+		kmsPublicKey, errGetPublicKey = kmsClient.GetPublicKey(ctx, newGetPublicKeyRequest(cryptoKeyVersionName))
 		if errGetPublicKey != nil {
 			backoff = min(backoff*2, backoffMax)
 			clk.Sleep(backoff)
@@ -1215,12 +1216,25 @@ func getPublicKeyFromCryptoKeyVersion(ctx context.Context, log hclog.Logger, kms
 	}
 
 	// Perform integrity verification.
-	if int64(crc32Checksum([]byte(kmsPublicKey.Pem))) != kmsPublicKey.PemCrc32C.Value {
+	publicKey := kmsPublicKey.GetPublicKey()
+	if publicKey.GetCrc32CChecksum() == nil {
+		return nil, errors.New("response has no public key checksum")
+	}
+	if int64(crc32Checksum(publicKey.Data)) != publicKey.Crc32CChecksum.Value {
 		return nil, errors.New("response corrupted in-transit")
 	}
 
-	pemBlock, _ := pem.Decode([]byte(kmsPublicKey.Pem))
-	return pemBlock.Bytes, nil
+	return publicKey.Data, nil
+}
+
+// newGetPublicKeyRequest requests the public key in DER format, the PKIX
+// encoding the plugin returns. Cloud KMS requires a format for post-quantum
+// algorithms, and DER is available for every algorithm the plugin supports.
+func newGetPublicKeyRequest(cryptoKeyVersionName string) *kmspb.GetPublicKeyRequest {
+	return &kmspb.GetPublicKeyRequest{
+		Name:            cryptoKeyVersionName,
+		PublicKeyFormat: kmspb.PublicKey_DER,
+	}
 }
 
 func makeFingerprint(pkixData []byte) string {

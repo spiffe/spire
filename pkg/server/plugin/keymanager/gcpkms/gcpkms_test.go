@@ -1365,7 +1365,7 @@ func TestGetPublicKey(t *testing.T) {
 		expectMsgGetPublicKey  string
 		fakeCryptoKeys         []*fakeCryptoKey
 		keyID                  string
-		pemCrc32C              *wrapperspb.Int64Value
+		publicKeyCrc32C        *wrapperspb.Int64Value
 	}{
 		{
 			name: "existing key",
@@ -1413,8 +1413,8 @@ func TestGetPublicKey(t *testing.T) {
 					},
 				},
 			},
-			keyID:     spireKeyID1,
-			pemCrc32C: &wrapperspb.Int64Value{Value: 1},
+			keyID:           spireKeyID1,
+			publicKeyCrc32C: &wrapperspb.Int64Value{Value: 1},
 		},
 		{
 			name:                   "non existing key",
@@ -1430,7 +1430,7 @@ func TestGetPublicKey(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ts := setupTest(t)
-			ts.fakeKMSClient.setPEMCrc32C(tt.pemCrc32C)
+			ts.fakeKMSClient.setPublicKeyCrc32C(tt.publicKeyCrc32C)
 			ts.fakeKMSClient.putFakeCryptoKeys(tt.fakeCryptoKeys)
 
 			_, err := ts.plugin.Configure(ctx, configureRequestWithDefaults(t))
@@ -2029,9 +2029,9 @@ func TestNewKeyEntry(t *testing.T) {
 
 func TestMLDSACryptoKeyVersionAlgorithms(t *testing.T) {
 	for keyType, algorithm := range map[keymanagerv1.KeyType]kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm{
-		keymanagerv1.KeyType_ML_DSA_44: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44,
-		keymanagerv1.KeyType_ML_DSA_65: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65,
-		keymanagerv1.KeyType_ML_DSA_87: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87,
+		keymanagerv1.KeyType_ML_DSA_44: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU,
+		keymanagerv1.KeyType_ML_DSA_65: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU,
+		keymanagerv1.KeyType_ML_DSA_87: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU,
 	} {
 		got, err := cryptoKeyVersionAlgorithmFromKeyType(keyType)
 		require.NoError(t, err)
@@ -2042,12 +2042,12 @@ func TestMLDSACryptoKeyVersionAlgorithms(t *testing.T) {
 		require.Equal(t, keyType, back)
 	}
 
-	// Keys created outside the plugin with the external-mu variants are
-	// usable too: the plugin always signs over an external mu.
+	// Keys created outside the plugin with the PQ_SIGN_ML_DSA_* algorithms are
+	// usable too: Cloud KMS also signs an external mu with them.
 	for algorithm, keyType := range map[kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm]keymanagerv1.KeyType{
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU: keymanagerv1.KeyType_ML_DSA_44,
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU: keymanagerv1.KeyType_ML_DSA_65,
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU: keymanagerv1.KeyType_ML_DSA_87,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44: keymanagerv1.KeyType_ML_DSA_44,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65: keymanagerv1.KeyType_ML_DSA_65,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87: keymanagerv1.KeyType_ML_DSA_87,
 	} {
 		got, ok := keyTypeFromCryptoKeyVersionAlgorithm(algorithm)
 		require.True(t, ok)
