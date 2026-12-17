@@ -2,6 +2,10 @@ package gcpkms
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
@@ -1361,7 +1365,7 @@ func TestGetPublicKey(t *testing.T) {
 		expectMsgGetPublicKey  string
 		fakeCryptoKeys         []*fakeCryptoKey
 		keyID                  string
-		pemCrc32C              *wrapperspb.Int64Value
+		publicKeyCrc32C        *wrapperspb.Int64Value
 	}{
 		{
 			name: "existing key",
@@ -1409,8 +1413,8 @@ func TestGetPublicKey(t *testing.T) {
 					},
 				},
 			},
-			keyID:     spireKeyID1,
-			pemCrc32C: &wrapperspb.Int64Value{Value: 1},
+			keyID:           spireKeyID1,
+			publicKeyCrc32C: &wrapperspb.Int64Value{Value: 1},
 		},
 		{
 			name:                   "non existing key",
@@ -1426,7 +1430,7 @@ func TestGetPublicKey(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ts := setupTest(t)
-			ts.fakeKMSClient.setPEMCrc32C(tt.pemCrc32C)
+			ts.fakeKMSClient.setPublicKeyCrc32C(tt.publicKeyCrc32C)
 			ts.fakeKMSClient.putFakeCryptoKeys(tt.fakeCryptoKeys)
 
 			_, err := ts.plugin.Configure(ctx, configureRequestWithDefaults(t))
@@ -1483,6 +1487,7 @@ func TestKeyManagerContract(t *testing.T) {
 	keymanagertest.Test(t, keymanagertest.Config{
 		Create:                         create,
 		UnsupportedSignatureAlgorithms: unsupportedSignatureAlgorithms,
+		SupportsMLDSA:                  true,
 	})
 }
 
@@ -1627,6 +1632,64 @@ func TestSignData(t *testing.T) {
 			generateKeyReq: &keymanagerv1.GenerateKeyRequest{
 				KeyId:   spireKeyID1,
 				KeyType: keymanagerv1.KeyType_RSA_2048,
+			},
+			signDataReq: &keymanagerv1.SignDataRequest{
+				KeyId: spireKeyID1,
+				Data:  sum256[:],
+				SignerOpts: &keymanagerv1.SignDataRequest_HashAlgorithm{
+					HashAlgorithm: keymanagerv1.HashAlgorithm_SHA256,
+				},
+			},
+		},
+		{
+			name: "pass ML-DSA-44",
+			generateKeyReq: &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID1,
+				KeyType: keymanagerv1.KeyType_ML_DSA_44,
+			},
+			signDataReq: &keymanagerv1.SignDataRequest{
+				KeyId: spireKeyID1,
+				Data:  []byte("message"),
+				SignerOpts: &keymanagerv1.SignDataRequest_HashAlgorithm{
+					HashAlgorithm: keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM,
+				},
+			},
+		},
+		{
+			name: "pass ML-DSA-65",
+			generateKeyReq: &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID1,
+				KeyType: keymanagerv1.KeyType_ML_DSA_65,
+			},
+			signDataReq: &keymanagerv1.SignDataRequest{
+				KeyId: spireKeyID1,
+				Data:  []byte("message"),
+				SignerOpts: &keymanagerv1.SignDataRequest_HashAlgorithm{
+					HashAlgorithm: keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM,
+				},
+			},
+		},
+		{
+			name: "pass ML-DSA-87",
+			generateKeyReq: &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID1,
+				KeyType: keymanagerv1.KeyType_ML_DSA_87,
+			},
+			signDataReq: &keymanagerv1.SignDataRequest{
+				KeyId: spireKeyID1,
+				Data:  []byte("message"),
+				SignerOpts: &keymanagerv1.SignDataRequest_HashAlgorithm{
+					HashAlgorithm: keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM,
+				},
+			},
+		},
+		{
+			name:       "ML-DSA with hash algorithm",
+			expectCode: codes.InvalidArgument,
+			expectMsg:  "hash algorithm must be unspecified for ML-DSA keys",
+			generateKeyReq: &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID1,
+				KeyType: keymanagerv1.KeyType_ML_DSA_65,
 			},
 			signDataReq: &keymanagerv1.SignDataRequest{
 				KeyId: spireKeyID1,
@@ -1881,4 +1944,113 @@ func waitForSignal(t *testing.T, ch chan error) error {
 		t.Fail()
 	}
 	return nil
+}
+
+func TestSignDataMLDSAVerifies(t *testing.T) {
+	for _, keyType := range []keymanagerv1.KeyType{
+		keymanagerv1.KeyType_ML_DSA_44,
+		keymanagerv1.KeyType_ML_DSA_65,
+		keymanagerv1.KeyType_ML_DSA_87,
+	} {
+		t.Run(keyType.String(), func(t *testing.T) {
+			ts := setupTest(t)
+			_, err := ts.plugin.Configure(ctx, configureRequestWithDefaults(t))
+			require.NoError(t, err)
+			genResp, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID1,
+				KeyType: keyType,
+			})
+			require.NoError(t, err)
+
+			pub, err := x509.ParsePKIXPublicKey(genResp.PublicKey.PkixData)
+			require.NoError(t, err)
+			mldsaPub, ok := pub.(*mldsa.PublicKey)
+			require.True(t, ok, "expected an ML-DSA public key, got %T", pub)
+
+			// The message is signed in full (pure ML-DSA), whatever its size.
+			message := make([]byte, 128*1024)
+			for i := range message {
+				message[i] = byte(i)
+			}
+			signResp, err := ts.plugin.SignData(ctx, &keymanagerv1.SignDataRequest{
+				KeyId: spireKeyID1,
+				Data:  message,
+				SignerOpts: &keymanagerv1.SignDataRequest_HashAlgorithm{
+					HashAlgorithm: keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM,
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, mldsa.Verify(mldsaPub, message, signResp.Signature, nil))
+			require.Equal(t, genResp.PublicKey.Fingerprint, signResp.KeyFingerprint)
+		})
+	}
+}
+
+func TestNewKeyEntry(t *testing.T) {
+	cryptoKey := &kmspb.CryptoKey{Name: cryptoKeyName1}
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	mldsaPKIX, err := x509.MarshalPKIXPublicKey(mldsaKey.Public())
+	require.NoError(t, err)
+
+	t.Run("ML-DSA key", func(t *testing.T) {
+		entry, err := newKeyEntry(cryptoKey, "version", spireKeyID1, keymanagerv1.KeyType_ML_DSA_65, mldsaPKIX)
+		require.NoError(t, err)
+		require.True(t, mldsaKey.PublicKey().Equal(entry.mldsaPublicKey))
+		require.Equal(t, mldsaPKIX, entry.publicKey.PkixData)
+		require.Equal(t, makeFingerprint(mldsaPKIX), entry.publicKey.Fingerprint)
+	})
+
+	t.Run("non ML-DSA key", func(t *testing.T) {
+		entry, err := newKeyEntry(cryptoKey, "version", spireKeyID1, keymanagerv1.KeyType_EC_P256, []byte("not parsed"))
+		require.NoError(t, err)
+		require.Nil(t, entry.mldsaPublicKey)
+	})
+
+	t.Run("ML-DSA parameters mismatch", func(t *testing.T) {
+		_, err := newKeyEntry(cryptoKey, "version", spireKeyID1, keymanagerv1.KeyType_ML_DSA_87, mldsaPKIX)
+		require.ErrorContains(t, err, "do not match key type")
+	})
+
+	t.Run("not an ML-DSA key", func(t *testing.T) {
+		ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		ecPKIX, err := x509.MarshalPKIXPublicKey(ecKey.Public())
+		require.NoError(t, err)
+		_, err = newKeyEntry(cryptoKey, "version", spireKeyID1, keymanagerv1.KeyType_ML_DSA_65, ecPKIX)
+		require.ErrorContains(t, err, "expected ML-DSA public key")
+	})
+
+	t.Run("unparseable ML-DSA key", func(t *testing.T) {
+		_, err := newKeyEntry(cryptoKey, "version", spireKeyID1, keymanagerv1.KeyType_ML_DSA_65, []byte("garbage"))
+		require.ErrorContains(t, err, "unable to parse ML-DSA public key")
+	})
+}
+
+func TestMLDSACryptoKeyVersionAlgorithms(t *testing.T) {
+	for keyType, algorithm := range map[keymanagerv1.KeyType]kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm{
+		keymanagerv1.KeyType_ML_DSA_44: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU,
+		keymanagerv1.KeyType_ML_DSA_65: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU,
+		keymanagerv1.KeyType_ML_DSA_87: kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU,
+	} {
+		got, err := cryptoKeyVersionAlgorithmFromKeyType(keyType)
+		require.NoError(t, err)
+		require.Equal(t, algorithm, got)
+
+		back, ok := keyTypeFromCryptoKeyVersionAlgorithm(got)
+		require.True(t, ok)
+		require.Equal(t, keyType, back)
+	}
+
+	// Keys created outside the plugin with the PQ_SIGN_ML_DSA_* algorithms are
+	// usable too: Cloud KMS also signs an external mu with them.
+	for algorithm, keyType := range map[kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm]keymanagerv1.KeyType{
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44: keymanagerv1.KeyType_ML_DSA_44,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65: keymanagerv1.KeyType_ML_DSA_65,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87: keymanagerv1.KeyType_ML_DSA_87,
+	} {
+		got, ok := keyTypeFromCryptoKeyVersionAlgorithm(algorithm)
+		require.True(t, ok)
+		require.Equal(t, keyType, got)
+	}
 }
