@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"time"
 
 	"github.com/andres-erbsen/clock"
 	"github.com/sirupsen/logrus"
@@ -46,6 +47,9 @@ const (
 	upstreamAuthorityType  = "UpstreamAuthority"
 )
 
+// Default amount of time events live before they are pruned
+const defaultPruneEventsOlderThan = 12 * time.Hour
+
 var ReconfigureTask = catalog.ReconfigureTask
 
 var errDataStorePluggability = fmt.Errorf("pluggability for the DataStore is deprecated; only the built-in %q and %q plugins are supported", ds_sql.PluginName, ds_sql_v2.PluginName)
@@ -71,6 +75,12 @@ type Config struct {
 	IdentityProvider *identityprovider.IdentityProvider
 	AgentStore       *agentstore.AgentStore
 	HealthChecker    health.Checker
+
+	// PruneEventsOlderThan controls how long events can live before they are pruned
+	PruneEventsOlderThan time.Duration
+
+	// EventTimeout controls how long to wait for an event before giving up
+	EventTimeout time.Duration
 }
 
 type datastoreRepository struct{ datastore.Repository }
@@ -95,6 +105,8 @@ type sqlDataStorePlugin interface {
 	io.Closer
 	ConfigureFormat(ctx context.Context, configuration string, format catalog.ConfigFormat) error
 	Validate(ctx context.Context, coreConfig catalog.CoreConfig, configuration string, format catalog.ConfigFormat) (*configv1.ValidateResponse, error)
+	SetPruneEventsOlderThan(olderThan time.Duration)
+	SetEventTimeout(eventTimeout time.Duration)
 }
 
 type dsConfigurer struct {
@@ -306,6 +318,14 @@ func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.Cor
 	}
 	if sqlConfig.Name == ds_sql_v2.PluginName {
 		config.Log.Warn(`DataStore "sql_v2" is experimental. Please see doc/upgrading.md for upgrade and compatibility considerations for experimental features.`)
+	}
+	pruneEventsOlderThan := config.PruneEventsOlderThan
+	if pruneEventsOlderThan == 0 {
+		pruneEventsOlderThan = defaultPruneEventsOlderThan
+	}
+	ds.SetPruneEventsOlderThan(pruneEventsOlderThan)
+	if config.EventTimeout != 0 {
+		ds.SetEventTimeout(config.EventTimeout)
 	}
 	dsConf := &dsConfigurer{ds: ds}
 	if _, err := catalog.ConfigurePlugin(ctx, coreConfig, dsConf, sqlConfig.DataSource, ""); err != nil {

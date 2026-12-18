@@ -143,10 +143,9 @@ func requireV1ReadsRows(t *testing.T, hcl string, want storedRows) {
 	require.NoError(t, err)
 	spiretest.RequireProtoListEqual(t, want.nodeSelectors, nodeSelectors)
 
-	nodeEvents, err := ds.ListAttestedNodeEvents(ctx, &datastore.ListAttestedNodeEventsRequest{})
+	nodeChanges, err := ds.FetchAttestedNodeChanges(ctx, &datastore.FetchAttestedNodeChangesRequest{})
 	require.NoError(t, err)
-	require.NotEmpty(t, nodeEvents.Events)
-	require.Equal(t, want.node.SpiffeId, nodeEvents.Events[0].SpiffeID)
+	require.Contains(t, nodeChanges.SpiffeIDs, want.node.SpiffeId)
 
 	joinToken, err := ds.FetchJoinToken(ctx, want.joinToken.Token)
 	require.NoError(t, err)
@@ -167,10 +166,9 @@ func requireV1ReadsRows(t *testing.T, hcl string, want storedRows) {
 	require.NoError(t, err)
 	spiretest.RequireProtoEqual(t, want.entry, entries[want.entry.EntryId])
 
-	entryEvents, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{})
+	entryChanges, err := ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
 	require.NoError(t, err)
-	require.NotEmpty(t, entryEvents.Events)
-	require.Equal(t, want.entry.EntryId, entryEvents.Events[0].EntryID)
+	require.Contains(t, entryChanges.EntryIDs, want.entry.EntryId)
 }
 
 // sqliteDDL returns the CREATE statements stored in the database at dbPath.

@@ -39,6 +39,15 @@ type Plugin struct {
 	// second, matching the precision some databases store, so tests get
 	// deterministic timestamp data.
 	useServerTimestamps bool
+
+	now func() time.Time
+
+	registrationEntryChanges changeTracker
+	attestedNodeChanges      changeTracker
+
+	eventTimeout         time.Duration
+	pruneEventsOlderThan time.Duration
+	stopPruner           func()
 }
 
 type sqlDB struct {
@@ -56,12 +65,19 @@ type sqlDB struct {
 
 // New returns an unconfigured Plugin. Configure must be called before use.
 func New(log logrus.FieldLogger) *Plugin {
-	return &Plugin{log: log, dialectFor: newDialect}
+	return &Plugin{
+		log:          log,
+		dialectFor:   newDialect,
+		now:          time.Now,
+		eventTimeout: defaultEventTimeout,
+	}
 }
 
 // Close closes the read-write and read-only connections if open. It is safe
 // to call multiple times.
 func (ds *Plugin) Close() error {
+	ds.stopEventPruner()
+
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
@@ -149,7 +165,19 @@ func (ds *Plugin) ConfigureFormat(ctx context.Context, configuration string, for
 	if err := sqlcommon.ConfigValidate(config); err != nil {
 		return err
 	}
-	return ds.openConnections(ctx, config)
+
+	ds.registrationEntryChanges.mu.Lock()
+	defer ds.registrationEntryChanges.mu.Unlock()
+	ds.attestedNodeChanges.mu.Lock()
+	defer ds.attestedNodeChanges.mu.Unlock()
+
+	if err := ds.openConnections(ctx, config); err != nil {
+		return err
+	}
+	ds.registrationEntryChanges.reset()
+	ds.attestedNodeChanges.reset()
+	ds.startEventPruner()
+	return nil
 }
 
 // Validate checks the configuration without connecting.
