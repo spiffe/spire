@@ -18,7 +18,7 @@ type SVIDKeyManager interface {
 
 // Returns an SVIDKeyManager over the given KeyManager
 func ForSVID(km KeyManager, keyType ...KeyType) SVIDKeyManager {
-	kt := ECP256
+	kt := ECP384
 	if len(keyType) > 0 && keyType[0] != KeyTypeUnset {
 		kt = keyType[0]
 	}

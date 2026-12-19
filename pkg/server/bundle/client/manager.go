@@ -276,8 +276,12 @@ func (m *Manager) runUpdater(ctx context.Context, trustDomain spiffeid.TrustDoma
 	defer timer.Stop()
 
 	log := m.log.WithField("trust_domain", trustDomain.Name())
+	lastRefresh := m.clock.Now()
 	for {
-		nextRefresh := m.runUpdateOnce(ctx, log, trustDomain, updater)
+		nextRefresh, refreshed := m.runUpdateOnce(ctx, log, trustDomain, updater, lastRefresh)
+		if refreshed {
+			lastRefresh = m.clock.Now()
+		}
 
 		log.WithFields(logrus.Fields{
 			"at": m.clock.Now().Add(nextRefresh).UTC().Format(time.RFC3339),
@@ -297,7 +301,11 @@ func (m *Manager) runUpdater(ctx context.Context, trustDomain spiffeid.TrustDoma
 	}
 }
 
-func (m *Manager) runUpdateOnce(ctx context.Context, log *logrus.Entry, trustDomain spiffeid.TrustDomain, updater BundleUpdater) time.Duration {
+// runUpdateOnce polls the bundle endpoint once. It returns when to poll next
+// and whether the update succeeded. lastRefresh is when the last update
+// succeeded (or when polling started), and is used to tell a passing failure
+// from one that has kept the bundle from being refreshed for too long.
+func (m *Manager) runUpdateOnce(ctx context.Context, log *logrus.Entry, trustDomain spiffeid.TrustDomain, updater BundleUpdater, lastRefresh time.Time) (time.Duration, bool) {
 	log.Debug("Polling for bundle update")
 
 	counter := telemetry_server.StartBundleManagerFetchFederatedBundleCall(m.metrics)
@@ -308,18 +316,28 @@ func (m *Manager) runUpdateOnce(ctx context.Context, log *logrus.Entry, trustDom
 	var localBundle, endpointBundle *spiffebundle.Bundle
 	localBundle, endpointBundle, err = updater.UpdateBundle(ctx)
 	if err != nil {
-		log.WithError(err).Error("Error updating bundle")
+		errLog := log.WithError(err)
+		if m.refreshOverdue(localBundle, lastRefresh) {
+			errLog = errLog.WithFields(logrus.Fields{
+				telemetry.Alert:          true,
+				telemetry.AlertType:      telemetry.FederationAlertType,
+				telemetry.AlertCondition: telemetry.BundleRefreshOverdueAlertCondition,
+				telemetry.LastRefresh:    lastRefresh.UTC().Format(time.RFC3339),
+			})
+		}
+		errLog.Error("Error updating bundle")
 	}
+	refreshed := err == nil
 
 	if endpointBundle != nil {
 		telemetry_server.IncrBundleManagerUpdateFederatedBundleCounter(m.metrics, trustDomain.Name())
 		log.Info("Bundle refreshed")
 
-		return calculateNextUpdate(endpointBundle)
+		return calculateNextUpdate(endpointBundle), refreshed
 	}
 
 	if localBundle != nil {
-		return calculateNextUpdate(localBundle)
+		return calculateNextUpdate(localBundle), refreshed
 	}
 
 	// We have no bundle to use to calculate the refresh hint. Since
@@ -328,7 +346,18 @@ func (m *Manager) runUpdateOnce(ctx context.Context, log *logrus.Entry, trustDom
 	// refresh period determines how fast we'll respond to the local
 	// bundle being bootstrapped.
 	// TODO: reevaluate once we support web auth
-	return bundleutil.MinimumRefreshHint
+	return bundleutil.MinimumRefreshHint, refreshed
+}
+
+// refreshOverdue reports whether the bundle has gone without a successful
+// refresh for a whole refresh hint, that is attemptsPerRefreshHint polls in a
+// row have failed. Without a local bundle the default refresh interval is used.
+func (m *Manager) refreshOverdue(localBundle *spiffebundle.Bundle, lastRefresh time.Time) bool {
+	threshold := defaultRefreshInterval
+	if localBundle != nil {
+		threshold = calculateNextUpdate(localBundle) * attemptsPerRefreshHint
+	}
+	return m.clock.Now().Sub(lastRefresh) >= threshold
 }
 
 func (m *Manager) notifyConfigRefreshed(ctx context.Context, nextRefresh time.Duration) {

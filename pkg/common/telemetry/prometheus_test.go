@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -36,6 +37,61 @@ func TestNewPrometheusRunner(t *testing.T) {
 	pr, err = newTestPrometheusRunner(config)
 	require.NoError(t, err)
 	assert.NotNil(t, pr)
+}
+
+func TestPrometheusListenAddress(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		host         string
+		expectedAddr string
+	}{
+		{
+			name:         "default host",
+			expectedAddr: "localhost:9988",
+		},
+		{
+			name:         "hostname",
+			host:         "metrics.example.org",
+			expectedAddr: "metrics.example.org:9988",
+		},
+		{
+			name:         "IPv4 address",
+			host:         "0.0.0.0",
+			expectedAddr: "0.0.0.0:9988",
+		},
+		{
+			name:         "IPv6 unspecified address",
+			host:         "::",
+			expectedAddr: "[::]:9988",
+		},
+		{
+			name:         "IPv6 loopback address",
+			host:         "::1",
+			expectedAddr: "[::1]:9988",
+		},
+		{
+			name:         "bracketed IPv6 address",
+			host:         "[::1]",
+			expectedAddr: "[::1]:9988",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := testPrometheusConfig()
+			config.FileConfig.Prometheus.Host = tt.host
+			config.FileConfig.Prometheus.Port = 9988
+
+			runner, err := newTestPrometheusRunner(config)
+			require.NoError(t, err)
+
+			addr := runner.(*prometheusRunner).server.Addr
+			require.Equal(t, tt.expectedAddr, addr)
+
+			// The address must be one the listener can split back into a
+			// host and a port.
+			_, _, err = net.SplitHostPort(addr)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestIsConfigured(t *testing.T) {

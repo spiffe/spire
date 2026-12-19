@@ -135,6 +135,17 @@ func TestNewServer(t *testing.T) {
 				require.False(t, s.certChecker.IsHostAuthority(pubkey3, ""))
 			},
 		},
+		{
+			desc:         "success cert authorities path with comments and blank lines",
+			configString: `cert_authorities_path = "./testdata/commented_ssh_cert_authorities.pub"`,
+			trustDomain:  "foo.test",
+			requireServer: func(t *testing.T, s *Server) {
+				require.NotNil(t, s)
+				require.True(t, s.certChecker.IsHostAuthority(requireParsePubkey(t, testCertAuthority), ""))
+				require.True(t, s.certChecker.IsHostAuthority(requireParsePubkey(t, testCertAuthority2), ""))
+				require.False(t, s.certChecker.IsHostAuthority(requireParsePubkey(t, testCertAuthority3), ""))
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -186,6 +197,27 @@ func TestPubkeysFromPath(t *testing.T) {
 				"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEAWPAsKJ/qMYUIBeH7BLMRCE/bkUvMHX+7OZhANk45S",
 				"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItL+PtmvrTxqrUt3GtgoQEoIFzNb4xpVwtOXa5WLCOQ",
 			},
+		},
+		{
+			desc:       "comments and blank lines are skipped",
+			pubkeyPath: "./testdata/commented_ssh_cert_authorities.pub",
+			expectPubkeys: []string{
+				"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEAWPAsKJ/qMYUIBeH7BLMRCE/bkUvMHX+7OZhANk45S",
+				"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItL+PtmvrTxqrUt3GtgoQEoIFzNb4xpVwtOXa5WLCOQ",
+			},
+		},
+		{
+			desc:       "CRLF line endings",
+			pubkeyPath: "./testdata/crlf_ssh_cert_authorities.pub",
+			expectPubkeys: []string{
+				"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEAWPAsKJ/qMYUIBeH7BLMRCE/bkUvMHX+7OZhANk45S",
+				"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItL+PtmvrTxqrUt3GtgoQEoIFzNb4xpVwtOXa5WLCOQ",
+			},
+		},
+		{
+			desc:       "only comments",
+			pubkeyPath: "./testdata/comments_only_ssh_cert_authority.pub",
+			expectErr:  "no data found in file: \"./testdata/comments_only_ssh_cert_authority.pub\"",
 		},
 	}
 

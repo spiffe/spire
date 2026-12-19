@@ -35,6 +35,9 @@ type Config struct {
 	// DisableWorkloadAPI disables serving the SPIFFE Workload API.
 	DisableWorkloadAPI bool
 
+	// AllowPIDFDUIDGIDMismatch skips the owner check for workload peers tracked by a Linux pidfd.
+	AllowPIDFDUIDGIDMismatch bool
+
 	// DisableSDSAPI disables serving the Envoy SDS API.
 	DisableSDSAPI bool
 

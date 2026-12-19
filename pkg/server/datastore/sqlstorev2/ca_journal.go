@@ -3,7 +3,9 @@ package sqlstorev2
 import (
 	"context"
 	"errors"
+	"strconv"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/server/datastore"
@@ -52,7 +54,7 @@ func (ds *Plugin) SetCAJournal(ctx context.Context, caJournal *datastore.CAJourn
 	}
 
 	if err = ds.withReadModifyWriteTx(ctx, func(tx *gorm.DB) (err error) {
-		if caJournal.ID == 0 {
+		if caJournal.JournalID == "" {
 			caj, err = createCAJournal(tx, caJournal)
 			return err
 		}
@@ -96,11 +98,11 @@ checkAuthorities:
 				continue checkAuthorities
 			}
 		}
-		if err := deleteCAJournal(tx, model.ID); err != nil {
+		if err := deleteCAJournal(tx, model); err != nil {
 			return status.Errorf(codes.Internal, "failed to delete CA journal: %v", err)
 		}
 		ds.log.WithFields(logrus.Fields{
-			telemetry.CAJournalID: model.ID,
+			telemetry.CAJournalID: journalIDFromModel(model),
 		}).Info("Pruned stale CA journal record")
 	}
 
@@ -109,25 +111,79 @@ checkAuthorities:
 
 func modelToCAJournal(model CAJournal) *datastore.CAJournal {
 	return &datastore.CAJournal{
-		ID:                    model.ID,
+		JournalID:             journalIDFromModel(model),
 		Data:                  model.Data,
 		ActiveX509AuthorityID: model.ActiveX509AuthorityID,
 	}
 }
 
-// createCAJournal omits journal_id, which databases at schema versions before
-// 26 do not have.
 func createCAJournal(tx *gorm.DB, caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+	// A server running a previous release can create a record without a journal
+	// ID. Adopt that record instead of creating a duplicate for the same X509
+	// authority during a rolling upgrade.
+	if caJournal.ActiveX509AuthorityID != "" {
+		var model CAJournal
+		err := tx.Where("active_x509_authority_id = ?", caJournal.ActiveX509AuthorityID).Take(&model).Error
+		switch {
+		case err == nil:
+			return adoptCAJournal(tx, model, caJournal)
+		case !errors.Is(err, gorm.ErrRecordNotFound):
+			return nil, sqlcommon.NewWrappedSQLError(err)
+		}
+	}
+
+	journalID, err := newCAJournalID()
+	if err != nil {
+		return nil, err
+	}
+
 	model := CAJournal{
+		JournalID:             &journalID,
 		Data:                  caJournal.Data,
 		ActiveX509AuthorityID: caJournal.ActiveX509AuthorityID,
 	}
 
-	if err := tx.Omit("journal_id").Create(&model).Error; err != nil {
+	if err := tx.Create(&model).Error; err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
 	return modelToCAJournal(model), nil
+}
+
+// adoptCAJournal updates an existing record, assigning the string form of its
+// SQL primary key when it predates journal IDs.
+func adoptCAJournal(tx *gorm.DB, model CAJournal, caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+	journalID := journalIDFromModel(model)
+	model.JournalID = &journalID
+	model.Data = caJournal.Data
+
+	if err := tx.Model(&model).Select("journal_id", "data").Updates(&model).Error; err != nil {
+		return nil, sqlcommon.NewWrappedSQLError(err)
+	}
+
+	return modelToCAJournal(model), nil
+}
+
+func newCAJournalID() (string, error) {
+	u, err := uuid.NewV4()
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "failed to generate CA journal ID: %v", err)
+	}
+	return u.String(), nil
+}
+
+// journalIDFromModel returns the journal ID of the record. Records created by
+// servers older than v1.17.0 have no journal ID; theirs is the string form of
+// the SQL primary key.
+func journalIDFromModel(model CAJournal) string {
+	if model.JournalID != nil && *model.JournalID != "" {
+		return *model.JournalID
+	}
+	return legacyCAJournalID(model.ID)
+}
+
+func legacyCAJournalID(id uint) string {
+	return strconv.FormatUint(uint64(id), 10)
 }
 
 func fetchCAJournal(tx *gorm.DB, activeX509AuthorityID string) (*datastore.CAJournal, error) {
@@ -155,23 +211,43 @@ func listCAJournalsForTesting(tx *gorm.DB) (caJournals []*datastore.CAJournal, e
 	return caJournals, nil
 }
 
-// updateCAJournal writes only the columns SetCAJournal owns, leaving
-// journal_id untouched since databases at schema versions before 26 do not
-// have it.
 func updateCAJournal(tx *gorm.DB, caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
-	var model CAJournal
-	if err := tx.Where("id = ?", caJournal.ID).Take(&model).Error; err != nil {
+	model, err := findCAJournalByJournalID(tx, caJournal.JournalID)
+	if err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
+	// Persist the fallback identifier if this record was created by an older
+	// server.
+	journalID := caJournal.JournalID
+	model.JournalID = &journalID
 	model.ActiveX509AuthorityID = caJournal.ActiveX509AuthorityID
 	model.Data = caJournal.Data
 
-	if err := tx.Model(&model).Select("active_x509_authority_id", "data").Updates(&model).Error; err != nil {
+	if err := tx.Model(&model).Select("journal_id", "active_x509_authority_id", "data").Updates(&model).Error; err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
 	return modelToCAJournal(model), nil
+}
+
+func findCAJournalByJournalID(tx *gorm.DB, journalID string) (CAJournal, error) {
+	var model CAJournal
+	err := tx.Where("journal_id = ?", journalID).Take(&model).Error
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return model, err
+	}
+
+	// Records created by older servers have no journal ID. Their journal ID is
+	// the string form of the SQL primary key.
+	legacyID, parseErr := strconv.ParseUint(journalID, 10, strconv.IntSize)
+	if parseErr != nil {
+		return CAJournal{}, err
+	}
+
+	model = CAJournal{}
+	err = tx.Where("id = ? AND (journal_id IS NULL OR journal_id = '')", uint(legacyID)).Take(&model).Error
+	return model, err
 }
 
 func validateCAJournal(caJournal *datastore.CAJournal) error {
@@ -182,12 +258,8 @@ func validateCAJournal(caJournal *datastore.CAJournal) error {
 	return nil
 }
 
-func deleteCAJournal(tx *gorm.DB, caJournalID uint) error {
-	model := new(CAJournal)
-	if err := tx.Where("id = ?", caJournalID).Take(model).Error; err != nil {
-		return sqlcommon.NewWrappedSQLError(err)
-	}
-	if err := tx.Delete(model).Error; err != nil {
+func deleteCAJournal(tx *gorm.DB, model CAJournal) error {
+	if err := tx.Delete(&model).Error; err != nil {
 		return sqlcommon.NewWrappedSQLError(err)
 	}
 	return nil

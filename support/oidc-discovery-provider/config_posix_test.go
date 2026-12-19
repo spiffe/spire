@@ -334,6 +334,27 @@ func parseConfigCasesOS() []parseConfigCase {
 			},
 		},
 		{
+			name: "with SPIFFE bundle endpoint enabled",
+			in: `
+				domains = ["domain.test"]
+				insecure_addr = ":8080"
+				server_api {
+					address = "unix:///some/socket/path"
+				}
+				enable_spiffe_bundle_endpoint = true
+			`,
+			out: &Config{
+				LogLevel:     defaultLogLevel,
+				Domains:      []string{"domain.test"},
+				InsecureAddr: ":8080",
+				ServerAPI: &ServerAPIConfig{
+					Address:      "unix:///some/socket/path",
+					PollInterval: defaultPollInterval,
+				},
+				EnableSPIFFEBundleEndpoint: true,
+			},
+		},
+		{
 			name: "with listen_socket_path",
 			in: `
 				domains = ["domain.test"]
