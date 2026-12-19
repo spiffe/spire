@@ -187,3 +187,11 @@ If you need more control over the identifier that's used for the server, the
 `key_identifier_value` setting can be used to specify a
 static identifier for the server instance. This setting is appropriate in situations
 where a key identifier file can't be persisted.
+
+### ML-DSA keys
+
+The plugin supports the `ml-dsa-44`, `ml-dsa-65`, and `ml-dsa-87` key types
+(FIPS 204) when backed by a Transit secrets engine that supports those key types
+(such as OpenBao 2.7+). Pure ML-DSA signing is used (`prehashed=false` against
+`POST /<transit_engine_path>/sign/<name>`), and both PEM-encoded PKIX and raw
+base64 public key representations returned by the Transit engine are accepted.

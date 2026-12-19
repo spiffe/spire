@@ -3,9 +3,17 @@ package hashicorpvault
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/mldsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"text/template"
 	"time"
@@ -1015,6 +1023,39 @@ func TestAlgosForKMS(t *testing.T) {
 			wantSigAlgo:  vault.TransitSignatureAlgorithmPSS,
 		},
 		{
+			name:         "ML-DSA-44 uses no hash algorithm and no signature algorithm",
+			keyType:      keymanagerv1.KeyType_ML_DSA_44,
+			signerOpts:   hashAlgo(keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM),
+			wantHashAlgo: vault.TransitHashAlgorithmNone,
+			wantSigAlgo:  vault.TransitSignatureAlgorithmNone,
+		},
+		{
+			name:         "ML-DSA-65 uses no hash algorithm and no signature algorithm",
+			keyType:      keymanagerv1.KeyType_ML_DSA_65,
+			signerOpts:   hashAlgo(keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM),
+			wantHashAlgo: vault.TransitHashAlgorithmNone,
+			wantSigAlgo:  vault.TransitSignatureAlgorithmNone,
+		},
+		{
+			name:         "ML-DSA-87 uses no hash algorithm and no signature algorithm",
+			keyType:      keymanagerv1.KeyType_ML_DSA_87,
+			signerOpts:   hashAlgo(keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM),
+			wantHashAlgo: vault.TransitHashAlgorithmNone,
+			wantSigAlgo:  vault.TransitSignatureAlgorithmNone,
+		},
+		{
+			name:         "ML-DSA rejects non-zero hash algorithm",
+			keyType:      keymanagerv1.KeyType_ML_DSA_65,
+			signerOpts:   hashAlgo(keymanagerv1.HashAlgorithm_SHA256),
+			expectErrMsg: "ML-DSA keys sign the full message; hash algorithm must not be set",
+		},
+		{
+			name:         "ML-DSA rejects PSS options",
+			keyType:      keymanagerv1.KeyType_ML_DSA_65,
+			signerOpts:   pssOpts(keymanagerv1.HashAlgorithm_SHA256),
+			expectErrMsg: "ML-DSA keys do not support PSS options",
+		},
+		{
 			name:         "unspecified hash algorithm returns error",
 			keyType:      keymanagerv1.KeyType_EC_P256,
 			signerOpts:   hashAlgo(keymanagerv1.HashAlgorithm_UNSPECIFIED_HASH_ALGORITHM),
@@ -1042,6 +1083,215 @@ func TestAlgosForKMS(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.wantHashAlgo, hashAlgo)
 			require.Equal(t, tt.wantSigAlgo, sigAlgo)
+		})
+	}
+}
+
+func TestMLDSAGenerateAndSign(t *testing.T) {
+	type storedKey struct {
+		keyType string
+		priv    *mldsa.PrivateKey
+	}
+
+	for _, tt := range []struct {
+		name            string
+		keyType         keymanager.KeyType
+		wantTransitType string
+		wantParams      mldsa.Parameters
+		rawPublicKey    bool
+	}{
+		{
+			name:            "ML-DSA-44 with raw base64 public key (OpenBao Transit)",
+			keyType:         keymanager.MLDSA44,
+			wantTransitType: "mldsa-44",
+			wantParams:      mldsa.MLDSA44(),
+			rawPublicKey:    true,
+		},
+		{
+			name:            "ML-DSA-65 with raw base64 public key (OpenBao Transit)",
+			keyType:         keymanager.MLDSA65,
+			wantTransitType: "mldsa-65",
+			wantParams:      mldsa.MLDSA65(),
+			rawPublicKey:    true,
+		},
+		{
+			name:            "ML-DSA-87 with PEM PKIX public key",
+			keyType:         keymanager.MLDSA87,
+			wantTransitType: "mldsa-87",
+			wantParams:      mldsa.MLDSA87(),
+			rawPublicKey:    false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				keys           = make(map[string]storedKey)
+				capturedSign   map[string]any
+				capturedPath   string
+				createdKeyType string
+			)
+
+			fakeServer := setupSuccessFakeVaultServer("transit")
+			fakeServer.GetKeysResponse = []byte(`{"data":{"keys":[]}}`)
+
+			fakeServer.CreateKeyReqHandler = func(int, []byte) func(http.ResponseWriter, *http.Request) {
+				return func(w http.ResponseWriter, r *http.Request) {
+					var reqBody map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					reqType, _ := reqBody["type"].(string)
+					var params mldsa.Parameters
+					switch reqType {
+					case "mldsa-44":
+						params = mldsa.MLDSA44()
+					case "mldsa-65":
+						params = mldsa.MLDSA65()
+					case "mldsa-87":
+						params = mldsa.MLDSA87()
+					default:
+						http.Error(w, "unsupported key type: "+reqType, http.StatusBadRequest)
+						return
+					}
+					sk, err := mldsa.GenerateKey(params)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					id := r.PathValue("id")
+					mu.Lock()
+					createdKeyType = reqType
+					keys[id] = storedKey{keyType: reqType, priv: sk}
+					mu.Unlock()
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}
+
+			fakeServer.GetKeyReqHandler = func(int, []byte) func(http.ResponseWriter, *http.Request) {
+				return func(w http.ResponseWriter, r *http.Request) {
+					id := r.PathValue("id")
+					mu.Lock()
+					sk, ok := keys[id]
+					mu.Unlock()
+					if !ok {
+						http.Error(w, "not found", http.StatusNotFound)
+						return
+					}
+
+					var pubStr string
+					if tt.rawPublicKey {
+						pubStr = base64.StdEncoding.EncodeToString(sk.priv.PublicKey().Bytes())
+					} else {
+						der, err := x509.MarshalPKIXPublicKey(sk.priv.PublicKey())
+						if err != nil {
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+							return
+						}
+						pubStr = string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+					}
+
+					resp := map[string]any{
+						"data": map[string]any{
+							"name":           id,
+							"type":           sk.keyType,
+							"latest_version": 1,
+							"keys": map[string]any{
+								"1": map[string]any{
+									"creation_time": "2026-12-16T00:00:00Z",
+									"public_key":    pubStr,
+								},
+							},
+						},
+					}
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(resp)
+				}
+			}
+
+			fakeServer.SignDataReqHandler = func(int, []byte) func(http.ResponseWriter, *http.Request) {
+				return func(w http.ResponseWriter, r *http.Request) {
+					id := r.PathValue("id")
+					var reqBody map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					inputB64, _ := reqBody["input"].(string)
+					msg, err := base64.StdEncoding.DecodeString(inputB64)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+
+					mu.Lock()
+					sk, ok := keys[id]
+					capturedSign = reqBody
+					capturedPath = r.URL.Path
+					mu.Unlock()
+					if !ok {
+						http.Error(w, "not found", http.StatusNotFound)
+						return
+					}
+
+					sig, err := sk.priv.Sign(nil, msg, crypto.Hash(0))
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					resp := map[string]any{
+						"data": map[string]any{
+							"signature": "vault:v1:" + base64.StdEncoding.EncodeToString(sig),
+						},
+					}
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(resp)
+				}
+			}
+
+			s, addr, err := fakeServer.NewTLSServer()
+			require.NoError(t, err)
+			s.Start()
+			defer s.Close()
+
+			p := New()
+			v1 := new(keymanager.V1)
+			plugintest.Load(t, builtin(p), v1,
+				plugintest.Configure(getTestConfigureRequest(t, fmt.Sprintf("https://%v/", addr), createKeyIdentifierFile(t), testTokenAuthConfigTpl)),
+				plugintest.CoreConfig(catalog.CoreConfig{
+					TrustDomain: spiffeid.RequireTrustDomainFromString("example.org"),
+				}),
+			)
+
+			ctx := context.Background()
+			key, err := v1.GenerateKey(ctx, "x509-CA-A", tt.keyType)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantTransitType, createdKeyType)
+
+			pub, ok := key.Public().(*mldsa.PublicKey)
+			require.True(t, ok, "expected *mldsa.PublicKey, got %T", key.Public())
+			require.Equal(t, tt.wantParams, pub.Parameters())
+
+			gotKey, err := v1.GetKey(ctx, "x509-CA-A")
+			require.NoError(t, err)
+			require.True(t, pub.Equal(gotKey.Public()))
+
+			msg := []byte("spiffe-x509-svid-tbs-payload")
+			for _, opts := range []crypto.SignerOpts{crypto.Hash(0), &mldsa.Options{}} {
+				sig, err := key.Sign(nil, msg, opts)
+				require.NoError(t, err)
+				require.NoError(t, mldsa.Verify(pub, msg, sig, nil))
+
+				mu.Lock()
+				require.Equal(t, false, capturedSign["prehashed"])
+				_, hasMarshaling := capturedSign["marshaling_algorithm"]
+				require.False(t, hasMarshaling)
+				_, hasSigAlgo := capturedSign["signature_algorithm"]
+				require.False(t, hasSigAlgo)
+				require.Contains(t, capturedPath, "/v1/transit/sign/")
+				require.NotContains(t, capturedPath, "/sha2-")
+				mu.Unlock()
+			}
 		})
 	}
 }

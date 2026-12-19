@@ -1,6 +1,9 @@
 package hashicorpvault
 
 import (
+	"crypto/mldsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"strings"
 	"time"
@@ -34,11 +37,6 @@ func getKeyEntry(ve *vault.KeyEntry, serverID string) (*keyEntry, bool, error) {
 		return nil, false, status.Errorf(codes.Internal, "expected public key data type %T but got %T", pkStr, pk)
 	}
 
-	pemBlock, _ := pem.Decode([]byte(pkStr))
-	if pemBlock == nil || pemBlock.Type != "PUBLIC KEY" {
-		return nil, false, status.Error(codes.Internal, "unable to decode PEM key")
-	}
-
 	var keyType keymanagerv1.KeyType
 	switch ve.KeyType {
 	case "ecdsa-p256":
@@ -49,8 +47,19 @@ func getKeyEntry(ve *vault.KeyEntry, serverID string) (*keyEntry, bool, error) {
 		keyType = keymanagerv1.KeyType_RSA_2048
 	case "rsa-4096":
 		keyType = keymanagerv1.KeyType_RSA_4096
+	case "mldsa-44":
+		keyType = keymanagerv1.KeyType_ML_DSA_44
+	case "mldsa-65":
+		keyType = keymanagerv1.KeyType_ML_DSA_65
+	case "mldsa-87":
+		keyType = keymanagerv1.KeyType_ML_DSA_87
 	default:
 		return nil, false, status.Errorf(codes.Internal, "unsupported key type: %v", ve.KeyType)
+	}
+
+	pkixData, err := decodePublicKeyPKIX(pkStr, keyType)
+	if err != nil {
+		return nil, false, err
 	}
 
 	return &keyEntry{
@@ -58,10 +67,52 @@ func getKeyEntry(ve *vault.KeyEntry, serverID string) (*keyEntry, bool, error) {
 		PublicKey: &keymanagerv1.PublicKey{
 			Id:          spireKeyID,
 			Type:        keyType,
-			PkixData:    pemBlock.Bytes,
-			Fingerprint: makeFingerprint(pemBlock.Bytes),
+			PkixData:    pkixData,
+			Fingerprint: makeFingerprint(pkixData),
 		},
 	}, true, nil
+}
+
+func decodePublicKeyPKIX(pkStr string, keyType keymanagerv1.KeyType) ([]byte, error) {
+	if pemBlock, _ := pem.Decode([]byte(pkStr)); pemBlock != nil {
+		if pemBlock.Type != "PUBLIC KEY" {
+			return nil, status.Error(codes.Internal, "unable to decode PEM key")
+		}
+		return pemBlock.Bytes, nil
+	}
+
+	if !isMLDSA(keyType) {
+		return nil, status.Error(codes.Internal, "unable to decode PEM key")
+	}
+
+	// OpenBao / Vault Transit may return ML-DSA public keys as raw base64 bytes
+	// rather than PEM-encoded SubjectPublicKeyInfo.
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pkStr))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "unable to decode ML-DSA public key: %v", err)
+	}
+
+	var params mldsa.Parameters
+	switch keyType {
+	case keymanagerv1.KeyType_ML_DSA_44:
+		params = mldsa.MLDSA44()
+	case keymanagerv1.KeyType_ML_DSA_65:
+		params = mldsa.MLDSA65()
+	case keymanagerv1.KeyType_ML_DSA_87:
+		params = mldsa.MLDSA87()
+	}
+
+	pub, err := mldsa.NewPublicKey(params, raw)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "unable to parse raw ML-DSA public key: %v", err)
+	}
+
+	pkixData, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "unable to marshal ML-DSA public key: %v", err)
+	}
+
+	return pkixData, nil
 }
 
 // parseKeyCreationTime extracts and parses the creation_time field from Vault key data.
