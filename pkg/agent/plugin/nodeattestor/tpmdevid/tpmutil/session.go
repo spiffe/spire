@@ -109,7 +109,7 @@ func NewSession(scfg *SessionConfig) (*Session, error) {
 	// Create Attestation Key
 	akPassword, err := newRandomPassword()
 	if err != nil {
-		return nil, fmt.Errorf("cannot generate random password for attesation key: %w", err)
+		return nil, fmt.Errorf("cannot generate random password for attestation key: %w", err)
 	}
 	akPriv, akPub, akSRKTemplate, err := tpm.createAttestationKey(srkPassword, akPassword)
 	if err != nil {
