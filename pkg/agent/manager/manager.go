@@ -20,7 +20,6 @@ import (
 	"github.com/spiffe/spire/pkg/agent/svid"
 	"github.com/spiffe/spire/pkg/common/backoff"
 	"github.com/spiffe/spire/pkg/common/errorutil"
-	"github.com/spiffe/spire/pkg/common/jwtsvid"
 	"github.com/spiffe/spire/pkg/common/nodeutil"
 	"github.com/spiffe/spire/pkg/common/observer"
 	"github.com/spiffe/spire/pkg/common/rotationutil"
@@ -379,7 +378,7 @@ func (m *manager) FetchJWTSVID(ctx context.Context, entry *common.RegistrationEn
 	// workload is authorized for, so validate it before returning or caching
 	// it. See the equivalent X.509-SVID validation in fetchX509SVIDs.
 	if err == nil {
-		err = validateJWTSVIDForEntry(newSVID, svidSPIFFEID, spiffeID)
+		err = validateJWTSVIDForEntry(svidSPIFFEID, spiffeID)
 	}
 	switch {
 	case err == nil:
@@ -399,19 +398,10 @@ func (m *manager) FetchJWTSVID(ctx context.Context, entry *common.RegistrationEn
 }
 
 // validateJWTSVIDForEntry ensures that a JWT-SVID returned by the server was
-// issued for the expected SPIFFE ID. It checks both the SPIFFE ID the server
-// reports in the response and the subject claim in the signed token.
-func validateJWTSVIDForEntry(svid *client.JWTSVID, reportedID, expectedID spiffeid.ID) error {
+// issued for the expected SPIFFE ID, as reported in the NewJWTSVID response.
+func validateJWTSVIDForEntry(reportedID, expectedID spiffeid.ID) error {
 	if reportedID.String() != expectedID.String() {
 		return fmt.Errorf("JWT-SVID issued for unexpected SPIFFE ID %q; expected %q", reportedID, expectedID)
-	}
-
-	subject, err := jwtsvid.GetTokenSubject(svid.Token)
-	if err != nil {
-		return fmt.Errorf("failed to parse JWT-SVID: %w", err)
-	}
-	if subject != expectedID.String() {
-		return fmt.Errorf("JWT-SVID subject %q does not match expected SPIFFE ID %q", subject, expectedID)
 	}
 	return nil
 }

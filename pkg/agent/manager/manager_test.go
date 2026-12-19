@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/mldsa"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -18,8 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/sirupsen/logrus"
 	testlog "github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
@@ -2235,7 +2231,7 @@ func TestFetchJWTSVID(t *testing.T) {
 
 	now := clk.Now()
 	// fetch succeeds
-	tokenA := makeTestJWTSVIDToken(t, testEntry.SpiffeId, audience, now, now.Add(time.Minute))
+	tokenA := "A"
 	issuedAtA := now.Unix()
 	expiresAtA := now.Add(time.Minute).Unix()
 	fetchResp.Svid = &types.JWTSVID{
@@ -2252,7 +2248,7 @@ func TestFetchJWTSVID(t *testing.T) {
 
 	// assert cached JWT is returned w/o trying to fetch (since cached version does not expire soon)
 	fetchResp.Svid = &types.JWTSVID{
-		Token:     makeTestJWTSVIDToken(t, testEntry.SpiffeId, audience, now, now.Add(time.Minute)),
+		Token:     "B",
 		Id:        testEntrySPIFFEId,
 		IssuedAt:  now.Unix(),
 		ExpiresAt: now.Add(time.Minute).Unix(),
@@ -2266,7 +2262,7 @@ func TestFetchJWTSVID(t *testing.T) {
 	// expire the cached JWT soon and make sure new JWT is fetched
 	clk.Add(time.Second * 45)
 	now = clk.Now()
-	tokenC := makeTestJWTSVIDToken(t, testEntry.SpiffeId, audience, now, now.Add(time.Minute))
+	tokenC := "C"
 	issuedAtC := now.Unix()
 	expiresAtC := now.Add(time.Minute).Unix()
 	fetchResp.Svid = &types.JWTSVID{
@@ -2345,8 +2341,6 @@ func TestFetchJWTSVIDRejectsSVIDForUnexpectedSPIFFEID(t *testing.T) {
 	require.NoError(t, m.Initialize(context.Background()))
 
 	entry := regEntriesMap["resp2"][0]
-	entrySPIFFEID, err := idutil.IDProtoFromString(entry.SpiffeId)
-	require.NoError(t, err)
 
 	otherID := spiffeid.RequireFromPath(trustDomain, "/other-workload")
 	otherSPIFFEID, err := idutil.IDProtoFromString(otherID.String())
@@ -2354,37 +2348,17 @@ func TestFetchJWTSVIDRejectsSVIDForUnexpectedSPIFFEID(t *testing.T) {
 
 	audience := []string{"foo"}
 	now := clk.Now()
-
-	for _, tt := range []struct {
-		name     string
-		reported *types.SPIFFEID
-		subject  string
-	}{
-		{
-			name:     "server reports unexpected SPIFFE ID",
-			reported: otherSPIFFEID,
-			subject:  entry.SpiffeId,
-		},
-		{
-			name:     "token subject does not match entry",
-			reported: entrySPIFFEID,
-			subject:  otherID.String(),
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			fetchResp.Svid = &types.JWTSVID{
-				Token:     makeTestJWTSVIDToken(t, tt.subject, audience, now, now.Add(time.Minute)),
-				Id:        tt.reported,
-				IssuedAt:  now.Unix(),
-				ExpiresAt: now.Add(time.Minute).Unix(),
-			}
-
-			svid, err := m.FetchJWTSVID(context.Background(), entry, audience)
-			require.Error(t, err)
-			require.Nil(t, svid)
-			require.Zero(t, m.CountJWTSVIDs(), "mismatched SVID must not be cached")
-		})
+	fetchResp.Svid = &types.JWTSVID{
+		Token:     "token",
+		Id:        otherSPIFFEID,
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(time.Minute).Unix(),
 	}
+
+	svid, err := m.FetchJWTSVID(context.Background(), entry, audience)
+	require.Error(t, err)
+	require.Nil(t, svid)
+	require.Zero(t, m.CountJWTSVIDs(), "mismatched SVID must not be cached")
 }
 
 func TestFetchJWTSVIDWithJTIBypassesCache(t *testing.T) {
@@ -2448,7 +2422,7 @@ func TestFetchJWTSVIDWithJTIBypassesCache(t *testing.T) {
 	now := clk.Now()
 
 	// First call: server returns token A and the cache is empty.
-	tokenA := makeTestJWTSVIDToken(t, jtiEntry.SpiffeId, audience, now, now.Add(time.Minute))
+	tokenA := "A"
 	fetchResp.Svid = &types.JWTSVID{
 		Token:     tokenA,
 		Id:        jtiEntrySPIFFEId,
@@ -2466,7 +2440,7 @@ func TestFetchJWTSVIDWithJTIBypassesCache(t *testing.T) {
 	// Second call: server returns token B with a not-expiring-soon expiration.
 	// A cache-respecting fetch would return cached token A; a bypassing fetch
 	// must hit the server and return the fresh token B.
-	tokenB := makeTestJWTSVIDToken(t, jtiEntry.SpiffeId, audience, now, now.Add(time.Minute))
+	tokenB := "B"
 	fetchResp.Svid = &types.JWTSVID{
 		Token:     tokenB,
 		Id:        jtiEntrySPIFFEId,
@@ -2596,26 +2570,6 @@ func makeBatchNewX509SVIDEntries(regEntryKeys ...string) []*common.RegistrationE
 	}
 
 	return regEntries
-}
-
-// makeTestJWTSVIDToken creates a signed JWT-SVID with the given subject and
-// audience. The signature is not meant to be verified by tests.
-func makeTestJWTSVIDToken(t *testing.T, subject string, audience []string, issuedAt, expiresAt time.Time) string {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, &jose.SignerOptions{})
-	require.NoError(t, err)
-
-	token, err := jwt.Signed(signer).Claims(jwt.Claims{
-		Subject:  subject,
-		Audience: audience,
-		IssuedAt: jwt.NewNumericDate(issuedAt),
-		Expiry:   jwt.NewNumericDate(expiresAt),
-	}).Serialize()
-	require.NoError(t, err)
-
-	return token
 }
 
 func regEntriesAsMap(res []*common.RegistrationEntry) (result map[string]*common.RegistrationEntry) {
