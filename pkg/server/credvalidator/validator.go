@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/idutil"
@@ -18,12 +19,18 @@ import (
 type Config struct {
 	Clock       clock.Clock
 	TrustDomain spiffeid.TrustDomain
+
+	// AllowedSignatureAlgorithms is the set of signature algorithms accepted
+	// when parsing JWT-SVIDs and WIT-SVIDs for validation. If empty, all
+	// signature algorithms supported by SPIRE are accepted.
+	AllowedSignatureAlgorithms []jose.SignatureAlgorithm
 }
 
 type Validator struct {
-	clock    clock.Clock
-	x509CAID spiffeid.ID
-	serverID spiffeid.ID
+	clock                      clock.Clock
+	x509CAID                   spiffeid.ID
+	serverID                   spiffeid.ID
+	allowedSignatureAlgorithms []jose.SignatureAlgorithm
 }
 
 func New(config Config) (*Validator, error) {
@@ -39,9 +46,10 @@ func New(config Config) (*Validator, error) {
 		return nil, err
 	}
 	return &Validator{
-		clock:    config.Clock,
-		x509CAID: config.TrustDomain.ID(),
-		serverID: serverID,
+		clock:                      config.Clock,
+		x509CAID:                   config.TrustDomain.ID(),
+		serverID:                   serverID,
+		allowedSignatureAlgorithms: jwtsvid.SignatureAlgorithmsOrDefault(config.AllowedSignatureAlgorithms),
 	}, nil
 }
 
@@ -111,7 +119,7 @@ func (v *Validator) ValidateX509SVID(svid *x509.Certificate, id spiffeid.ID) err
 }
 
 func (v *Validator) ValidateWorkloadJWTSVID(rawToken string, id spiffeid.ID) error {
-	token, err := jwt.ParseSigned(rawToken, jwtsvid.AllowedSignatureAlgorithms)
+	token, err := jwt.ParseSigned(rawToken, v.allowedSignatureAlgorithms)
 	if err != nil {
 		return fmt.Errorf("failed to parse JWT-SVID for validation: %w", err)
 	}
@@ -140,7 +148,7 @@ func (v *Validator) ValidateWorkloadJWTSVID(rawToken string, id spiffeid.ID) err
 }
 
 func (v *Validator) ValidateWorkloadWITSVID(rawToken string, id spiffeid.ID) error {
-	token, err := jwt.ParseSigned(rawToken, jwtsvid.AllowedSignatureAlgorithms)
+	token, err := jwt.ParseSigned(rawToken, v.allowedSignatureAlgorithms)
 	if err != nil {
 		return fmt.Errorf("failed to parse WIT-SVID for validation: %w", err)
 	}
