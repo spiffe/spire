@@ -12,6 +12,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -31,6 +32,10 @@ type JWTSVIDCache struct {
 
 	// svidCacheMaxSize is a hard limit of max number of SVIDs that would be stored in cache
 	svidCacheMaxSize int
+
+	// allowedSignatureAlgorithms is the set of signature algorithms accepted
+	// when parsing JWT-SVIDs received from the server.
+	allowedSignatureAlgorithms []jose.SignatureAlgorithm
 }
 
 type jwtSvidElement struct {
@@ -45,16 +50,17 @@ func (c *JWTSVIDCache) CountJWTSVIDs() int {
 	return len(c.svids)
 }
 
-func NewJWTSVIDCache(log logrus.FieldLogger, metrics telemetry.Metrics, svidCacheMaxSize int) *JWTSVIDCache {
+func NewJWTSVIDCache(log logrus.FieldLogger, metrics telemetry.Metrics, svidCacheMaxSize int, allowedSignatureAlgorithms []jose.SignatureAlgorithm) *JWTSVIDCache {
 	if svidCacheMaxSize <= 0 {
 		svidCacheMaxSize = DefaultSVIDCacheMaxSize
 	}
 	return &JWTSVIDCache{
-		metrics:          metrics,
-		log:              log,
-		svids:            make(map[string]*list.Element),
-		lruList:          list.New(),
-		svidCacheMaxSize: svidCacheMaxSize,
+		metrics:                    metrics,
+		log:                        log,
+		svids:                      make(map[string]*list.Element),
+		lruList:                    list.New(),
+		svidCacheMaxSize:           svidCacheMaxSize,
+		allowedSignatureAlgorithms: jwtsvid.SignatureAlgorithmsOrDefault(allowedSignatureAlgorithms),
 	}
 }
 
@@ -120,7 +126,7 @@ func (c *JWTSVIDCache) TaintJWTSVIDs(ctx context.Context, taintedJWTAuthorities 
 	totalCount := 0
 	for key, element := range c.svids {
 		jwtSvidElement := element.Value.(jwtSvidElement)
-		keyID, err := getKeyIDFromSVIDToken(jwtSvidElement.svid.Token)
+		keyID, err := c.getKeyIDFromSVIDToken(jwtSvidElement.svid.Token)
 		if err != nil {
 			c.log.WithError(err).Error("Could not get key ID from cached JWT-SVID")
 			continue
@@ -148,8 +154,8 @@ func (c *JWTSVIDCache) TaintJWTSVIDs(ctx context.Context, taintedJWTAuthorities 
 	agent.AddCacheManagerTaintedJWTSVIDsSample(c.metrics, agent.CacheTypeWorkload, float32(totalCount))
 }
 
-func getKeyIDFromSVIDToken(svidToken string) (string, error) {
-	token, err := jwt.ParseSigned(svidToken, jwtsvid.AllowedSignatureAlgorithms)
+func (c *JWTSVIDCache) getKeyIDFromSVIDToken(svidToken string) (string, error) {
+	token, err := jwt.ParseSigned(svidToken, c.allowedSignatureAlgorithms)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse JWT-SVID: %w", err)
 	}
