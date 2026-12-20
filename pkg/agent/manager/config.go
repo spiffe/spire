@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/agent/catalog"
@@ -74,12 +75,17 @@ type Config struct {
 	SVIDStoreCache       *storecache.Cache
 	X509SVIDCacheMaxSize int
 	JWTSVIDCacheMaxSize  int
-	WITSVIDCacheMaxSize  int
-	EnableWITSVIDs       bool
-	DisableLRUCache      bool
-	NodeAttestor         nodeattestor.NodeAttestor
-	RotationStrategy     *rotationutil.RotationStrategy
-	TLSPolicy            tlspolicy.Policy
+
+	// AllowedJWTSVIDSigningAlgorithms is the set of signature algorithms
+	// accepted when parsing JWT-SVIDs received from the server. If empty,
+	// all signature algorithms supported by SPIRE are accepted.
+	AllowedJWTSVIDSigningAlgorithms []jose.SignatureAlgorithm
+	WITSVIDCacheMaxSize             int
+	EnableWITSVIDs                  bool
+	DisableLRUCache                 bool
+	NodeAttestor                    nodeattestor.NodeAttestor
+	RotationStrategy                *rotationutil.RotationStrategy
+	TLSPolicy                       tlspolicy.Policy
 
 	// LoadBalancingConfig is an optional, opaque payload used as the
 	// loadBalancingConfig field of the gRPC service config.
@@ -129,7 +135,7 @@ func newManager(c *Config) *manager {
 		})
 	}
 
-	jwtCache := managerCache.NewJWTSVIDCache(logger, c.Metrics, c.JWTSVIDCacheMaxSize)
+	jwtCache := managerCache.NewJWTSVIDCache(logger, c.Metrics, c.JWTSVIDCacheMaxSize, c.AllowedJWTSVIDSigningAlgorithms)
 
 	bundleCache := managerCache.NewBundleCache(c.TrustDomain, c.Bundle)
 
