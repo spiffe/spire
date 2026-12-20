@@ -84,7 +84,7 @@ func TestBundlePublisherJWKSMatchesKeysEndpoint(t *testing.T) {
 	}
 	source.parseBundle(apiBundle)
 
-	h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, true, nil, nil, "", false)
+	h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, true, nil, nil, "", false, nil)
 	require.NoError(t, err)
 
 	r, err := http.NewRequest("GET", "https://domain.test/keys", nil)

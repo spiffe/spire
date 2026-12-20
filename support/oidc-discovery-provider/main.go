@@ -136,7 +136,7 @@ func run(configPath string, expandEnv bool) error {
 	}
 
 	var handler http.Handler
-	handler, err = NewHandler(log, domainPolicy, source, config.AllowInsecureScheme, config.SetKeyUse, jwtIssuer, jwksURI, config.ServerPathPrefix, config.EnableSPIFFEBundleEndpoint)
+	handler, err = NewHandler(log, domainPolicy, source, config.AllowInsecureScheme, config.SetKeyUse, jwtIssuer, jwksURI, config.ServerPathPrefix, config.EnableSPIFFEBundleEndpoint, config.SigningAlgorithms)
 	if err != nil {
 		return err
 	}
