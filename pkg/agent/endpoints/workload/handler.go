@@ -67,8 +67,13 @@ type Config struct {
 	RateLimiter                   RateLimiter
 	AllowUnauthenticatedVerifiers bool
 	AllowedForeignJWTClaims       map[string]struct{}
-	LogSelectors                  []string
-	TrustDomain                   spiffeid.TrustDomain
+
+	// AllowedJWTSVIDSigningAlgorithms is the set of signature algorithms
+	// accepted when validating JWT-SVIDs. If empty, all signature
+	// algorithms supported by SPIRE are accepted.
+	AllowedJWTSVIDSigningAlgorithms []jose.SignatureAlgorithm
+	LogSelectors                    []string
+	TrustDomain                     spiffeid.TrustDomain
 }
 
 // Handler implements the Workload API interface
@@ -216,7 +221,7 @@ func (h *Handler) ValidateJWTSVID(ctx context.Context, req *workload.ValidateJWT
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	id, claims, err := jwtsvid.ValidateToken(ctx, req.Svid, keyStore, []string{req.Audience})
+	id, claims, err := jwtsvid.ValidateTokenWithAllowedAlgorithms(ctx, req.Svid, keyStore, []string{req.Audience}, h.c.AllowedJWTSVIDSigningAlgorithms)
 	if err != nil {
 		log.WithError(err).Warn("Failed to validate JWT")
 		return nil, status.Error(codes.InvalidArgument, err.Error())
