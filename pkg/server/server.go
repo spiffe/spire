@@ -77,7 +77,7 @@ func (s *Server) Run(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) ValidateConfig(ctx context.Context) (map[string][]string, error) {
+func (s *Server) ValidateConfig(ctx context.Context) (map[string][]string, bool, error) {
 	return catalog.ValidateConfig(ctx, catalog.Config{
 		Log:              s.config.Log.WithField(telemetry.SubsystemName, telemetry.Catalog),
 		Metrics:          telemetry.Blackhole{},
