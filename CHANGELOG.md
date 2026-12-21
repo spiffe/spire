@@ -17,7 +17,7 @@
 
 ### Changed
 
-- The default ECDSA key type is now `ec-p384` instead of `ec-p256`. This applies to the `ca_key_type` and `jwt_key_type` server options, the `agent_svid_key_type` and `workload_x509_svid_key_type` agent options, and the `spire-server x509 mint` and `spire-server wit mint` commands, the latter now defaulting to the `ES384` signing algorithm. Deployments that do not set these options start using P-384 keys as keys are rotated, and can keep the previous behavior by setting them to `ec-p256`. JWT-SVIDs are then signed with `ES384`, and setting `jwt_key_type` to `ec-p256` keeps `ES256` (#7507)
+- The default ECDSA key type is now `ec-p384` instead of `ec-p256`. This applies to the `ca_key_type` and `jwt_key_type` server options, the experimental `wit_key_type` server option, the `agent_svid_key_type` and `workload_x509_svid_key_type` agent options, and the `spire-server x509 mint` and `spire-server wit mint` commands, the latter now defaulting to the `ES384` signing algorithm. Deployments that do not set these options start using P-384 keys as keys are rotated, and can keep the previous behavior by setting them to `ec-p256`. JWT-SVIDs and WITs are then signed with `ES384`, and setting `jwt_key_type` or `wit_key_type` to `ec-p256` keeps `ES256` (#7507)
 - The agent no longer caches an X509-SVID whose SPIFFE ID does not match the registration entry it was requested for, which could happen when the signing server had not yet synced an entry update (#7493)
 - Updated Go to 1.27.5 (#7523)
 
