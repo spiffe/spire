@@ -1,36 +1,56 @@
 # Approximate duration in seconds of the integration test suites on a CI
 # runner. split.sh uses these to spread the suites across runners so that
 # every runner finishes at about the same time. Suites not listed here are
-# assumed to take 30 seconds. The values do not need to be exact. Update them
-# when a suite becomes much slower or faster.
-datastore-mysql-replication 260
-upstream-authority-ejbca 250
-datastore-postgres 240
+# assumed to take 30 seconds, so list every new suite that takes longer. The
+# values do not need to be exact. Update them when a suite becomes much slower
+# or faster.
+datastore-postgres-replication 320
+broker-api-k8s 295
+upstream-authority-ejbca 275
+datastore-mysql-replication 265
+datastore-postgres 260
 datastore-mysql 230
-broker-api-k8s 220
-k8s-sigstore 200
-datastore-postgres-replication 190
-datastore-sql-v2-switch 190
-nested-rotation 170
-key-manager-vault 150
-upstream-authority-vault 150
-envoy-sds-v3 120
-envoy-sds-v3-spiffe-auth 120
-upgrade 100
-key-types 85
-agent-cli 85
-force-rotation-self-signed 80
+datastore-sql-v2-switch 210
+k8s-sigstore 190
+nested-rotation 175
+key-manager-vault 145
+key-types 140
+upstream-authority-vault 140
+force-rotation-self-signed 90
+k8s-gvisor 90
+key-manager-kmip 85
 k8s 80
-agent-xds-failover 75
-k8s-gvisor 70
-key-manager-awskms 70
-key-manager-kmip 70
+key-manager-awskms 80
+agent-cli 70
 upstream-authority-cert-manager 70
-upstream-authority-awspca 60
+agent-xds-failover 65
+slurm-x509 60
 rotation 55
-slurm-x509 50
-debug-endpoints 45
-admin-endpoints 40
-evict-agent 40
-delegatedidentity 35
+envoy-sds-v3-spiffe-auth 50
+upstream-authority-awspca 50
+evict-agent 45
+upgrade 45
+envoy-sds-v3 40
+debug-endpoints 35
 svidstore 35
+events-based-entries 30
+fetch-x509-svids 30
+admin-endpoints 25
+entries 25
+ghostunnel-federation 25
+delegatedidentity 20
+downstream-endpoints 20
+fetch-jwt-svids 20
+fetch-wit-svids 20
+force-rotation-jwt-authority 20
+force-rotation-upstream-authority 20
+tpm-devid 20
+node-attestation 15
+spire-server-cli 15
+join-token 10
+node-re-attestation 10
+oidc-discovery-provider 10
+sync-authorized-entries 10
+workloadattestor 10
+yaml-config 10
+self-test 5

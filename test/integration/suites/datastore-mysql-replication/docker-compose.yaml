@@ -8,6 +8,10 @@ services:
       - MYSQL_DATABASE=spire
       - MYSQL_USER=spire
       - MYSQL_RANDOM_ROOT_PASSWORD=yes
+    # The data is kept in memory because group replication is several times
+    # slower when every transaction is flushed to disk.
+    tmpfs:
+      - /var/lib/mysql
     restart: unless-stopped
     ports:
       - "9999:3306"
@@ -37,6 +41,8 @@ services:
       - MYSQL_DATABASE=spire
       - MYSQL_USER=spire
       - MYSQL_RANDOM_ROOT_PASSWORD=yes
+    tmpfs:
+      - /var/lib/mysql
     ports:
       - "10000:3306"
     container_name: mysql-8-0-readonly

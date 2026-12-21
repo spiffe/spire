@@ -203,6 +203,26 @@ Go rather than reporting a build error based on an older language version.
   test hooks in some places, so do not assert a parallel-execution race without
   that evidence.
 
+## CI duration
+
+`PR Build` takes as long as its slowest job, and the integration suites are
+spread across a fixed number of runners using the durations in
+`test/integration/suite-weights`. The guidance is in the "Keeping CI Fast"
+section of `test/integration/README.md`. When a change adds or modifies an
+integration suite or a CI job, check that:
+
+- A new suite has a line in `test/integration/suite-weights`, and a suite that
+  became much slower or faster has its line updated.
+- Independent variants of a test (database versions, key types, releases) that
+  spend their time waiting run at the same time with `run-concurrently` rather
+  than one after another, and the pull request's CI run shows the suite did
+  not get slower.
+- Waits poll for a condition instead of using a fixed `sleep`.
+- The suite does not install packages or download tools while it runs.
+- A new CI job sets up Go with `.github/actions/setup-go`, and Go packages
+  compiled by an integration suite are covered by
+  `.github/workflows/warm_caches.yaml`.
+
 ## Building, testing, and linting
 
 A Makefile drives common tasks and installs the required toolchain as needed.
