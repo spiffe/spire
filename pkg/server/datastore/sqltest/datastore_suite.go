@@ -1186,6 +1186,25 @@ func (s *Suite) TestListAttestedNodes() {
 			expectPagedNodesOut: [][]*common.AttestedNode{{nodeA}, {nodeB}, {nodeC}, {}},
 		},
 		{
+			// The filter must select by instant, whatever time zone it is
+			// expressed in. Two distant zones are used so that at least one
+			// of them differs from the local zone by more than an hour.
+			test:                "by expires before in a time zone ahead",
+			nodes:               []*common.AttestedNode{nodeA, nodeE, nodeB, nodeF, nodeG, nodeC},
+			byExpiresBefore:     now.In(time.FixedZone("UTC+14", 14*60*60)),
+			expectNodesOut:      []*common.AttestedNode{nodeA, nodeB, nodeC},
+			expectPagedTokensIn: []string{"", "1", "3", "6"},
+			expectPagedNodesOut: [][]*common.AttestedNode{{nodeA}, {nodeB}, {nodeC}, {}},
+		},
+		{
+			test:                "by expires before in a time zone behind",
+			nodes:               []*common.AttestedNode{nodeA, nodeE, nodeB, nodeF, nodeG, nodeC},
+			byExpiresBefore:     now.In(time.FixedZone("UTC-12", -12*60*60)),
+			expectNodesOut:      []*common.AttestedNode{nodeA, nodeB, nodeC},
+			expectPagedTokensIn: []string{"", "1", "3", "6"},
+			expectPagedNodesOut: [][]*common.AttestedNode{{nodeA}, {nodeB}, {nodeC}, {}},
+		},
+		{
 			test:                "by valid at",
 			nodes:               []*common.AttestedNode{nodeA, nodeE, nodeJ},
 			byValidAt:           now.Add(-time.Minute),

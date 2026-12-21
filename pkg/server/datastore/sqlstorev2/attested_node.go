@@ -276,7 +276,10 @@ type nodeFilter struct {
 
 func filterNodes(query *gorm.DB, dbType string, f nodeFilter) *gorm.DB {
 	if !f.byExpiresBefore.IsZero() {
-		query = query.Where("attested_node_entries.expires_at < ?", f.byExpiresBefore)
+		// expires_at is written in the local time zone and SQLite compares
+		// timestamps as text, so the filter must be in the same zone to be
+		// compared by instant rather than by wall clock.
+		query = query.Where("attested_node_entries.expires_at < ?", f.byExpiresBefore.Local())
 	}
 	if !f.validAt.IsZero() {
 		query = query.Where("attested_node_entries.expires_at >= ?", f.validAt)
