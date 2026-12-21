@@ -6,7 +6,7 @@
 
 - `replica_regions` option in the `aws_kms` KeyManager plugin to create multi-Region keys and replicate them into other regions, for disaster recovery with a cold standby server (#7262)
 - `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types in the `aws_kms` KeyManager plugin (#7530)
-- `-witSVIDTTL` flag in the `spire-server entry create` and `spire-server entry update` commands to set the TTL of the WIT-SVIDs issued for a registration entry (#7538)
+- Support for the `wit_svid_ttl` field of registration entries in the Entry API, which was previously rejected as not supported, and a `-witSVIDTTL` flag in the `spire-server entry create` and `spire-server entry update` commands to set it. It sets the TTL of the WIT-SVIDs issued for the entry (#7538)
 - `-keyType` flag in the `spire-server x509 mint` command to choose the key type of the minted X509-SVID (#7541)
 - `enable_spiffe_bundle_endpoint` option in the OIDC Discovery Provider to serve the trust bundle in the SPIFFE bundle format at `/spiffe/bundle`, so that it can be used as a federation bundle endpoint (#7508)
 - Workload connection tracking based on the pidfd of the socket peer, used by the agent on Linux kernels that support `SO_PEERPIDFD`. It detects workload exit without relying on the PID, which could be reused by another process (#7499)
@@ -17,7 +17,7 @@
 
 ### Changed
 
-- The default ECDSA key type is now `ec-p384` instead of `ec-p256`. This applies to the `ca_key_type` and `jwt_key_type` server options, the `agent_svid_key_type` and `workload_x509_svid_key_type` agent options, and the `spire-server x509 mint` and `spire-server wit mint` commands, the latter now defaulting to the `ES384` signing algorithm. Deployments that do not set these options start using P-384 keys as keys are rotated, and can keep the previous behavior by setting them to `ec-p256` (#7507)
+- The default ECDSA key type is now `ec-p384` instead of `ec-p256`. This applies to the `ca_key_type` and `jwt_key_type` server options, the `agent_svid_key_type` and `workload_x509_svid_key_type` agent options, and the `spire-server x509 mint` and `spire-server wit mint` commands, the latter now defaulting to the `ES384` signing algorithm. Deployments that do not set these options start using P-384 keys as keys are rotated, and can keep the previous behavior by setting them to `ec-p256`. JWT-SVIDs are then signed with `ES384`, and setting `jwt_key_type` to `ec-p256` keeps `ES256` (#7507)
 - The agent no longer caches an X509-SVID whose SPIFFE ID does not match the registration entry it was requested for, which could happen when the signing server had not yet synced an entry update (#7493)
 - Updated Go to 1.27.5 (#7523)
 
