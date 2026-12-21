@@ -32,6 +32,7 @@ func additionalAttributesFromProto(in *types.Entry_AdditionalAttributes) *common
 	if in != nil {
 		return &common.RegistrationEntry_AdditionalAttributes{
 			DisableX509SvidPrefetch: in.DisableX509SvidPrefetch,
+			JwtSvidIncludeJti:       in.JwtSvidIncludeJti,
 		}
 	}
 	return nil
