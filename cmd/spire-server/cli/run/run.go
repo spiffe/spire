@@ -101,6 +101,7 @@ type serverConfig struct {
 	SocketPath                   string               `hcl:"socket_path" yaml:"socket_path"`
 	TrustDomain                  string               `hcl:"trust_domain" yaml:"trust_domain"`
 	MaxAttestedNodeInfoStaleness *string              `hcl:"max_attested_node_info_staleness" yaml:"max_attested_node_info_staleness"`
+	RequirePQKEM                 bool                 `hcl:"require_pq_kem" yaml:"require_pq_kem"`
 	TLSConfig                    *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
 	ConfigPath                   string               `yaml:"-"`
 	ExpandEnv                    bool                 `yaml:"-"`
@@ -565,9 +566,17 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 	sc.ProfilingFreq = c.Server.ProfilingFreq
 	sc.ProfilingNames = c.Server.ProfilingNames
 
+	if c.Server.Experimental.RequirePQKEM {
+		sc.Log.WithFields(logrus.Fields{
+			telemetry.Alert:     true,
+			telemetry.AlertType: telemetry.DeprecatedConfigAlertType,
+		}).Warn("experimental.require_pq_kem is deprecated; use top-level require_pq_kem instead")
+	}
+
+	requirePQKEM := c.Server.RequirePQKEM || c.Server.Experimental.RequirePQKEM
 	tlsPolicyLogger := log.NewHCLogAdapter(logger, "tlspolicy")
 
-	sc.TLSPolicy, err = tlspolicy.NewPolicy(c.Server.Experimental.RequirePQKEM, c.Server.TLSConfig, tlsPolicyLogger)
+	sc.TLSPolicy, err = tlspolicy.NewPolicy(requirePQKEM, c.Server.TLSConfig, tlsPolicyLogger)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse configured TLS configuration: %w", err)
 	}

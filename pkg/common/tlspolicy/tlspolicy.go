@@ -62,11 +62,14 @@ func WithServerTLSConfig() ApplyOption {
 // successfully enabled.
 func LogPolicy(policy Policy, logger hclog.Logger) {
 	if policy.RequirePQKEM {
-		logger.Debug("Experimental option 'require_pq_kem' is enabled; all TLS connections will require use of a post-quantum safe KEM")
+		logger.Debug("Option 'require_pq_kem' is enabled; all TLS connections will require use of a post-quantum safe KEM")
 	}
 	if policy.TLSCfg == nil {
 		logger.Debug("No TLS config configured")
 		return
+	}
+	if policy.RequirePQKEM && hasNonPQOverride(policy.TLSCfg) {
+		logger.Warn("Option 'require_pq_kem' overrides tls_config min_tls_version and curve_preferences on all connections")
 	}
 	if policy.TLSCfg.MinTLSVersion != 0 {
 		logger.Debug("TLS config min TLS version configured", "min_tls_version", tls.VersionName(policy.TLSCfg.MinTLSVersion))
@@ -299,4 +302,16 @@ func isTLS13OnlyCurve(curve tls.CurveID) bool {
 	default:
 		return false
 	}
+}
+
+func hasNonPQOverride(cfg *ParsedTLSConfig) bool {
+	if cfg.MinTLSVersion != 0 && cfg.MinTLSVersion < tls.VersionTLS13 {
+		return true
+	}
+	for _, curve := range cfg.CurvePreferences {
+		if !isTLS13OnlyCurve(curve) {
+			return true
+		}
+	}
+	return false
 }

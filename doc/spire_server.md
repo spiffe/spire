@@ -98,6 +98,7 @@ This may be useful for templating configuration files, for example across differ
 | `socket_path`                           | Path to bind the SPIRE Server API socket to (Unix only)                                                                                                                                                                                                                                                                                                                                | /tmp/spire-server/private/api.sock                             |
 | `trust_domain`                          | The trust domain that this server belongs to (should be no more than 255 characters)                                                                                                                                                                                                                                                                                                   |                                                                |
 | `max_attested_node_info_staleness`      | How long to cache and use attested node information before requiring fetching up to date data from the datastore.                                                                                                                                                                                                                                                                      | 0s                                                             |
+| `require_pq_kem`                        | Require a post-quantum-safe hybrid KEM (ML-KEM) over TLS 1.3 on terminating server listeners and outbound federation bundle fetches. Overrides `tls_config` `min_tls_version` and `curve_preferences`. See [Post-Quantum Cryptography](pqc.md).                                                                                                                                        | false                                                          |
 
 | tls_config         | Description                                                                                                                                                                                           | Default                      |
 |--------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------|
@@ -107,7 +108,7 @@ This may be useful for templating configuration files, for example across differ
 
 `tls_config` is a top-level `server { ... }` block (not experimental). It is parsed once at startup; invalid values prevent the server from starting. Settings apply only to **inbound TLS listeners** — gRPC TCP API, federation bundle HTTPS endpoint, and Prometheus HTTPS (`ApplyPolicy` with `WithServerTLSConfig()`). They are **not** applied to outbound TLS clients.
 
-When `experimental.require_pq_kem` is enabled, it overrides `min_tls_version` and `curve_preferences` on connections where the policy is applied.
+When `require_pq_kem` is enabled, it overrides `min_tls_version` and `curve_preferences` on connections where the policy is applied. See [Post-Quantum Cryptography](pqc.md) for details.
 
 | ca_subject                  | Description                    | Default        |
 |:----------------------------|--------------------------------|----------------|
@@ -143,7 +144,7 @@ a no-op, so a scheduled reopen on an idle service does not consume the
 | `event_timeout`                 | Maximum time to wait for an event to come in before giving up.                                                                                                                                                         | 15m                                |
 | `auth_opa_policy_engine`        | The [auth opa_policy engine](/doc/authorization_policy_engine.md) used for authorization decisions                                                                                                                     | default SPIRE authorization policy |
 | `named_pipe_name`               | Pipe name of the SPIRE Server API named pipe (Windows only)                                                                                                                                                            | \spire-server\private\api          |
-| `require_pq_kem`                | Require post-quantum-safe KEM on terminating server listeners.                                                                                                                                                         | false                              |
+| `require_pq_kem`                | **Deprecated:** use top-level `require_pq_kem` instead. Require post-quantum-safe KEM on terminating server listeners and outbound federation bundle fetches.                                                                                           | false                              |
 | `enable_wit_svids`              | Enable the WIT-SVID profile and its APIs. When disabled, WIT-SVID APIs return Unimplemented                                                                                                                            | false                              |
 | `wit_issuer`                    | The issuer claim used when minting WIT-SVIDs                                                                                                                                                                           |                                    |
 | `default_wit_svid_ttl`          | The default WIT-SVID TTL. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).                                                                                                                                         | 1h                                 |
@@ -188,7 +189,7 @@ SPIRE Server emits warnings tagged `alert_type=shortened_lifetime` when requeste
 
 ### ML-DSA keys
 
-The `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types are currently only supported by the `disk`, `memory` and `aws_kms` KeyManager plugins. The `azure_key_vault`, `gcp_kms`, `hashicorp_vault` and `kmip` KeyManager plugins don't support them yet.
+The `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types are currently only supported by the `disk`, `memory` and `aws_kms` KeyManager plugins. The `azure_key_vault`, `gcp_kms`, `hashicorp_vault` and `kmip` KeyManager plugins don't support them yet. For end-to-end post-quantum configuration guidance, see [Post-Quantum Cryptography](pqc.md).
 
 ### Profiling Names
 
