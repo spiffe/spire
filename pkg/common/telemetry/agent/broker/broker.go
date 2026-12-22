@@ -13,6 +13,12 @@ func StartFirstX509SVIDUpdateLatency(m telemetry.Metrics) *telemetry.Latency {
 	return telemetry.StartLatencyMetric(m, telemetry.BrokerAPI, telemetry.SubscribeX509SVIDs, telemetry.FirstUpdate)
 }
 
+// StartFirstWITSVIDUpdateLatency returns Latency metric
+// for SubscribeToWITSVID API fetching the first update from cache.
+func StartFirstWITSVIDUpdateLatency(m telemetry.Metrics) *telemetry.Latency {
+	return telemetry.StartLatencyMetric(m, telemetry.BrokerAPI, telemetry.SubscribeWITSVIDs, telemetry.FirstUpdate)
+}
+
 // End Call Counters
 
 // Counters (literal increments, not call counters)

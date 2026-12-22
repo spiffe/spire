@@ -1384,7 +1384,9 @@ func TestSubscribeToWITSVID(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sub := newFakeWITSubscriber(&cache.WITWorkloadUpdate{Identities: tt.identities})
+			metrics := fakemetrics.New()
 			s := New(Config{
+				Metrics:                       metrics,
 				Attestor:                      fakeAttestor{err: tt.attestErr},
 				Manager:                       &fakeWITManager{subscribers: []*fakeWITSubscriber{sub}, subscribeErr: tt.subscribeErr},
 				AllowedReferenceTypesByCaller: tt.byCaller,
@@ -1411,6 +1413,9 @@ func TestSubscribeToWITSVID(t *testing.T) {
 				require.Error(t, err)
 				assert.Equal(t, tt.expectCode, status.Code(err))
 				assert.Empty(t, stream.sentCh)
+				if len(tt.identities) == 0 {
+					assert.Empty(t, metrics.AllMetrics())
+				}
 				return
 			}
 
@@ -1421,9 +1426,25 @@ func TestSubscribeToWITSVID(t *testing.T) {
 				require.FailNow(t, "stream ended early", "error: %v", err)
 			}
 
+			// The latency is only measured for the first update
+			sub.ch <- &cache.WITWorkloadUpdate{Identities: tt.identities}
+			select {
+			case <-stream.sentCh:
+			case err := <-errCh:
+				require.FailNow(t, "stream ended early", "error: %v", err)
+			}
+
 			cancel()
 			require.NoError(t, <-errCh)
 			assert.True(t, sub.finished)
+			assert.Equal(t, []fakemetrics.MetricItem{
+				{
+					Type:   fakemetrics.MeasureSinceWithLabelsType,
+					Key:    []string{telemetry.BrokerAPI, telemetry.SubscribeWITSVIDs, telemetry.FirstUpdate, telemetry.ElapsedTime},
+					Val:    0,
+					Labels: []telemetry.Label{},
+				},
+			}, metrics.AllMetrics())
 		})
 	}
 }
@@ -1439,6 +1460,7 @@ func TestSubscribeToWITSVIDReattestation(t *testing.T) {
 		s := New(Config{
 			Attestor:         attestor,
 			Manager:          mgr,
+			Metrics:          fakemetrics.New(),
 			Clock:            clk,
 			ReattestInterval: time.Minute,
 			EnableWITSVIDs:   true,

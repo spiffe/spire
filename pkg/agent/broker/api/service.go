@@ -503,8 +503,10 @@ func (s *Service) SubscribeToWITSVID(req *broker.SubscribeToWITSVIDRequest, stre
 		return errWITSVIDsDisabled
 	}
 
+	latency := brokertelemetry.StartFirstWITSVIDUpdateLatency(s.metrics)
 	ctx := stream.Context()
 	log := rpccontext.Logger(ctx)
+	var receivedFirstUpdate bool
 
 	if req.SpiffeId != "" {
 		if _, err := spiffeid.FromString(req.SpiffeId); err != nil {
@@ -529,6 +531,12 @@ func (s *Service) SubscribeToWITSVID(req *broker.SubscribeToWITSVIDRequest, stre
 	}
 
 	return streamWorkloadUpdates(ctx, s, log, peer, req.Reference, selectors, s.manager.SubscribeToWITCacheChanges, func(update *cache.WITWorkloadUpdate) error {
+		if len(update.Identities) > 0 && !receivedFirstUpdate {
+			// emit latency metric for first update containing an SVID.
+			latency.Measure()
+			receivedFirstUpdate = true
+		}
+
 		return sendWITSVIDResponse(update, req.SpiffeId, stream, log)
 	})
 }

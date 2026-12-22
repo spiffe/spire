@@ -1097,6 +1097,9 @@ const (
 	// StreamSecrets functionality related to streaming secrets
 	StreamSecrets = "stream_secrets"
 
+	// SubscribeWITSVIDs functionality related to subscribing to WIT-SVIDs.
+	SubscribeWITSVIDs = "subscribe_wit_svids"
+
 	// SubscribeX509SVIDs functionality related to subscribing to X.509 SVIDs.
 	SubscribeX509SVIDs = "subscribe_x509_svids"
 
