@@ -132,23 +132,10 @@ connection_string = %q`, dbPath)))
 	require.Nil(t, ds.stopPruner)
 }
 
-func TestEventPrunerEnforcesMinInterval(t *testing.T) {
-	tempDir := t.TempDir()
-	setMinPruneInterval(t, time.Hour)
-	log, _ := test.NewNullLogger()
-	ds := New(log)
-	ds.SetPruneEventsOlderThan(time.Nanosecond)
-	t.Cleanup(func() { ds.Close() })
-
-	dbPath := filepath.ToSlash(filepath.Join(tempDir, "db.sqlite3"))
-	require.NoError(t, ds.Configure(context.Background(), fmt.Sprintf(`database_type = "sqlite3"
-connection_string = %q`, dbPath)))
-	require.NoError(t, ds.CreateRegistrationEntryEventForTesting(context.Background(), &datastore.RegistrationEntryEvent{EventID: 1, EntryID: "entry"}))
-
-	time.Sleep(100 * time.Millisecond)
-	var entryEvents int
-	require.NoError(t, ds.db.Raw("SELECT COUNT(*) FROM registered_entries_events").Row().Scan(&entryEvents))
-	require.Equal(t, 1, entryEvents)
+func TestPruneInterval(t *testing.T) {
+	require.Equal(t, 6*time.Hour, pruneInterval(12*time.Hour))
+	require.Equal(t, minPruneInterval, pruneInterval(2*minPruneInterval))
+	require.Equal(t, minPruneInterval, pruneInterval(time.Nanosecond))
 }
 
 func setMinPruneInterval(t *testing.T, d time.Duration) {

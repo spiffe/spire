@@ -135,6 +135,11 @@ func (ds *Plugin) pruneEvents(ctx context.Context, olderThan time.Duration) erro
 	)
 }
 
+// pruneInterval returns how often to prune events older than olderThan.
+func pruneInterval(olderThan time.Duration) time.Duration {
+	return max(olderThan/2, minPruneInterval)
+}
+
 func (ds *Plugin) startEventPruner() {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -151,7 +156,7 @@ func (ds *Plugin) startEventPruner() {
 
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(max(ds.pruneEventsOlderThan/2, minPruneInterval))
+		ticker := time.NewTicker(pruneInterval(ds.pruneEventsOlderThan))
 		defer ticker.Stop()
 		for {
 			select {
