@@ -58,6 +58,8 @@ type Changes struct {
 	// Reset is set if the changes since the request's cursor are not known.
 	// The consumer must load the full state after receiving Cursor.
 	Reset bool
+	// Pending is the number of skipped event IDs still being looked for.
+	Pending int
 }
 
 // tracker is one consumer's place in one event table.
@@ -148,7 +150,7 @@ func (f *Feed) Fetch(ctx context.Context, table, cursor string, open func() (Rea
 			if err != nil {
 				return nil, err
 			}
-			return &Changes{Keys: keys, Cursor: t.cursor()}, nil
+			return &Changes{Keys: keys, Cursor: t.cursor(), Pending: len(t.pending)}, nil
 		}
 		f.removeTracker(t)
 	}
@@ -160,7 +162,7 @@ func (f *Feed) Fetch(ctx context.Context, table, cursor string, open func() (Rea
 		f.removeTracker(t)
 		return nil, err
 	}
-	return &Changes{Cursor: t.cursor(), Reset: true}, nil
+	return &Changes{Cursor: t.cursor(), Reset: true, Pending: len(t.pending)}, nil
 }
 
 func (f *Feed) lookupTracker(cursor string, now time.Time) *tracker {

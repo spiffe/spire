@@ -32,7 +32,8 @@ type registrationEntries struct {
 	changesCursor string
 
 	// metrics change detection
-	lastCacheStats authorizedentries.CacheStats
+	skippedEntryEvents int
+	lastCacheStats     authorizedentries.CacheStats
 }
 
 func (a *registrationEntries) captureChangedEntries(ctx context.Context) error {
@@ -43,6 +44,10 @@ func (a *registrationEntries) captureChangedEntries(ctx context.Context) error {
 		return err
 	}
 	a.changesCursor = resp.Cursor
+	if a.skippedEntryEvents != resp.PendingEvents {
+		a.skippedEntryEvents = resp.PendingEvents
+		server_telemetry.SetSkippedEntryEventIDsCacheCountGauge(a.metrics, a.skippedEntryEvents)
+	}
 	if resp.Reset {
 		return errChangesReset
 	}
@@ -98,6 +103,7 @@ func buildRegistrationEntriesCache(ctx context.Context, log logrus.FieldLogger, 
 
 		fetchEntries: make(map[string]struct{}),
 
+		skippedEntryEvents: -1,
 		lastCacheStats: authorizedentries.CacheStats{
 			AliasesByEntryID:  -1,
 			AliasesBySelector: -1,

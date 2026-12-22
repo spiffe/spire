@@ -203,6 +203,9 @@ type FetchAttestedNodeChangesResponse struct {
 	// since the request's cursor are not known. The consumer must then load
 	// all nodes, after receiving this response so no change is missed.
 	Reset bool
+	// PendingEvents is the number of skipped event IDs that are still being
+	// looked for, because their events may be committed late.
+	PendingEvents int
 }
 
 type ListBundlesRequest struct {
@@ -262,6 +265,9 @@ type FetchRegistrationEntryChangesResponse struct {
 	// since the request's cursor are not known. The consumer must then load
 	// all entries, after receiving this response so no change is missed.
 	Reset bool
+	// PendingEvents is the number of skipped event IDs that are still being
+	// looked for, because their events may be committed late.
+	PendingEvents int
 }
 
 type ListFederationRelationshipsRequest struct {

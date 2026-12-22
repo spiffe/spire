@@ -408,6 +408,7 @@ func fetch(t *testing.T, f *Feed, table *fakeTable, cursor *string) []string {
 	changes, err := f.Fetch(context.Background(), testTable, *cursor, table.open)
 	require.NoError(t, err)
 	require.False(t, changes.Reset)
+	require.Len(t, trackerOf(t, f, changes.Cursor).pending, changes.Pending)
 	*cursor = changes.Cursor
 	return changes.Keys
 }

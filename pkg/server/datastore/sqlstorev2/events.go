@@ -24,9 +24,10 @@ func (ds *Plugin) FetchRegistrationEntryChanges(ctx context.Context, req *datast
 	}
 
 	return &datastore.FetchRegistrationEntryChangesResponse{
-		EntryIDs: changes.Keys,
-		Cursor:   changes.Cursor,
-		Reset:    changes.Reset,
+		EntryIDs:      changes.Keys,
+		Cursor:        changes.Cursor,
+		Reset:         changes.Reset,
+		PendingEvents: changes.Pending,
 	}, nil
 }
 
@@ -41,9 +42,10 @@ func (ds *Plugin) FetchAttestedNodeChanges(ctx context.Context, req *datastore.F
 	}
 
 	return &datastore.FetchAttestedNodeChangesResponse{
-		SpiffeIDs: changes.Keys,
-		Cursor:    changes.Cursor,
-		Reset:     changes.Reset,
+		SpiffeIDs:     changes.Keys,
+		Cursor:        changes.Cursor,
+		Reset:         changes.Reset,
+		PendingEvents: changes.Pending,
 	}, nil
 }
 

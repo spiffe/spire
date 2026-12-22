@@ -2151,6 +2151,14 @@ func (s *Suite) TestDeleteAttestedNodeNonJoinTokenDoesNotCascade() {
 	s.Empty(resp.EntryIDs)
 }
 
+func (s *Suite) TestAttestedNodeChangesReportPendingEvents() {
+	s.Require().NoError(s.ds.CreateAttestedNodeEventForTesting(ctx, &datastore.AttestedNodeEvent{EventID: 1, SpiffeID: "one"}))
+	s.Require().NoError(s.ds.CreateAttestedNodeEventForTesting(ctx, &datastore.AttestedNodeEvent{EventID: 4, SpiffeID: "four"}))
+	resp, err := s.fetchAttestedNodeChanges()
+	s.Require().NoError(err)
+	s.Equal(2, resp.PendingEvents)
+}
+
 func (s *Suite) TestFetchAttestedNodeChanges() {
 	node1, err := s.ds.CreateAttestedNode(ctx, &common.AttestedNode{
 		SpiffeId:            "foo",
@@ -4881,6 +4889,7 @@ func (s *Suite) TestRegistrationEntryChangeGap() {
 	resp, err = s.fetchRegistrationEntryChanges()
 	s.Require().NoError(err)
 	s.Equal([]string{"five"}, resp.EntryIDs)
+	s.Equal(3, resp.PendingEvents)
 
 	// Several skipped events are looked up at once, and the ones that are still
 	// missing are looked up again.
@@ -4889,11 +4898,13 @@ func (s *Suite) TestRegistrationEntryChangeGap() {
 	resp, err = s.fetchRegistrationEntryChanges()
 	s.Require().NoError(err)
 	s.ElementsMatch([]string{"two", "four"}, resp.EntryIDs)
+	s.Equal(1, resp.PendingEvents)
 
 	s.Require().NoError(s.ds.CreateRegistrationEntryEventForTesting(ctx, &datastore.RegistrationEntryEvent{EventID: 3, EntryID: "three"}))
 	resp, err = s.fetchRegistrationEntryChanges()
 	s.Require().NoError(err)
 	s.Equal([]string{"three"}, resp.EntryIDs)
+	s.Equal(0, resp.PendingEvents)
 }
 
 func (s *Suite) TestRegistrationEntryChangeStartupBackfill() {

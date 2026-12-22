@@ -35,7 +35,8 @@ type attestedNodes struct {
 	changesCursor string
 
 	// metrics change detection
-	lastCacheStats authorizedentries.CacheStats
+	skippedNodeEvents int
+	lastCacheStats    authorizedentries.CacheStats
 }
 
 func (a *attestedNodes) captureChangedNodes(ctx context.Context) error {
@@ -46,6 +47,10 @@ func (a *attestedNodes) captureChangedNodes(ctx context.Context) error {
 		return err
 	}
 	a.changesCursor = resp.Cursor
+	if a.skippedNodeEvents != resp.PendingEvents {
+		a.skippedNodeEvents = resp.PendingEvents
+		server_telemetry.SetSkippedNodeEventIDsCacheCountGauge(a.metrics, a.skippedNodeEvents)
+	}
 	if resp.Reset {
 		return errChangesReset
 	}
@@ -96,6 +101,7 @@ func buildAttestedNodesCache(ctx context.Context, log logrus.FieldLogger, metric
 		fetchNodes: make(map[string]struct{}),
 
 		// initialize gauges to nonsense values to force a change.
+		skippedNodeEvents: -1,
 		lastCacheStats: authorizedentries.CacheStats{
 			AgentsByID:        -1,
 			AgentsByExpiresAt: -1,

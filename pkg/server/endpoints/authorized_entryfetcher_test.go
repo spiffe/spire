@@ -50,6 +50,8 @@ func TestNewAuthorizedEntryFetcherEvents(t *testing.T) {
 	buildMetrics := []fakemetrics.MetricItem{
 		agentsByIDMetric(0),
 		agentsByIDExpiresAtMetric(0),
+		nodeSkippedEventMetric(0),
+		entriesSkippedEventMetric(0),
 		nodeAliasesByEntryIDMetric(0),
 		nodeAliasesBySelectorMetric(0),
 
@@ -165,7 +167,7 @@ func TestNewAuthorizedEntryFetcherEventsErrorBuildingCache(t *testing.T) {
 
 	// Assert metrics
 	expectedMetrics := []fakemetrics.MetricItem{}
-	assert.ElementsMatch(t, expectedMetrics, metrics.AllMetrics(), "should emit no metrics")
+	assert.ElementsMatch(t, expectedMetrics, metrics.AllMetrics(), "should emit metrics for skipped events")
 }
 
 func TestBuildCacheSavesSkippedEvents(t *testing.T) {
@@ -214,16 +216,18 @@ func TestBuildCacheSavesSkippedEvents(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, attestedNodes)
 
-	// Assert zero metrics since the updateCache() method doesn't get called right at built time.
+	// The gaps are reported even though updateCache() was not called yet.
 	expectedMetrics := []fakemetrics.MetricItem{
 		agentsByIDMetric(0),
 		agentsByIDExpiresAtMetric(0),
+		nodeSkippedEventMetric(2),
+		entriesSkippedEventMetric(1),
 		nodeAliasesByEntryIDMetric(0),
 		nodeAliasesBySelectorMetric(0),
 
 		entriesByEntryIDMetric(0),
 	}
-	assert.ElementsMatch(t, expectedMetrics, metrics.AllMetrics(), "should emit no metrics")
+	assert.ElementsMatch(t, expectedMetrics, metrics.AllMetrics(), "should emit metrics for skipped events")
 }
 
 func TestRunUpdateCacheTaskDoesFullUpdate(t *testing.T) {
@@ -1580,5 +1584,23 @@ func compareEntries(t *testing.T, authorizedEntries []api.ReadOnlyEntry, entries
 	for _, entry := range entries {
 		require.Contains(t, entryIDs, entry.EntryId)
 		require.Contains(t, spiffeIDs, entry.SpiffeId)
+	}
+}
+
+func nodeSkippedEventMetric(val float64) fakemetrics.MetricItem {
+	return fakemetrics.MetricItem{
+		Type:   fakemetrics.SetGaugeType,
+		Key:    []string{telemetry.Node, telemetry.SkippedNodeEventIDs, telemetry.Count},
+		Val:    val,
+		Labels: nil,
+	}
+}
+
+func entriesSkippedEventMetric(val float64) fakemetrics.MetricItem {
+	return fakemetrics.MetricItem{
+		Type:   fakemetrics.SetGaugeType,
+		Key:    []string{telemetry.Entry, telemetry.SkippedEntryEventIDs, telemetry.Count},
+		Val:    val,
+		Labels: nil,
 	}
 }
