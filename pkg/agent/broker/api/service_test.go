@@ -1182,7 +1182,6 @@ type fakeWITManager struct {
 	// subscribers are handed out in order, one per subscription
 	subscribers  []*fakeWITSubscriber
 	subscribeErr error
-	bundleCache  *cache.BundleCache
 
 	subscribedSelectors []cache.Selectors
 }
@@ -1198,10 +1197,6 @@ func (m *fakeWITManager) SubscribeToWITCacheChanges(_ context.Context, selectors
 	sub := m.subscribers[0]
 	m.subscribers = m.subscribers[1:]
 	return sub, nil
-}
-
-func (m *fakeWITManager) SubscribeToBundleChanges() *cache.BundleStream {
-	return m.bundleCache.SubscribeToBundleChanges()
 }
 
 type fakeWITSubscriber struct {
@@ -1560,50 +1555,135 @@ func TestSubscribeToWITBundles(t *testing.T) {
 		})
 	}
 
-	t.Run("sends JWKS-encoded bundle updates", func(t *testing.T) {
-		bundle := witBundle(t, td)
-		federatedBundle := witBundle(t, federatedTD)
-		bundleCache := cache.NewBundleCache(td, bundle)
-		s := New(Config{
-			Attestor:       fakeAttestor{},
-			Manager:        &fakeWITManager{bundleCache: bundleCache},
-			EnableWITSVIDs: true,
-		})
+	bundle := witBundle(t, td)
+	federatedBundle := witBundle(t, federatedTD)
+	identity := newWITIdentity(t, &common.RegistrationEntry{EntryId: "1", SpiffeId: "spiffe://example.org/workload"})
+	before := []*common.Selector{{Type: "k8s", Value: "sa:before"}}
+	after := []*common.Selector{{Type: "k8s", Value: "sa:after"}}
 
+	setup := func(t *testing.T, attestor workloadattestor.Attestor, mgr manager.Manager) (*fakeWITBundlesStream, *testclock.Mock, context.CancelFunc, <-chan error) {
+		clk := testclock.NewMock(t)
+		s := New(Config{
+			Attestor:         attestor,
+			Manager:          mgr,
+			Clock:            clk,
+			ReattestInterval: time.Minute,
+			EnableWITSVIDs:   true,
+		})
 		ctx, cancel := context.WithTimeout(brokerCallerContext(caller), time.Minute)
-		defer cancel()
+		t.Cleanup(cancel)
 		stream := &fakeWITBundlesStream{ctx: ctx, sentCh: make(chan *broker.SubscribeToWITBundlesResponse, 1)}
 		errCh := make(chan error, 1)
 		go func() { errCh <- s.SubscribeToWITBundles(req, stream) }()
+		return stream, clk, cancel, errCh
+	}
 
-		assertNext := func(bundles ...*spiffebundle.Bundle) {
-			t.Helper()
-			select {
-			case resp := <-stream.sentCh:
-				require.Len(t, resp.Bundles, len(bundles))
-				for _, want := range bundles {
-					jwks, err := bundleutil.Marshal(want, bundleutil.NoX509SVIDKeys(), bundleutil.NoJWTSVIDKeys(), bundleutil.StandardJWKS())
-					require.NoError(t, err)
-					got := resp.Bundles[want.TrustDomain().IDString()]
-					assert.JSONEq(t, string(jwks), got)
-					assert.Contains(t, got, "wit-"+want.TrustDomain().Name())
-					assert.NotContains(t, got, "jwt-"+want.TrustDomain().Name())
-				}
-			case err := <-errCh:
-				require.FailNow(t, "stream ended early", "error: %v", err)
+	assertNext := func(t *testing.T, stream *fakeWITBundlesStream, errCh <-chan error, bundles ...*spiffebundle.Bundle) {
+		t.Helper()
+		select {
+		case resp := <-stream.sentCh:
+			require.Len(t, resp.Bundles, len(bundles))
+			for _, want := range bundles {
+				jwks, err := bundleutil.Marshal(want, bundleutil.NoX509SVIDKeys(), bundleutil.NoJWTSVIDKeys(), bundleutil.StandardJWKS())
+				require.NoError(t, err)
+				got := resp.Bundles[want.TrustDomain().IDString()]
+				assert.JSONEq(t, string(jwks), got)
+				assert.Contains(t, got, "wit-"+want.TrustDomain().Name())
+				assert.NotContains(t, got, "jwt-"+want.TrustDomain().Name())
 			}
+		case err := <-errCh:
+			require.FailNow(t, "stream ended early", "error: %v", err)
+		}
+	}
+
+	t.Run("subscribe error", func(t *testing.T) {
+		_, _, _, errCh := setup(t, fakeAttestor{}, &fakeWITManager{subscribeErr: errors.New("boom")})
+		require.EqualError(t, <-errCh, "boom")
+	})
+
+	t.Run("bundle not available", func(t *testing.T) {
+		sub := newFakeWITSubscriber(&cache.WITWorkloadUpdate{})
+		_, _, _, errCh := setup(t, fakeAttestor{}, &fakeWITManager{subscribers: []*fakeWITSubscriber{sub}})
+		assert.Equal(t, codes.Internal, status.Code(<-errCh))
+		assert.True(t, sub.finished)
+	})
+
+	t.Run("sends only the bundles the workload federates with", func(t *testing.T) {
+		sub := &fakeWITSubscriber{ch: make(chan *cache.WITWorkloadUpdate, 1)}
+		mgr := &fakeWITManager{subscribers: []*fakeWITSubscriber{sub}}
+		stream, _, cancel, errCh := setup(t, fakeAttestor{selectors: before}, mgr)
+
+		// The workload doesn't federate with any trust domain
+		sub.ch <- &cache.WITWorkloadUpdate{Identities: []cache.WITIdentity{identity}, Bundle: bundle}
+		assertNext(t, stream, errCh, bundle)
+
+		// The workload starts federating
+		sub.ch <- &cache.WITWorkloadUpdate{
+			Identities:       []cache.WITIdentity{identity},
+			Bundle:           bundle,
+			FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{federatedTD: federatedBundle},
+		}
+		assertNext(t, stream, errCh, bundle, federatedBundle)
+
+		// Updates that don't change the bundles, such as an SVID rotation,
+		// aren't sent. The following update is, which wouldn't fit in the
+		// stream otherwise.
+		sub.ch <- &cache.WITWorkloadUpdate{
+			Identities:       []cache.WITIdentity{newWITIdentity(t, identity.Entry)},
+			Bundle:           bundle,
+			FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{federatedTD: federatedBundle},
 		}
 
-		assertNext(bundle)
-
-		bundleCache.Update(map[spiffeid.TrustDomain]*cache.Bundle{td: bundle, federatedTD: federatedBundle})
-		assertNext(bundle, federatedBundle)
-
-		// Removed trust domains are dropped from subsequent responses
-		bundleCache.Update(map[spiffeid.TrustDomain]*cache.Bundle{td: bundle})
-		assertNext(bundle)
+		// Trust domains the workload no longer federates with are dropped
+		sub.ch <- &cache.WITWorkloadUpdate{Identities: []cache.WITIdentity{identity}, Bundle: bundle}
+		assertNext(t, stream, errCh, bundle)
 
 		cancel()
 		require.NoError(t, <-errCh)
+		assert.True(t, sub.finished)
+		assert.Equal(t, []cache.Selectors{before}, mgr.subscribedSelectors)
+	})
+
+	t.Run("terminates the stream when the reference no longer resolves", func(t *testing.T) {
+		sub := newFakeWITSubscriber(&cache.WITWorkloadUpdate{Bundle: bundle})
+		stream, clk, _, errCh := setup(t, &scriptedAttestor{results: []fakeAttestation{
+			{selectors: before},
+			{err: status.Error(codes.NotFound, "pod not found")},
+		}}, &fakeWITManager{subscribers: []*fakeWITSubscriber{sub}})
+
+		assertNext(t, stream, errCh, bundle)
+
+		clk.WaitForTimer(time.Second*10, "waiting for re-attestation timer")
+		clk.Add(time.Minute + time.Minute/10)
+
+		assert.Equal(t, codes.NotFound, status.Code(<-errCh))
+		assert.True(t, sub.finished)
+	})
+
+	t.Run("resubscribes when selectors change", func(t *testing.T) {
+		subBefore := newFakeWITSubscriber(&cache.WITWorkloadUpdate{
+			Bundle:           bundle,
+			FederatedBundles: map[spiffeid.TrustDomain]*spiffebundle.Bundle{federatedTD: federatedBundle},
+		})
+		subAfter := newFakeWITSubscriber(&cache.WITWorkloadUpdate{Bundle: bundle})
+		mgr := &fakeWITManager{subscribers: []*fakeWITSubscriber{subBefore, subAfter}}
+		stream, clk, cancel, errCh := setup(t, &scriptedAttestor{results: []fakeAttestation{
+			{selectors: before},
+			{selectors: after},
+		}}, mgr)
+
+		assertNext(t, stream, errCh, bundle, federatedBundle)
+
+		clk.WaitForTimer(time.Second*10, "waiting for re-attestation timer")
+		clk.Add(time.Minute + time.Minute/10)
+
+		// The new selectors don't match the federated entry anymore
+		assertNext(t, stream, errCh, bundle)
+
+		cancel()
+		require.NoError(t, <-errCh)
+		assert.True(t, subBefore.finished)
+		assert.True(t, subAfter.finished)
+		assert.Equal(t, []cache.Selectors{before, after}, mgr.subscribedSelectors)
 	})
 }

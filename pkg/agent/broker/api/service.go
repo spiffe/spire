@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -561,44 +562,65 @@ func (s *Service) SubscribeToWITBundles(req *broker.SubscribeToWITBundlesRequest
 		return err
 	}
 
-	// The bundle response is workload-independent, but per the SPIFFE Broker
-	// API spec the request still identifies a workload. Validate the reference
-	// resolves so a caller can't pull bundles for workloads it can't attest.
-	if _, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference); err != nil {
+	selectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference)
+	if err != nil {
 		return err
 	}
 
-	subscriber := s.manager.SubscribeToBundleChanges()
-
-	send := func(bundles map[spiffeid.TrustDomain]*cache.Bundle) error {
-		// Rebuild the map each tick — Next()/Value() return the full set of
-		// trust domains, so reusing the previous map would leave entries for
-		// trust domains that have since been removed.
-		witBundles := make(map[string]string, len(bundles))
-		for td, bundle := range bundles {
-			jwks, err := bundleutil.MarshalWITSVIDBundle(bundle, bundleutil.StandardJWKS())
-			if err != nil {
-				return err
-			}
-			witBundles[td.IDString()] = jwks
+	// The bundles are scoped to the referenced workload: the bundle of the
+	// agent's trust domain plus the federated bundles its entries declare.
+	// Subscribing through the workload's selectors keeps that set in step with
+	// the entries, and re-attests the reference for the lifetime of the stream.
+	var previousResp *broker.SubscribeToWITBundlesResponse
+	return streamWorkloadUpdates(ctx, s, log, peer, req.Reference, selectors, s.manager.SubscribeToWITCacheChanges, func(update *cache.WITWorkloadUpdate) error {
+		resp, err := composeWITBundlesResponse(update)
+		if err != nil {
+			log.WithError(err).Error("Could not serialize WIT bundle response")
+			return status.Error(codes.Internal, "could not serialize response")
 		}
-		return stream.Send(&broker.SubscribeToWITBundlesResponse{Bundles: witBundles})
-	}
 
-	if err := send(subscriber.Value()); err != nil {
-		return err
-	}
-
-	for {
-		select {
-		case <-subscriber.Changes():
-			if err := send(subscriber.Next()); err != nil {
-				return err
-			}
-		case <-ctx.Done():
+		// The cache also notifies on changes that don't affect the bundles,
+		// such as SVID rotation.
+		if proto.Equal(resp, previousResp) {
 			return nil
 		}
+
+		if err := stream.Send(resp); err != nil {
+			log.WithError(err).Error("Failed to send WIT bundle response")
+			return err
+		}
+		previousResp = resp
+		return nil
+	})
+}
+
+// composeWITBundlesResponse builds the response out of the bundle of the
+// agent's trust domain and the federated bundles of the workload. The map is
+// rebuilt for each update so that trust domains the workload no longer
+// federates with are dropped.
+func composeWITBundlesResponse(update *cache.WITWorkloadUpdate) (*broker.SubscribeToWITBundlesResponse, error) {
+	if update.Bundle == nil {
+		// This should be purely defensive since the cache should always supply
+		// a bundle.
+		return nil, errors.New("bundle not available")
 	}
+
+	bundles := make(map[string]string, len(update.FederatedBundles)+1)
+	for _, bundle := range update.FederatedBundles {
+		jwks, err := bundleutil.MarshalWITSVIDBundle(bundle, bundleutil.StandardJWKS())
+		if err != nil {
+			return nil, err
+		}
+		bundles[bundle.TrustDomain().IDString()] = jwks
+	}
+
+	jwks, err := bundleutil.MarshalWITSVIDBundle(update.Bundle, bundleutil.StandardJWKS())
+	if err != nil {
+		return nil, err
+	}
+	bundles[update.Bundle.TrustDomain().IDString()] = jwks
+
+	return &broker.SubscribeToWITBundlesResponse{Bundles: bundles}, nil
 }
 
 func (s *Service) constructValidSelectorsFromReference(ctx context.Context, log logrus.FieldLogger, ref *broker.WorkloadReference) ([]*common.Selector, error) {
