@@ -228,7 +228,6 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 	}
 
 	return streamWorkloadUpdates(ctx, s, log, peer, req.Reference, selectors, s.manager.SubscribeToX509CacheChanges, func(update *cache.X509WorkloadUpdate) error {
-		update.Identities = hintsfilter.FilterIdentities(update.Identities, log)
 		if len(update.Identities) > 0 && !receivedFirstUpdate {
 			// emit latency metric for first update containing an SVID.
 			latency.Measure()
@@ -400,9 +399,8 @@ func (s *Service) FetchJWTSVID(ctx context.Context, req *broker.FetchJWTSVIDRequ
 	}
 
 	resp := new(broker.FetchJWTSVIDResponse)
-	entries := s.manager.MatchingRegistrationEntries(selectors)
-	entries = hintsfilter.FilterRegistrations(entries, log)
-	for _, entry := range entries {
+	var entries []*common.RegistrationEntry
+	for _, entry := range s.manager.MatchingRegistrationEntries(selectors) {
 		// Do not send admin nor downstream SVIDs to the caller
 		if entry.Admin || entry.Downstream {
 			continue
@@ -410,7 +408,14 @@ func (s *Service) FetchJWTSVID(ctx context.Context, req *broker.FetchJWTSVIDRequ
 		if req.SpiffeId != "" && entry.SpiffeId != req.SpiffeId {
 			continue
 		}
+		entries = append(entries, entry)
+	}
 
+	// Hints are deduplicated only among the entries that can be returned, so
+	// that an entry that is excluded anyway can't suppress an eligible one
+	// sharing its hint.
+	entries = hintsfilter.FilterRegistrations(entries, log)
+	for _, entry := range entries {
 		spiffeID, err := spiffeid.FromString(entry.SpiffeId)
 		if err != nil {
 			log.WithField(telemetry.SPIFFEID, entry.SpiffeId).WithError(err).Error("Invalid entry SPIFFE ID")
@@ -645,7 +650,7 @@ func (s *Service) constructValidSelectorsFromReference(ctx context.Context, log 
 }
 
 func sendX509SVIDResponse(update *cache.X509WorkloadUpdate, stream broker.API_SubscribeToX509SVIDServer, log logrus.FieldLogger) (err error) {
-	resp, notAfters, err := composeX509SVIDBySelectors(update)
+	resp, notAfters, err := composeX509SVIDBySelectors(update, log)
 	if err != nil {
 		log.WithError(err).Error("Could not serialize X.509 SVID response")
 		return status.Error(codes.Internal, "could not serialize response")
@@ -672,19 +677,28 @@ func sendX509SVIDResponse(update *cache.X509WorkloadUpdate, stream broker.API_Su
 	return nil
 }
 
-func composeX509SVIDBySelectors(update *cache.X509WorkloadUpdate) (*broker.SubscribeToX509SVIDResponse, []time.Time, error) {
-	resp := new(broker.SubscribeToX509SVIDResponse)
-	resp.Svids = make([]*broker.X509SVID, 0, len(update.Identities))
-	resp.FederatedBundles = make(map[string][]byte, len(update.FederatedBundles))
-	notAfters := make([]time.Time, 0, len(update.Identities))
-
-	x509Bundle := marshalBundle(update.Bundle.X509Authorities())
+func composeX509SVIDBySelectors(update *cache.X509WorkloadUpdate, log logrus.FieldLogger) (*broker.SubscribeToX509SVIDResponse, []time.Time, error) {
+	eligible := make([]cache.X509Identity, 0, len(update.Identities))
 	for _, identity := range update.Identities {
 		// Do not send admin nor downstream SVIDs to the caller
 		if identity.Entry.Admin || identity.Entry.Downstream {
 			continue
 		}
+		eligible = append(eligible, identity)
+	}
 
+	// Hints are deduplicated only among the identities that can be returned,
+	// so that an identity that is excluded anyway can't suppress an eligible
+	// one sharing its hint.
+	eligible = hintsfilter.FilterIdentities(eligible, log)
+
+	resp := new(broker.SubscribeToX509SVIDResponse)
+	resp.Svids = make([]*broker.X509SVID, 0, len(eligible))
+	resp.FederatedBundles = make(map[string][]byte, len(update.FederatedBundles))
+	notAfters := make([]time.Time, 0, len(eligible))
+
+	x509Bundle := marshalBundle(update.Bundle.X509Authorities())
+	for _, identity := range eligible {
 		// check if SVIDs exist for the identity
 		if len(identity.SVID) == 0 {
 			return nil, nil, errors.New("unable to get SVID from identity")
@@ -719,8 +733,7 @@ func composeX509SVIDBySelectors(update *cache.X509WorkloadUpdate) (*broker.Subsc
 }
 
 func sendWITSVIDResponse(update *cache.WITWorkloadUpdate, spiffeID string, stream broker.API_SubscribeToWITSVIDServer, log logrus.FieldLogger) error {
-	identities := hintsfilter.FilterIdentities(update.Identities, log)
-	resp, err := composeWITSVIDResponse(identities, spiffeID)
+	resp, err := composeWITSVIDResponse(update.Identities, spiffeID, log)
 	if err != nil {
 		log.WithError(err).Error("Could not serialize WIT-SVID response")
 		return status.Error(codes.Internal, "could not serialize response")
@@ -748,11 +761,8 @@ func sendWITSVIDResponse(update *cache.WITWorkloadUpdate, spiffeID string, strea
 
 // composeWITSVIDResponse builds the response out of the given identities. If
 // spiffeID is set, only the identities with that SPIFFE ID are included.
-func composeWITSVIDResponse(identities []cache.WITIdentity, spiffeID string) (*broker.SubscribeToWITSVIDResponse, error) {
-	resp := &broker.SubscribeToWITSVIDResponse{
-		Svids: make([]*broker.WITSVID, 0, len(identities)),
-	}
-
+func composeWITSVIDResponse(identities []cache.WITIdentity, spiffeID string, log logrus.FieldLogger) (*broker.SubscribeToWITSVIDResponse, error) {
+	eligible := make([]cache.WITIdentity, 0, len(identities))
 	for _, identity := range identities {
 		// Do not send admin nor downstream SVIDs to the caller
 		if identity.Entry.Admin || identity.Entry.Downstream {
@@ -761,7 +771,19 @@ func composeWITSVIDResponse(identities []cache.WITIdentity, spiffeID string) (*b
 		if spiffeID != "" && identity.Entry.SpiffeId != spiffeID {
 			continue
 		}
+		eligible = append(eligible, identity)
+	}
 
+	// Hints are deduplicated only among the identities that can be returned,
+	// so that an identity that is excluded anyway can't suppress an eligible
+	// one sharing its hint.
+	eligible = hintsfilter.FilterIdentities(eligible, log)
+
+	resp := &broker.SubscribeToWITSVIDResponse{
+		Svids: make([]*broker.WITSVID, 0, len(eligible)),
+	}
+
+	for _, identity := range eligible {
 		keyJWK, err := (&jose.JSONWebKey{Key: identity.PrivateKey}).MarshalJSON()
 		if err != nil {
 			return nil, fmt.Errorf("marshal key for %v: %w", identity.Entry.SpiffeId, err)

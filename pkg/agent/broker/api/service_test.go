@@ -459,6 +459,8 @@ func TestComposeX509SVIDBySelectors(t *testing.T) {
 	adminSVID := ca.CreateX509SVID(adminID)
 	downstreamSVID := ca.CreateX509SVID(downstreamID)
 
+	log, _ := test.NewNullLogger()
+
 	t.Run("admin and downstream identities are excluded", func(t *testing.T) {
 		update := &cache.X509WorkloadUpdate{
 			Bundle: bundle,
@@ -469,10 +471,43 @@ func TestComposeX509SVIDBySelectors(t *testing.T) {
 			},
 		}
 
-		resp, notAfters, err := composeX509SVIDBySelectors(update)
+		resp, notAfters, err := composeX509SVIDBySelectors(update, log)
 		require.NoError(t, err)
 		require.Len(t, resp.Svids, 1)
 		require.Len(t, notAfters, 1)
+		assert.Equal(t, workloadID.String(), resp.Svids[0].SpiffeId)
+	})
+
+	t.Run("duplicate hints are excluded", func(t *testing.T) {
+		update := &cache.X509WorkloadUpdate{
+			Bundle: bundle,
+			Identities: []cache.X509Identity{
+				{Entry: &common.RegistrationEntry{EntryId: "1", SpiffeId: downstreamID.String(), Hint: "internal", CreatedAt: 2}, SVID: downstreamSVID.Certificates, PrivateKey: downstreamSVID.PrivateKey},
+				{Entry: &common.RegistrationEntry{EntryId: "2", SpiffeId: workloadID.String(), Hint: "internal", CreatedAt: 1}, SVID: workloadSVID.Certificates, PrivateKey: workloadSVID.PrivateKey},
+			},
+		}
+
+		resp, _, err := composeX509SVIDBySelectors(update, log)
+		require.NoError(t, err)
+		require.Len(t, resp.Svids, 1)
+		assert.Equal(t, workloadID.String(), resp.Svids[0].SpiffeId)
+	})
+
+	t.Run("admin and downstream identities do not suppress an identity sharing their hint", func(t *testing.T) {
+		// Both excluded entries are older, so they would win the hint
+		// tie-breaking against the workload entry.
+		update := &cache.X509WorkloadUpdate{
+			Bundle: bundle,
+			Identities: []cache.X509Identity{
+				{Entry: &common.RegistrationEntry{EntryId: "1", SpiffeId: adminID.String(), Admin: true, Hint: "internal", CreatedAt: 1}, SVID: adminSVID.Certificates, PrivateKey: adminSVID.PrivateKey},
+				{Entry: &common.RegistrationEntry{EntryId: "2", SpiffeId: downstreamID.String(), Downstream: true, Hint: "internal", CreatedAt: 2}, SVID: downstreamSVID.Certificates, PrivateKey: downstreamSVID.PrivateKey},
+				{Entry: &common.RegistrationEntry{EntryId: "3", SpiffeId: workloadID.String(), Hint: "internal", CreatedAt: 3}, SVID: workloadSVID.Certificates, PrivateKey: workloadSVID.PrivateKey},
+			},
+		}
+
+		resp, _, err := composeX509SVIDBySelectors(update, log)
+		require.NoError(t, err)
+		require.Len(t, resp.Svids, 1)
 		assert.Equal(t, workloadID.String(), resp.Svids[0].SpiffeId)
 	})
 
@@ -484,7 +519,7 @@ func TestComposeX509SVIDBySelectors(t *testing.T) {
 			},
 		}
 
-		_, _, err := composeX509SVIDBySelectors(update)
+		_, _, err := composeX509SVIDBySelectors(update, log)
 		assert.Error(t, err)
 	})
 
@@ -502,7 +537,7 @@ func TestComposeX509SVIDBySelectors(t *testing.T) {
 			},
 		}
 
-		resp, _, err := composeX509SVIDBySelectors(update)
+		resp, _, err := composeX509SVIDBySelectors(update, log)
 		require.NoError(t, err)
 		require.Contains(t, resp.FederatedBundles, federatedTD.IDString())
 	})
@@ -1080,6 +1115,44 @@ func TestFetchJWTSVID(t *testing.T) {
 				{SpiffeId: workloadID, Svid: jwtSVID.Token},
 			},
 		},
+		{
+			name:     "duplicate hints are excluded",
+			audience: []string{"aud"},
+			entries: []*common.RegistrationEntry{
+				{EntryId: "1", SpiffeId: workloadID, Hint: "internal", CreatedAt: 1},
+				{EntryId: "2", SpiffeId: workload2ID, Hint: "internal", CreatedAt: 2},
+			},
+			expectCode: codes.OK,
+			expectSvids: []*broker.JWTSVID{
+				{SpiffeId: workloadID, Svid: jwtSVID.Token},
+			},
+		},
+		{
+			name:     "requested spiffe id shares its hint with another entry",
+			audience: []string{"aud"},
+			spiffeID: workload2ID,
+			entries: []*common.RegistrationEntry{
+				{EntryId: "1", SpiffeId: workloadID, Hint: "internal", CreatedAt: 1},
+				{EntryId: "2", SpiffeId: workload2ID, Hint: "internal", CreatedAt: 2},
+			},
+			expectCode: codes.OK,
+			expectSvids: []*broker.JWTSVID{
+				{SpiffeId: workload2ID, Svid: jwtSVID2.Token},
+			},
+		},
+		{
+			name:     "admin and downstream entries share their hint with an eligible entry",
+			audience: []string{"aud"},
+			entries: []*common.RegistrationEntry{
+				{EntryId: "1", SpiffeId: adminID, Admin: true, Hint: "internal", CreatedAt: 1},
+				{EntryId: "2", SpiffeId: downstreamID, Downstream: true, Hint: "internal", CreatedAt: 2},
+				{EntryId: "3", SpiffeId: workloadID, Hint: "internal", CreatedAt: 3},
+			},
+			expectCode: codes.OK,
+			expectSvids: []*broker.JWTSVID{
+				{SpiffeId: workloadID, Svid: jwtSVID.Token},
+			},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := New(Config{
@@ -1286,6 +1359,9 @@ func TestSubscribeToWITSVID(t *testing.T) {
 	duplicateHint := newWITIdentity(t, &common.RegistrationEntry{EntryId: "3", SpiffeId: "spiffe://example.org/three", Hint: "internal", CreatedAt: 2})
 	admin := newWITIdentity(t, &common.RegistrationEntry{EntryId: "4", SpiffeId: "spiffe://example.org/admin", Admin: true})
 	downstream := newWITIdentity(t, &common.RegistrationEntry{EntryId: "5", SpiffeId: "spiffe://example.org/downstream", Downstream: true})
+	// Both would win the hint tie-breaking against "one", being older
+	adminWithHint := newWITIdentity(t, &common.RegistrationEntry{EntryId: "6", SpiffeId: "spiffe://example.org/admin", Admin: true, Hint: "internal"})
+	downstreamWithHint := newWITIdentity(t, &common.RegistrationEntry{EntryId: "7", SpiffeId: "spiffe://example.org/downstream", Downstream: true, Hint: "internal"})
 	badKey := cache.WITIdentity{Entry: two.Entry, Token: two.Token}
 
 	for _, tt := range []struct {
@@ -1374,6 +1450,22 @@ func TestSubscribeToWITSVID(t *testing.T) {
 		{
 			name:        "admin, downstream and duplicate hints are excluded",
 			identities:  []cache.WITIdentity{admin, downstream, duplicateHint, one},
+			expectSVIDs: []*broker.WITSVID{expectWITSVID(t, one)},
+		},
+		{
+			name:        "requested spiffe id shares its hint with another identity",
+			spiffeID:    duplicateHint.Entry.SpiffeId,
+			identities:  []cache.WITIdentity{one, duplicateHint},
+			expectSVIDs: []*broker.WITSVID{expectWITSVID(t, duplicateHint)},
+		},
+		{
+			name:        "admin identity shares its hint with an eligible identity",
+			identities:  []cache.WITIdentity{adminWithHint, one},
+			expectSVIDs: []*broker.WITSVID{expectWITSVID(t, one)},
+		},
+		{
+			name:        "downstream identity shares its hint with an eligible identity",
+			identities:  []cache.WITIdentity{downstreamWithHint, one},
 			expectSVIDs: []*broker.WITSVID{expectWITSVID(t, one)},
 		},
 	} {
