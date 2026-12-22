@@ -11,6 +11,10 @@ real workloads. Covers:
   (`pods/core`) by both name and UID. The UID case uses the default UDS broker
   endpoint and the default `pod_reference_scope = "agent_node"`, matching the
   local ztunnel-style lookup shape.
+* A broker fetches a pod workload's WIT-SVID and WIT bundles via
+  `KubernetesObjectReference`, validates the WIT-SVID against the bundle, and
+  gets `PermissionDenied` when requesting a SPIFFE ID that the workload is not
+  entitled to.
 * Cluster-scoped and agent-node-scoped brokers fetch same-node pod SVIDs, while
   only the cluster-scoped broker can fetch an other-node pod SVID. The
   agent-node-scoped broker gets `NotFound` for other-node pods because it only

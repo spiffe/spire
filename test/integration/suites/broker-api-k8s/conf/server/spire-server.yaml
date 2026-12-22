@@ -121,6 +121,10 @@ data:
         organization = ["SPIFFE"]
         common_name = ""
       }
+
+      experimental {
+        enable_wit_svids = true
+      }
     }
 
     plugins {

@@ -58,7 +58,10 @@ type Config struct {
 	// inbound mTLS listener.
 	TLSPolicy tlspolicy.Policy
 
-	// ReattestInterval is how often active X.509-SVID subscriptions re-attest
+	// EnableWITSVIDs controls whether the WIT-SVID profile is served.
+	EnableWITSVIDs bool
+
+	// ReattestInterval is how often active SVID subscriptions re-attest
 	// their workload reference. Defaults to 10 minutes when unset.
 	ReattestInterval time.Duration
 
@@ -234,6 +237,7 @@ func (e *Endpoints) registerBrokerAPI(server *grpc.Server) {
 		AllowedReferenceTypesByCaller: buildAllowedReferenceTypeMap(e.c.Brokers),
 		ReattestInterval:              e.c.ReattestInterval,
 		ReattestJitter:                e.c.ReattestJitter,
+		EnableWITSVIDs:                e.c.EnableWITSVIDs,
 	})
 
 	brokerapi.RegisterService(server, service)

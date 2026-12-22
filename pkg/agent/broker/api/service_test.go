@@ -2,6 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"errors"
 	"net"
 	"net/url"
@@ -9,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
 	"github.com/spiffe/go-spiffe/v2/exp/proto/spiffe/broker"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/agent/api/rpccontext"
@@ -22,6 +27,7 @@ import (
 	"github.com/spiffe/spire/proto/spire/common"
 	testclock "github.com/spiffe/spire/test/clock"
 	"github.com/spiffe/spire/test/fakes/fakemetrics"
+	"github.com/spiffe/spire/test/spiretest"
 	"github.com/spiffe/spire/test/testca"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1168,4 +1174,414 @@ func (s *fakeJWTBundlesStream) Context() context.Context { return s.ctx }
 func (s *fakeJWTBundlesStream) Send(resp *broker.SubscribeToJWTBundlesResponse) error {
 	s.sentCh <- resp
 	return nil
+}
+
+type fakeWITManager struct {
+	manager.Manager
+
+	// subscribers are handed out in order, one per subscription
+	subscribers  []*fakeWITSubscriber
+	subscribeErr error
+	bundleCache  *cache.BundleCache
+
+	subscribedSelectors []cache.Selectors
+}
+
+func (m *fakeWITManager) SubscribeToWITCacheChanges(_ context.Context, selectors cache.Selectors) (cache.Subscriber[cache.WITWorkloadUpdate], error) {
+	if m.subscribeErr != nil {
+		return nil, m.subscribeErr
+	}
+	if len(m.subscribers) == 0 {
+		return nil, errors.New("unexpected subscription")
+	}
+	m.subscribedSelectors = append(m.subscribedSelectors, selectors)
+	sub := m.subscribers[0]
+	m.subscribers = m.subscribers[1:]
+	return sub, nil
+}
+
+func (m *fakeWITManager) SubscribeToBundleChanges() *cache.BundleStream {
+	return m.bundleCache.SubscribeToBundleChanges()
+}
+
+type fakeWITSubscriber struct {
+	ch       chan *cache.WITWorkloadUpdate
+	finished bool
+}
+
+func newFakeWITSubscriber(updates ...*cache.WITWorkloadUpdate) *fakeWITSubscriber {
+	sub := &fakeWITSubscriber{ch: make(chan *cache.WITWorkloadUpdate, len(updates))}
+	for _, update := range updates {
+		sub.ch <- update
+	}
+	return sub
+}
+
+func (s *fakeWITSubscriber) Updates() <-chan *cache.WITWorkloadUpdate { return s.ch }
+func (s *fakeWITSubscriber) Finish()                                  { s.finished = true }
+
+type fakeWITSVIDStream struct {
+	grpc.ServerStream
+
+	ctx     context.Context
+	sentCh  chan *broker.SubscribeToWITSVIDResponse
+	sendErr error
+}
+
+func (s *fakeWITSVIDStream) Context() context.Context { return s.ctx }
+
+func (s *fakeWITSVIDStream) Send(resp *broker.SubscribeToWITSVIDResponse) error {
+	if s.sendErr != nil {
+		return s.sendErr
+	}
+	s.sentCh <- resp
+	return nil
+}
+
+type fakeWITBundlesStream struct {
+	grpc.ServerStream
+
+	ctx    context.Context
+	sentCh chan *broker.SubscribeToWITBundlesResponse
+}
+
+func (s *fakeWITBundlesStream) Context() context.Context { return s.ctx }
+
+func (s *fakeWITBundlesStream) Send(resp *broker.SubscribeToWITBundlesResponse) error {
+	s.sentCh <- resp
+	return nil
+}
+
+func newWITIdentity(t *testing.T, entry *common.RegistrationEntry) cache.WITIdentity {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	return cache.WITIdentity{
+		Entry:      entry,
+		Token:      "token-for-" + entry.EntryId,
+		PrivateKey: key,
+	}
+}
+
+func expectWITSVID(t *testing.T, identity cache.WITIdentity) *broker.WITSVID {
+	keyJWK, err := (&jose.JSONWebKey{Key: identity.PrivateKey}).MarshalJSON()
+	require.NoError(t, err)
+	return &broker.WITSVID{
+		SpiffeId:   identity.Entry.SpiffeId,
+		WitSvid:    identity.Token,
+		WitSvidKey: string(keyJWK),
+		Hint:       identity.Entry.Hint,
+	}
+}
+
+func witBundle(t *testing.T, td spiffeid.TrustDomain) *spiffebundle.Bundle {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	bundle := spiffebundle.New(td)
+	require.NoError(t, bundle.AddWITAuthority("wit-"+td.Name(), key.Public()))
+	// Must not be part of the WIT bundles
+	require.NoError(t, bundle.AddJWTAuthority("jwt-"+td.Name(), key.Public()))
+	return bundle
+}
+
+func TestSubscribeToWITSVID(t *testing.T) {
+	caller := spiffeid.RequireFromString("spiffe://example.org/broker")
+
+	one := newWITIdentity(t, &common.RegistrationEntry{EntryId: "1", SpiffeId: "spiffe://example.org/one", Hint: "internal", CreatedAt: 1})
+	two := newWITIdentity(t, &common.RegistrationEntry{EntryId: "2", SpiffeId: "spiffe://example.org/two"})
+	duplicateHint := newWITIdentity(t, &common.RegistrationEntry{EntryId: "3", SpiffeId: "spiffe://example.org/three", Hint: "internal", CreatedAt: 2})
+	admin := newWITIdentity(t, &common.RegistrationEntry{EntryId: "4", SpiffeId: "spiffe://example.org/admin", Admin: true})
+	downstream := newWITIdentity(t, &common.RegistrationEntry{EntryId: "5", SpiffeId: "spiffe://example.org/downstream", Downstream: true})
+	badKey := cache.WITIdentity{Entry: two.Entry, Token: two.Token}
+
+	for _, tt := range []struct {
+		name         string
+		disabled     bool
+		noReference  bool
+		spiffeID     string
+		byCaller     map[spiffeid.ID]ReferenceTypePolicy
+		attestErr    error
+		subscribeErr error
+		sendErr      error
+		identities   []cache.WITIdentity
+		expectCode   codes.Code
+		expectSVIDs  []*broker.WITSVID
+	}{
+		{
+			name:       "WIT-SVIDs disabled",
+			disabled:   true,
+			identities: []cache.WITIdentity{one},
+			expectCode: codes.Unimplemented,
+		},
+		{
+			name:        "missing reference",
+			noReference: true,
+			expectCode:  codes.InvalidArgument,
+		},
+		{
+			name:       "invalid spiffe id",
+			spiffeID:   "foo",
+			expectCode: codes.InvalidArgument,
+		},
+		{
+			name: "reference type not allowed for caller",
+			byCaller: map[spiffeid.ID]ReferenceTypePolicy{
+				caller: {Types: map[string]ReferenceTypeAccess{pidType: {}}},
+			},
+			expectCode: codes.PermissionDenied,
+		},
+		{
+			name:       "attestation error",
+			attestErr:  status.Error(codes.NotFound, "no such workload"),
+			expectCode: codes.NotFound,
+		},
+		{
+			name:         "subscribe error",
+			subscribeErr: status.Error(codes.Unavailable, "subscribe failed"),
+			expectCode:   codes.Unavailable,
+		},
+		{
+			name:       "send error",
+			identities: []cache.WITIdentity{one},
+			sendErr:    status.Error(codes.Canceled, "send failed"),
+			expectCode: codes.Canceled,
+		},
+		{
+			name:       "key cannot be serialized",
+			identities: []cache.WITIdentity{badKey},
+			expectCode: codes.Internal,
+		},
+		{
+			name:       "no identity",
+			expectCode: codes.PermissionDenied,
+		},
+		{
+			name:       "only admin and downstream identities",
+			identities: []cache.WITIdentity{admin, downstream},
+			expectCode: codes.PermissionDenied,
+		},
+		{
+			name:       "requested spiffe id not entitled",
+			spiffeID:   "spiffe://example.org/other",
+			identities: []cache.WITIdentity{one, two},
+			expectCode: codes.PermissionDenied,
+		},
+		{
+			name:        "all identities",
+			identities:  []cache.WITIdentity{one, two},
+			expectSVIDs: []*broker.WITSVID{expectWITSVID(t, one), expectWITSVID(t, two)},
+		},
+		{
+			name:        "requested spiffe id",
+			spiffeID:    two.Entry.SpiffeId,
+			identities:  []cache.WITIdentity{one, two},
+			expectSVIDs: []*broker.WITSVID{expectWITSVID(t, two)},
+		},
+		{
+			name:        "admin, downstream and duplicate hints are excluded",
+			identities:  []cache.WITIdentity{admin, downstream, duplicateHint, one},
+			expectSVIDs: []*broker.WITSVID{expectWITSVID(t, one)},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sub := newFakeWITSubscriber(&cache.WITWorkloadUpdate{Identities: tt.identities})
+			s := New(Config{
+				Attestor:                      fakeAttestor{err: tt.attestErr},
+				Manager:                       &fakeWITManager{subscribers: []*fakeWITSubscriber{sub}, subscribeErr: tt.subscribeErr},
+				AllowedReferenceTypesByCaller: tt.byCaller,
+				EnableWITSVIDs:                !tt.disabled,
+			})
+
+			ctx, cancel := context.WithTimeout(brokerCallerContext(caller), time.Minute)
+			defer cancel()
+			stream := &fakeWITSVIDStream{
+				ctx:     ctx,
+				sentCh:  make(chan *broker.SubscribeToWITSVIDResponse, 1),
+				sendErr: tt.sendErr,
+			}
+			req := &broker.SubscribeToWITSVIDRequest{SpiffeId: tt.spiffeID}
+			if !tt.noReference {
+				req.Reference = &broker.WorkloadReference{Reference: ref(k8sType)}
+			}
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- s.SubscribeToWITSVID(req, stream) }()
+
+			if tt.expectCode != codes.OK {
+				err := <-errCh
+				require.Error(t, err)
+				assert.Equal(t, tt.expectCode, status.Code(err))
+				assert.Empty(t, stream.sentCh)
+				return
+			}
+
+			select {
+			case resp := <-stream.sentCh:
+				spiretest.AssertProtoEqual(t, &broker.SubscribeToWITSVIDResponse{Svids: tt.expectSVIDs}, resp)
+			case err := <-errCh:
+				require.FailNow(t, "stream ended early", "error: %v", err)
+			}
+
+			cancel()
+			require.NoError(t, <-errCh)
+			assert.True(t, sub.finished)
+		})
+	}
+}
+
+func TestSubscribeToWITSVIDReattestation(t *testing.T) {
+	caller := spiffeid.RequireFromString("spiffe://example.org/broker")
+	before := []*common.Selector{{Type: "k8s", Value: "sa:before"}}
+	after := []*common.Selector{{Type: "k8s", Value: "sa:after"}}
+	identity := newWITIdentity(t, &common.RegistrationEntry{EntryId: "1", SpiffeId: "spiffe://example.org/workload"})
+
+	setup := func(t *testing.T, attestor workloadattestor.Attestor, mgr manager.Manager) (*fakeWITSVIDStream, context.CancelFunc, <-chan error) {
+		clk := testclock.NewMock(t)
+		s := New(Config{
+			Attestor:         attestor,
+			Manager:          mgr,
+			Clock:            clk,
+			ReattestInterval: time.Minute,
+			EnableWITSVIDs:   true,
+		})
+		ctx, cancel := context.WithTimeout(brokerCallerContext(caller), time.Minute)
+		t.Cleanup(cancel)
+		stream := &fakeWITSVIDStream{ctx: ctx, sentCh: make(chan *broker.SubscribeToWITSVIDResponse, 1)}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.SubscribeToWITSVID(&broker.SubscribeToWITSVIDRequest{
+				Reference: &broker.WorkloadReference{Reference: ref(k8sType)},
+			}, stream)
+		}()
+
+		clk.WaitForTimer(time.Second*10, "waiting for re-attestation timer")
+		clk.Add(time.Minute + time.Minute/10)
+		return stream, cancel, errCh
+	}
+
+	t.Run("terminates the stream when the reference no longer resolves", func(t *testing.T) {
+		sub := newFakeWITSubscriber()
+		_, _, errCh := setup(t, &scriptedAttestor{results: []fakeAttestation{
+			{selectors: before},
+			{err: status.Error(codes.NotFound, "pod not found")},
+		}}, &fakeWITManager{subscribers: []*fakeWITSubscriber{sub}})
+
+		assert.Equal(t, codes.NotFound, status.Code(<-errCh))
+		assert.True(t, sub.finished)
+	})
+
+	t.Run("resubscribes when selectors change", func(t *testing.T) {
+		subBefore := newFakeWITSubscriber()
+		subAfter := newFakeWITSubscriber(&cache.WITWorkloadUpdate{Identities: []cache.WITIdentity{identity}})
+		mgr := &fakeWITManager{subscribers: []*fakeWITSubscriber{subBefore, subAfter}}
+		stream, cancel, errCh := setup(t, &scriptedAttestor{results: []fakeAttestation{
+			{selectors: before},
+			{selectors: after},
+		}}, mgr)
+
+		select {
+		case resp := <-stream.sentCh:
+			spiretest.AssertProtoEqual(t, &broker.SubscribeToWITSVIDResponse{
+				Svids: []*broker.WITSVID{expectWITSVID(t, identity)},
+			}, resp)
+		case err := <-errCh:
+			require.FailNow(t, "stream ended early", "error: %v", err)
+		}
+
+		cancel()
+		require.NoError(t, <-errCh)
+		assert.True(t, subBefore.finished)
+		assert.True(t, subAfter.finished)
+		assert.Equal(t, []cache.Selectors{before, after}, mgr.subscribedSelectors)
+	})
+}
+
+func TestSubscribeToWITBundles(t *testing.T) {
+	caller := spiffeid.RequireFromString("spiffe://example.org/broker")
+	td := spiffeid.RequireTrustDomainFromString("example.org")
+	federatedTD := spiffeid.RequireTrustDomainFromString("federated.test")
+	req := &broker.SubscribeToWITBundlesRequest{
+		Reference: &broker.WorkloadReference{Reference: ref(k8sType)},
+	}
+
+	for _, tt := range []struct {
+		name       string
+		config     Config
+		expectCode codes.Code
+	}{
+		{
+			name:       "WIT-SVIDs disabled",
+			config:     Config{Attestor: fakeAttestor{}},
+			expectCode: codes.Unimplemented,
+		},
+		{
+			name: "reference type not allowed for caller",
+			config: Config{
+				Attestor:       fakeAttestor{},
+				EnableWITSVIDs: true,
+				AllowedReferenceTypesByCaller: map[spiffeid.ID]ReferenceTypePolicy{
+					caller: {Types: map[string]ReferenceTypeAccess{pidType: {}}},
+				},
+			},
+			expectCode: codes.PermissionDenied,
+		},
+		{
+			name:       "attestation error",
+			config:     Config{Attestor: fakeAttestor{err: errors.New("boom")}, EnableWITSVIDs: true},
+			expectCode: codes.Unauthenticated,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := New(tt.config).SubscribeToWITBundles(req, &fakeWITBundlesStream{ctx: brokerCallerContext(caller)})
+			require.Error(t, err)
+			assert.Equal(t, tt.expectCode, status.Code(err))
+		})
+	}
+
+	t.Run("sends JWKS-encoded bundle updates", func(t *testing.T) {
+		bundle := witBundle(t, td)
+		federatedBundle := witBundle(t, federatedTD)
+		bundleCache := cache.NewBundleCache(td, bundle)
+		s := New(Config{
+			Attestor:       fakeAttestor{},
+			Manager:        &fakeWITManager{bundleCache: bundleCache},
+			EnableWITSVIDs: true,
+		})
+
+		ctx, cancel := context.WithTimeout(brokerCallerContext(caller), time.Minute)
+		defer cancel()
+		stream := &fakeWITBundlesStream{ctx: ctx, sentCh: make(chan *broker.SubscribeToWITBundlesResponse, 1)}
+		errCh := make(chan error, 1)
+		go func() { errCh <- s.SubscribeToWITBundles(req, stream) }()
+
+		assertNext := func(bundles ...*spiffebundle.Bundle) {
+			t.Helper()
+			select {
+			case resp := <-stream.sentCh:
+				require.Len(t, resp.Bundles, len(bundles))
+				for _, want := range bundles {
+					jwks, err := bundleutil.Marshal(want, bundleutil.NoX509SVIDKeys(), bundleutil.NoJWTSVIDKeys(), bundleutil.StandardJWKS())
+					require.NoError(t, err)
+					got := resp.Bundles[want.TrustDomain().IDString()]
+					assert.JSONEq(t, string(jwks), got)
+					assert.Contains(t, got, "wit-"+want.TrustDomain().Name())
+					assert.NotContains(t, got, "jwt-"+want.TrustDomain().Name())
+				}
+			case err := <-errCh:
+				require.FailNow(t, "stream ended early", "error: %v", err)
+			}
+		}
+
+		assertNext(bundle)
+
+		bundleCache.Update(map[spiffeid.TrustDomain]*cache.Bundle{td: bundle, federatedTD: federatedBundle})
+		assertNext(bundle, federatedBundle)
+
+		// Removed trust domains are dropped from subsequent responses
+		bundleCache.Update(map[spiffeid.TrustDomain]*cache.Bundle{td: bundle})
+		assertNext(bundle)
+
+		cancel()
+		require.NoError(t, <-errCh)
+	})
 }

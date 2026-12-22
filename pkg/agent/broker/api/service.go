@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/exp/proto/spiffe/broker"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -39,7 +40,11 @@ func RegisterService(s *grpc.Server, service *Service) {
 	broker.RegisterAPIServer(s, service)
 }
 
-// defaultReattestInterval is how often an active X.509-SVID subscription
+// errWITSVIDsDisabled is returned by the WIT-SVID profile RPCs when the
+// profile is not enabled, as mandated by the SPIFFE Broker API specification.
+var errWITSVIDsDisabled = status.Error(codes.Unimplemented, "WIT-SVIDs are not enabled")
+
+// defaultReattestInterval is how often an active SVID subscription
 // re-attests its workload reference. References are not immutable: a
 // Kubernetes object can be deleted or recreated with different attributes,
 // and the selectors attested from it can change while the stream is open. The
@@ -65,7 +70,7 @@ type Config struct {
 	AllowedReferenceTypesByCaller map[spiffeid.ID]ReferenceTypePolicy
 
 	// ReattestInterval is how often workload references are re-attested while
-	// an X.509-SVID subscription is active. Defaults to
+	// an X.509-SVID or WIT-SVID subscription is active. Defaults to
 	// defaultReattestInterval when unset.
 	ReattestInterval time.Duration
 
@@ -73,6 +78,10 @@ type Config struct {
 	// re-attestation interval. Must be in the [0, 1) range. Defaults to
 	// defaultReattestJitter when unset.
 	ReattestJitter *float64
+
+	// EnableWITSVIDs controls whether the WIT-SVID profile is served. Its RPCs
+	// return Unimplemented otherwise.
+	EnableWITSVIDs bool
 
 	// Clock is used for re-attestation timing. Defaults to the system clock.
 	Clock clock.Clock
@@ -98,6 +107,7 @@ func New(config Config) *Service {
 		allowedReferenceTypesByCaller: config.AllowedReferenceTypesByCaller,
 		reattestInterval:              reattestInterval,
 		reattestJitter:                reattestJitter,
+		enableWITSVIDs:                config.EnableWITSVIDs,
 		clock:                         clk,
 	}
 }
@@ -132,6 +142,7 @@ type Service struct {
 	allowedReferenceTypesByCaller map[spiffeid.ID]ReferenceTypePolicy
 	reattestInterval              time.Duration
 	reattestJitter                float64
+	enableWITSVIDs                bool
 	clock                         clock.Clock
 }
 
@@ -215,9 +226,39 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 		return err
 	}
 
+	return streamWorkloadUpdates(ctx, s, log, peer, req.Reference, selectors, s.manager.SubscribeToX509CacheChanges, func(update *cache.X509WorkloadUpdate) error {
+		update.Identities = hintsfilter.FilterIdentities(update.Identities, log)
+		if len(update.Identities) > 0 && !receivedFirstUpdate {
+			// emit latency metric for first update containing an SVID.
+			latency.Measure()
+			receivedFirstUpdate = true
+		}
+
+		return sendX509SVIDResponse(update, stream, log)
+	})
+}
+
+// streamWorkloadUpdates subscribes to the cache updates for the given
+// selectors and passes each of them to send, until the context is done or an
+// error occurs.
+//
+// The reference can resolve to a different selector set over time (for
+// example, a pod is recreated or its labels change), or stop resolving
+// altogether. It is re-attested periodically, either moving the subscription
+// to the new selectors or terminating the stream.
+func streamWorkloadUpdates[Update any](
+	ctx context.Context,
+	s *Service,
+	log logrus.FieldLogger,
+	caller spiffeid.ID,
+	ref *broker.WorkloadReference,
+	selectors []*common.Selector,
+	subscribe func(context.Context, cache.Selectors) (cache.Subscriber[Update], error),
+	send func(*Update) error,
+) error {
 	log.WithField(telemetry.Selectors, selectors).Debug("Subscribing to cache changes")
 
-	subscriber, err := s.manager.SubscribeToX509CacheChanges(ctx, selectors)
+	subscriber, err := subscribe(ctx, selectors)
 	if err != nil {
 		log.WithError(err).Error("Subscribe to cache changes failed")
 		return err
@@ -226,12 +267,8 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 	// finished even after re-attestation swaps it below.
 	defer func() { subscriber.Finish() }()
 
-	// The reference can resolve to a different selector set over time (for
-	// example, a pod is recreated or its labels change), or stop resolving
-	// altogether. Re-attest it periodically and either move the subscription
-	// to the new selectors or terminate the stream.
 	reattest := func() error {
-		newSelectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference)
+		newSelectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, caller), log, ref)
 		if err != nil {
 			return err
 		}
@@ -241,7 +278,7 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 
 		log.WithField(telemetry.Selectors, newSelectors).Debug("Workload reference resolved to new selectors; resubscribing")
 
-		newSubscriber, err := s.manager.SubscribeToX509CacheChanges(ctx, newSelectors)
+		newSubscriber, err := subscribe(ctx, newSelectors)
 		if err != nil {
 			log.WithError(err).Error("Subscribe to cache changes failed")
 			return err
@@ -258,14 +295,7 @@ func (s *Service) SubscribeToX509SVID(req *broker.SubscribeToX509SVIDRequest, st
 	for {
 		select {
 		case update := <-subscriber.Updates():
-			update.Identities = hintsfilter.FilterIdentities(update.Identities, log)
-			if len(update.Identities) > 0 && !receivedFirstUpdate {
-				// emit latency metric for first update containing an SVID.
-				latency.Measure()
-				receivedFirstUpdate = true
-			}
-
-			if err := sendX509SVIDResponse(update, stream, log); err != nil {
+			if err := send(update); err != nil {
 				return err
 			}
 		case <-reattestTimer.C:
@@ -466,6 +496,103 @@ func (s *Service) SubscribeToJWTBundles(req *broker.SubscribeToJWTBundlesRequest
 	}
 }
 
+// SubscribeToWITSVID streams the WIT-SVIDs, and their private keys, of the
+// referenced workload.
+func (s *Service) SubscribeToWITSVID(req *broker.SubscribeToWITSVIDRequest, stream broker.API_SubscribeToWITSVIDServer) error {
+	if !s.enableWITSVIDs {
+		return errWITSVIDsDisabled
+	}
+
+	ctx := stream.Context()
+	log := rpccontext.Logger(ctx)
+
+	if req.SpiffeId != "" {
+		if _, err := spiffeid.FromString(req.SpiffeId); err != nil {
+			log.WithField(telemetry.SPIFFEID, req.SpiffeId).WithError(err).Error("Invalid requested SPIFFE ID")
+			return status.Errorf(codes.InvalidArgument, "invalid requested SPIFFE ID: %v", err)
+		}
+	}
+
+	peer, err := s.getCallerContext(ctx)
+	if err != nil {
+		return err
+	}
+	log = log.WithField("broker_peer", peer.String())
+
+	if err := s.authorizeReferenceType(ctx, peer, req.GetReference().GetReference()); err != nil {
+		return err
+	}
+
+	selectors, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference)
+	if err != nil {
+		return err
+	}
+
+	return streamWorkloadUpdates(ctx, s, log, peer, req.Reference, selectors, s.manager.SubscribeToWITCacheChanges, func(update *cache.WITWorkloadUpdate) error {
+		return sendWITSVIDResponse(update, req.SpiffeId, stream, log)
+	})
+}
+
+// SubscribeToWITBundles streams the WIT bundles, keyed by the SPIFFE ID of the
+// trust domain.
+func (s *Service) SubscribeToWITBundles(req *broker.SubscribeToWITBundlesRequest, stream broker.API_SubscribeToWITBundlesServer) error {
+	if !s.enableWITSVIDs {
+		return errWITSVIDsDisabled
+	}
+
+	ctx := stream.Context()
+	log := rpccontext.Logger(ctx)
+
+	peer, err := s.getCallerContext(ctx)
+	if err != nil {
+		return err
+	}
+	log = log.WithField("broker_peer", peer.String())
+
+	if err := s.authorizeReferenceType(ctx, peer, req.GetReference().GetReference()); err != nil {
+		return err
+	}
+
+	// The bundle response is workload-independent, but per the SPIFFE Broker
+	// API spec the request still identifies a workload. Validate the reference
+	// resolves so a caller can't pull bundles for workloads it can't attest.
+	if _, err := s.constructValidSelectorsFromReference(brokercontext.WithCallerID(ctx, peer), log, req.Reference); err != nil {
+		return err
+	}
+
+	subscriber := s.manager.SubscribeToBundleChanges()
+
+	send := func(bundles map[spiffeid.TrustDomain]*cache.Bundle) error {
+		// Rebuild the map each tick — Next()/Value() return the full set of
+		// trust domains, so reusing the previous map would leave entries for
+		// trust domains that have since been removed.
+		witBundles := make(map[string]string, len(bundles))
+		for td, bundle := range bundles {
+			jwks, err := bundleutil.MarshalWITSVIDBundle(bundle, bundleutil.StandardJWKS())
+			if err != nil {
+				return err
+			}
+			witBundles[td.IDString()] = jwks
+		}
+		return stream.Send(&broker.SubscribeToWITBundlesResponse{Bundles: witBundles})
+	}
+
+	if err := send(subscriber.Value()); err != nil {
+		return err
+	}
+
+	for {
+		select {
+		case <-subscriber.Changes():
+			if err := send(subscriber.Next()); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
 func (s *Service) constructValidSelectorsFromReference(ctx context.Context, log logrus.FieldLogger, ref *broker.WorkloadReference) ([]*common.Selector, error) {
 	if ref == nil {
 		log.Error("No workload reference provided")
@@ -559,6 +686,66 @@ func composeX509SVIDBySelectors(update *cache.X509WorkloadUpdate) (*broker.Subsc
 	}
 
 	return resp, notAfters, nil
+}
+
+func sendWITSVIDResponse(update *cache.WITWorkloadUpdate, spiffeID string, stream broker.API_SubscribeToWITSVIDServer, log logrus.FieldLogger) error {
+	identities := hintsfilter.FilterIdentities(update.Identities, log)
+	resp, err := composeWITSVIDResponse(identities, spiffeID)
+	if err != nil {
+		log.WithError(err).Error("Could not serialize WIT-SVID response")
+		return status.Error(codes.Internal, "could not serialize response")
+	}
+
+	// The specification requires responses to carry at least one WIT-SVID, and
+	// PermissionDenied to be returned if the workload isn't entitled to any.
+	if len(resp.Svids) == 0 {
+		log.Error("No identity issued")
+		return status.Error(codes.PermissionDenied, "no identity issued")
+	}
+
+	if err := stream.Send(resp); err != nil {
+		log.WithError(err).Error("Failed to send WIT-SVID response")
+		return err
+	}
+
+	log = log.WithField(telemetry.Count, len(resp.Svids))
+	for _, svid := range resp.Svids {
+		log.WithField(telemetry.SPIFFEID, svid.SpiffeId).Debug("Fetched WIT-SVID for broker")
+	}
+
+	return nil
+}
+
+// composeWITSVIDResponse builds the response out of the given identities. If
+// spiffeID is set, only the identities with that SPIFFE ID are included.
+func composeWITSVIDResponse(identities []cache.WITIdentity, spiffeID string) (*broker.SubscribeToWITSVIDResponse, error) {
+	resp := &broker.SubscribeToWITSVIDResponse{
+		Svids: make([]*broker.WITSVID, 0, len(identities)),
+	}
+
+	for _, identity := range identities {
+		// Do not send admin nor downstream SVIDs to the caller
+		if identity.Entry.Admin || identity.Entry.Downstream {
+			continue
+		}
+		if spiffeID != "" && identity.Entry.SpiffeId != spiffeID {
+			continue
+		}
+
+		keyJWK, err := (&jose.JSONWebKey{Key: identity.PrivateKey}).MarshalJSON()
+		if err != nil {
+			return nil, fmt.Errorf("marshal key for %v: %w", identity.Entry.SpiffeId, err)
+		}
+
+		resp.Svids = append(resp.Svids, &broker.WITSVID{
+			SpiffeId:   identity.Entry.SpiffeId,
+			WitSvid:    identity.Token,
+			WitSvidKey: string(keyJWK),
+			Hint:       identity.Entry.Hint,
+		})
+	}
+
+	return resp, nil
 }
 
 func marshalBundle(certs []*x509.Certificate) []byte {

@@ -172,7 +172,7 @@ type BrokerConfig struct {
 	// broker endpoint.
 	Brokers []broker.Broker
 
-	// ReattestInterval is how often active X.509-SVID subscriptions re-attest
+	// ReattestInterval is how often active SVID subscriptions re-attest
 	// their workload reference. Zero uses the default.
 	ReattestInterval time.Duration
 
