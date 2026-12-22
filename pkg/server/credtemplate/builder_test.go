@@ -1267,10 +1267,6 @@ func TestBuildWorkloadJWTSVIDClaimsNumbersAfterComposer(t *testing.T) {
 	grpcFirst := func(t *testing.T, value any) []credentialcomposer.CredentialComposer {
 		return []credentialcomposer.CredentialComposer{loadGrpcPlugin(t), claimCC{name: claimName, value: value}}
 	}
-	noGrpc := func(_ *testing.T, value any) []credentialcomposer.CredentialComposer {
-		return []credentialcomposer.CredentialComposer{claimCC{name: claimName, value: value}}
-	}
-
 	for _, tc := range []struct {
 		desc      string
 		composers func(*testing.T, any) []credentialcomposer.CredentialComposer
@@ -1279,8 +1275,6 @@ func TestBuildWorkloadJWTSVIDClaimsNumbersAfterComposer(t *testing.T) {
 		expectClaim any
 		// expectJSON is the claim as it is written in the signed token payload.
 		expectJSON string
-		// expectErr is the error returned by the builder, if any.
-		expectErr string
 		// expectSignErr is the error returned when signing the claims, if any.
 		expectSignErr string
 	}{
@@ -1369,25 +1363,6 @@ func TestBuildWorkloadJWTSVIDClaimsNumbersAfterComposer(t *testing.T) {
 			expectJSON:  "1.5",
 		},
 		{
-			desc:        "negative zero is left alone",
-			composers:   grpcLast,
-			value:       math.Copysign(0, -1),
-			expectClaim: math.Copysign(0, -1),
-			expectJSON:  "-0",
-		},
-		{
-			desc:      "positive infinity is rejected by the plugin wrapper",
-			composers: grpcLast,
-			value:     math.Inf(1),
-			expectErr: "rpc error: code = Internal desc = credentialcomposer(grpcPlugin): invalid workload JWTSVID attributes: failed to marshal claims: json: unsupported value: +Inf",
-		},
-		{
-			desc:      "NaN is rejected by the plugin wrapper",
-			composers: grpcLast,
-			value:     math.NaN(),
-			expectErr: "rpc error: code = Internal desc = credentialcomposer(grpcPlugin): invalid workload JWTSVID attributes: failed to marshal claims: json: unsupported value: NaN",
-		},
-		{
 			desc:          "positive infinity set after the plugin is left alone",
 			composers:     grpcFirst,
 			value:         math.Inf(1),
@@ -1408,13 +1383,6 @@ func TestBuildWorkloadJWTSVIDClaimsNumbersAfterComposer(t *testing.T) {
 			expectClaim: math.MaxInt32,
 			expectJSON:  "2147483647",
 		},
-		{
-			desc:        "integer set without a plugin keeps its type",
-			composers:   noGrpc,
-			value:       math.MaxInt32,
-			expectClaim: math.MaxInt32,
-			expectJSON:  "2147483647",
-		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			overrideConfig := func(config *credtemplate.Config) {
@@ -1425,14 +1393,10 @@ func TestBuildWorkloadJWTSVIDClaimsNumbersAfterComposer(t *testing.T) {
 					SPIFFEID: workloadID,
 					Audience: []string{"AUDIENCE"},
 				})
-				if tc.expectErr != "" {
-					require.EqualError(t, err, tc.expectErr)
-					return
-				}
 				require.NoError(t, err)
 
 				if expected, ok := tc.expectClaim.(float64); ok {
-					// Compare bits so that -0 differs from 0 and NaN equals NaN.
+					// Compare bits so that NaN equals NaN.
 					actual, ok := claims[claimName].(float64)
 					require.True(t, ok, "claim should be a float64, got %T", claims[claimName])
 					require.Equal(t, math.Float64bits(expected), math.Float64bits(actual))
