@@ -118,7 +118,7 @@ When `experimental.require_pq_kem` is enabled, it overrides `min_tls_version` an
 | `named_pipe_name`              | Pipe name to bind the SPIRE Agent Workload API and SDS named pipe (Windows only). The named pipe is exposed unless both `disable_workload_api` and `disable_sds_api` are `true`.    | \spire-agent\public\api |
 | `sync_interval`                | Sync interval with SPIRE server with exponential backoff                                                                                                                            | 5 sec                   |
 | `require_pq_kem`               | Require post-quantum-safe KEM on outbound gRPC and terminating listeners.                                                                                                           | false                   |
-| `enable_wit_svids`             | Mint WIT-SVIDs and serve them over the Workload API                                                                                                                                 | false                   |
+| `enable_wit_svids`             | Mint WIT-SVIDs and serve them over the Workload API and the SPIFFE Broker API                                                                                                       | false                   |
 | `enable_yaml_config`           | Must be set to true to use a YAML configuration file; only available in YAML. See [YAML Configuration](yaml_configuration.md).                                                      | false                   |
 | `wit_svid_cache_max_size`      | Soft limit of max number of WIT-SVIDs that would be stored in LRU cache. Only used when WIT-SVIDs are enabled                                                                       | 1000                    |
 | `jwt_svid_cache_hit_timeout`   | Custom gRPC timeout (between 5 and 30s) when retrieving a NewJWTSVID when a valid JWT-SVID in cache                                                                                 | 30s                     |
@@ -785,7 +785,7 @@ its plugin-level `experimental.broker` block is required for every reference typ
 `KubernetesObjectReference`. Set `experimental.broker.access_policy = "permissive"` to
 skip those checks. The setting is required; there is no default.
 
-While an X.509-SVID subscription is open, the agent periodically re-attests
+While an X.509-SVID or WIT-SVID subscription is open, the agent periodically re-attests
 the workload reference: every 10 minutes by default, with 10% jitter. Both
 are configurable with `reattest_interval` and `reattest_jitter` in the
 `broker` block; `reattest_interval` must be at least 1 minute. This makes the
@@ -795,6 +795,10 @@ UID or different labels, and terminates the stream with
 `NotFound`/`PermissionDenied` once the referenced object no longer exists or is
 no longer entitled. JWT-SVID fetches are unary and therefore re-attest the
 reference on every call.
+
+The WIT-SVID profile (`SubscribeToWITSVID` and `SubscribeToWITBundles`) is
+optional in the specification and is only served when the `enable_wit_svids`
+experimental option is set. Otherwise, its RPCs fail with `Unimplemented`.
 
 ### Transport and authentication
 

@@ -30,3 +30,26 @@ fi
     || fail-now "broker failed to fetch SVID via pod UID object reference"
 
 log-success "broker fetched target-pod SVID via KubernetesObjectReference by name and UID"
+
+log-info "Test: broker fetches target-pod WIT-SVID and WIT bundles via KubernetesObjectReference (pods/core)"
+
+./bin/kubectl -nspire exec -t broker -- /brokerclient \
+    -profile wit \
+    -ref-type object \
+    -plural pods -group core \
+    -namespace spire -name target-pod \
+    -expected-spiffe spiffe://example.org/target-pod \
+    || fail-now "broker failed to fetch WIT-SVID via pod object reference"
+
+log-info "Test: broker is denied a WIT-SVID for a SPIFFE ID target-pod is not entitled to"
+
+./bin/kubectl -nspire exec -t broker -- /brokerclient \
+    -profile wit \
+    -request-spiffe spiffe://example.org/same-node-target-pod \
+    -ref-type object \
+    -plural pods -group core \
+    -namespace spire -name target-pod \
+    -expect-err PermissionDenied \
+    || fail-now "broker did not get PermissionDenied for a WIT-SVID target-pod is not entitled to"
+
+log-success "broker fetched target-pod WIT-SVID via KubernetesObjectReference"

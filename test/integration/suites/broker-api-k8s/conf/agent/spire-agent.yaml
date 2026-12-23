@@ -94,6 +94,9 @@ data:
       trust_domain = "example.org"
 
       experimental {
+        # Serve the WIT-SVID profile, including over the Broker API.
+        enable_wit_svids = true
+
         # Enable the SPIFFE Broker API endpoint on both a UDS (for local
         # brokers) and a TCP listener (for remote brokers). The TCP port
         # is fronted by the spire-broker Service. Each authorized broker

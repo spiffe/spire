@@ -332,6 +332,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			TLSPolicy:        a.c.TLSPolicy,
 			ReattestInterval: a.c.Broker.ReattestInterval,
 			ReattestJitter:   a.c.Broker.ReattestJitter,
+			EnableWITSVIDs:   a.c.EnableWITSVIDs,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to create broker endpoints: %w", err)

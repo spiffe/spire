@@ -159,7 +159,7 @@ type brokerHCLConfig struct {
 	// Works on both POSIX and Windows.
 	BindAddress string `hcl:"bind_address" yaml:"bind_address"`
 
-	// ReattestInterval is how often active X.509-SVID subscriptions re-attest
+	// ReattestInterval is how often active SVID subscriptions re-attest
 	// their workload reference. Defaults to 10 minutes and must be at least
 	// 1 minute.
 	ReattestInterval string `hcl:"reattest_interval" yaml:"reattest_interval"`
