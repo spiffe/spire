@@ -1,5 +1,89 @@
 # Changelog
 
+## [1.17.0] - 2026-12-21
+
+### Added
+
+- `replica_regions` option in the `aws_kms` KeyManager plugin to create multi-Region keys and replicate them into other regions, for disaster recovery with a cold standby server (#7262)
+- `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types in the `aws_kms` KeyManager plugin (#7530)
+- Support for the `wit_svid_ttl` field of registration entries in the Entry API, which was previously rejected as not supported, and a `-witSVIDTTL` flag in the `spire-server entry create` and `spire-server entry update` commands to set it. It sets the TTL of the WIT-SVIDs issued for the entry (#7538)
+- `-keyType` flag in the `spire-server x509 mint` command to choose the key type of the minted X509-SVID (#7541)
+- `enable_spiffe_bundle_endpoint` option in the OIDC Discovery Provider to serve the trust bundle in the SPIFFE bundle format at `/spiffe/bundle`, so that it can be used as a federation bundle endpoint (#7508)
+- Workload connection tracking based on the pidfd of the socket peer, used by the agent on Linux kernels that support `SO_PEERPIDFD`. It detects workload exit without relying on the PID, which could be reused by another process (#7499)
+- `allow_pidfd_uid_gid_mismatch` agent option to skip the workload peer UID/GID check on connections that are tracked with a pidfd, as needed by gVisor workloads, along with documentation for attesting gVisor workloads (#7499, #7533)
+- Experimental `api_server.cache.rest_mapper_refresh_interval` option in the `k8s` workload attestor to control how often Kubernetes API discovery is refreshed for cached object-reference lookups (#7424)
+- `ca` alert type on the server log records emitted when CA, JWT key or WIT key rotation keeps failing (#7509)
+- `federation` alert type on the server log records emitted when the refresh of a federated bundle is overdue (#7487)
+
+### Changed
+
+- The default ECDSA key type is now `ec-p384` instead of `ec-p256`. This applies to the `ca_key_type` and `jwt_key_type` server options, the experimental `wit_key_type` server option, the `agent_svid_key_type` and `workload_x509_svid_key_type` agent options, and the `spire-server x509 mint` and `spire-server wit mint` commands, the latter now defaulting to the `ES384` signing algorithm. Deployments that do not set these options start using P-384 keys as keys are rotated, and can keep the previous behavior by setting them to `ec-p256`. JWT-SVIDs and WITs are then signed with `ES384`, and setting `jwt_key_type` or `wit_key_type` to `ec-p256` keeps `ES256` (#7507)
+- The agent no longer caches an X509-SVID whose SPIFFE ID does not match the registration entry it was requested for, which could happen when the signing server had not yet synced an entry update (#7493)
+- Updated Go to 1.27.5 (#7523)
+
+### Fixed
+
+- The agent now reports the status returned by the server, instead of `EOF`, when an entry sync is rejected (#7546)
+- The `aws_kms` KeyManager plugin now deletes the KMS key it created when it fails to finish generating it, instead of leaving it behind (#7492)
+- The `docker` and `k8s` workload attestors no longer fail with `multiple container IDs found` when the workload has cgroup entries without a container ID (#7447)
+- The `sshpop` node attestor now skips comments and blank lines in the `cert_authorities_path` file instead of failing to load it (#7524)
+- `prune_attested_nodes_expired_for` and the `-expiredFor` flag of `spire-server agent purge` now reject negative durations, which selected agents whose SVID had not expired yet (#7527)
+- `spire-agent api watch` now prints the hint of each X509-SVID (#7534)
+- The Prometheus telemetry sink now accepts an unbracketed IPv6 address as its `host` (#7526)
+- Health checks no longer log spurious failures while the server or agent is shutting down (#7427)
+- The OIDC Discovery Provider now reports why an invalid `jwks_uri` was rejected (#7516)
+- The `x509pop` node attestor documentation now refers to the `spiffe_prefix` option by its real name, instead of `svid_prefix` (#7514)
+
+## [1.16.1] - 2026-12-12
+
+### Added
+
+- `k8s_clustertrustbundle` BundlePublisher plugin to publish the X.509 authorities of the trust bundle in a Kubernetes ClusterTrustBundle (#7411)
+- Experimental `sql_v2` DataStore plugin, a GORM v2 implementation of the `sql` datastore that uses the same database schema (#7350, #7385, #7420, #7457, #7472, #7473)
+- Experimental support for YAML configuration files in SPIRE Server and SPIRE Agent (#7421)
+- `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types for `ca_key_type`, `jwt_key_type` and `workload_x509_svid_key_type`, supported by the `disk` and `memory` KeyManager plugins (#7436)
+- `agent_svid_key_type` agent option to configure the key type of the agent X.509-SVID (#7503)
+- `rsa-4096` key type for the `workload_x509_svid_key_type` agent option (#7505)
+- `windows:service_name` selector and `enable_service_discovery` option in the `windows` workload attestor to attest workloads running as Windows services (#7204, #7451)
+- `partitions` option in the `aws_iid` node attestor to attest nodes from more than one AWS partition, and support for web identity credentials (#7388)
+- `hash_algorithm` option in the `x509pop` node attestor to use SHA-384 in the challenge (#7403)
+- `oidc_jwks` bundle format in the `aws_s3`, `gcp_cloudstorage`, `azure_blob` and `k8s_configmap` BundlePublisher plugins to publish an OIDC-compatible JWKS (#7376)
+- `public_key_paths` option in the sigstore configuration of the `k8s` and `docker` workload attestors to verify key-based signatures (#7369)
+- Verification of sigstore bundles stored as OCI 1.1 referrers in the `k8s` and `docker` workload attestors, along with a `trusted_root_path` option (#7394)
+- Warnings, marked with the `shortened_lifetime` alert type, when requested SVID TTLs or CA lifetimes exceed what the signing authority can support (#7382, #7386)
+- `agent_identity` alert type on the agent log records emitted when the agent loses its identity (#7417)
+- `synchronize` alert type on the agent log records emitted when synchronization with the server keeps failing (#7495)
+
+### Changed
+
+- The server now verifies CSR signatures before issuing or renewing agent X.509-SVIDs (#7415)
+- Bundle endpoint and `trust_bundle_url` responses larger than 4 MiB are now rejected (#7383)
+- The Broker API periodically re-attests the workload reference of open X.509-SVID subscriptions, configurable with the `reattest_interval` and `reattest_jitter` options (#7368)
+- The agent no longer renews or keeps cached X.509-SVIDs of entries that have X.509-SVID prefetch disabled and no subscribers (#7409, #7467)
+- `FetchJWTBundles` and `ValidateJWTSVID` in the Workload API now react only to entry and bundle updates, instead of every workload update (#7333)
+- The `azure_msi` node attestor accepts `subscription_id` with the default credential, so the server can run where IMDS is not available (#7433)
+- The `tpm_devid` node attestor creates the attestation key under an ECC storage parent, reducing attestation time on discrete TPMs (#7329)
+- Updated Go to 1.27.4 (#7412)
+
+### Fixed
+
+- The server no longer prepares a new CA on every restart when the upstream authority derives the subject key ID with a different hash than SPIRE (#7462)
+- The agent Delegated Identity API no longer keeps streaming the bundles of removed federated trust domains (#7477)
+- Renewing a JWT-SVID no longer evicts an unrelated entry when the agent JWT-SVID cache is at capacity (#7475)
+- The agent no longer gets stuck when the API version of a Kubernetes resource referenced through the Broker API changes (#7422)
+- The Broker API now honors the requested SPIFFE ID when fetching JWT-SVIDs (#7387)
+- Broker API calls now emit connection metrics instead of logging an `unrecognized service for connection metrics` error (#7434)
+- Federated bundle fetches are now canceled when the federation relationship is removed or the server shuts down, and time out after 5 minutes (#7448)
+- Federated bundles that have not changed are no longer rewritten on every refresh, and `spire-server bundle show` now displays their sequence number (#7364)
+- `ListAgents` and `CountAgents` now reject an unparsable `by_expires_before` filter instead of returning every agent (#7459)
+- `spire-server entry update` now honors `false` values for the `-disableX509SVIDPrefetch` and `-jwtSVIDIncludeJTI` flags (#7402)
+- `spire-server x509 mint`, `jwt mint` and `wit mint` no longer warn that the lifetime was capped when it was not (#7441)
+- The server no longer fails to start when `file_sync_interval` is omitted from `serving_cert_file` in the `https_web` bundle endpoint profile (#7438)
+- Invalid `ready_path` and `live_path` health check values now produce a configuration error instead of a panic (#7443)
+- `spire-server validate` now reports invalid authentication configuration in the `vault` UpstreamAuthority and `hashicorp_vault` KeyManager plugins (#7445)
+- Data race in the keys handler of the OIDC Discovery Provider (#7469)
+- The bundle endpoint and the OIDC Discovery Provider now set the `Allow` header on 405 responses (#7380, #7405)
+
 ## [1.16.0] - 2026-11-05
 
 ### Added

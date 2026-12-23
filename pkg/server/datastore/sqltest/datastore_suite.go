@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -2622,6 +2623,7 @@ func (s *Suite) TestCreateOrReturnRegistrationEntry() {
 				},
 				X509SvidTtl: 1,
 				JwtSvidTtl:  1,
+				WitSvidTtl:  1,
 				DnsNames: []string{
 					"abcd.efg",
 					"somehost",
@@ -3684,10 +3686,12 @@ func (s *Suite) TestUpdateRegistrationEntry() {
 		ParentId:    "spiffe://example.org/bar",
 		X509SvidTtl: 1,
 		JwtSvidTtl:  20,
+		WitSvidTtl:  30,
 	})
 
 	entry.X509SvidTtl = 11
 	entry.JwtSvidTtl = 21
+	entry.WitSvidTtl = 31
 	entry.Admin = true
 	entry.Downstream = true
 	entry.Hint = "internal"
@@ -3697,6 +3701,7 @@ func (s *Suite) TestUpdateRegistrationEntry() {
 	// Verify output has expected values
 	s.Require().Equal(int32(11), updatedRegistrationEntry.X509SvidTtl)
 	s.Require().Equal(int32(21), updatedRegistrationEntry.JwtSvidTtl)
+	s.Require().Equal(int32(31), updatedRegistrationEntry.WitSvidTtl)
 	s.Require().True(updatedRegistrationEntry.Admin)
 	s.Require().True(updatedRegistrationEntry.Downstream)
 	s.Require().Equal("internal", updatedRegistrationEntry.Hint)
@@ -3761,6 +3766,7 @@ func (s *Suite) TestUpdateRegistrationEntryWithMask() {
 		SpiffeId:      "spiffe://example.org/oldSpiffeId",
 		X509SvidTtl:   1000,
 		JwtSvidTtl:    3000,
+		WitSvidTtl:    5000,
 		Selectors:     []*common.Selector{{Type: "Type1", Value: "Value1"}},
 		FederatesWith: []string{"spiffe://dom1.org"},
 		Admin:         false,
@@ -3774,6 +3780,7 @@ func (s *Suite) TestUpdateRegistrationEntryWithMask() {
 		SpiffeId:      "spiffe://example.org/newSpiffeId",
 		X509SvidTtl:   4000,
 		JwtSvidTtl:    6000,
+		WitSvidTtl:    7000,
 		Selectors:     []*common.Selector{{Type: "Type2", Value: "Value2"}},
 		FederatesWith: []string{"spiffe://dom2.org"},
 		Admin:         false,
@@ -3895,7 +3902,19 @@ func (s *Suite) TestUpdateRegistrationEntryWithMask() {
 			update: func(e *common.RegistrationEntry) { e.JwtSvidTtl = badEntry.JwtSvidTtl },
 			result: func(e *common.RegistrationEntry) {},
 		},
-		// WIT SVID TTL FIELD -- This field is validated but not written yet, so only test bad data
+		// WIT SVID TTL FIELD -- This field is validated so we check with good and bad data
+		{
+			name:   "Update WIT SVID TTL, Good Data, Mask True",
+			mask:   &common.RegistrationEntryMask{WitSvidTtl: true},
+			update: func(e *common.RegistrationEntry) { e.WitSvidTtl = newEntry.WitSvidTtl },
+			result: func(e *common.RegistrationEntry) { e.WitSvidTtl = newEntry.WitSvidTtl },
+		},
+		{
+			name:   "Update WIT SVID TTL, Good Data, Mask False",
+			mask:   &common.RegistrationEntryMask{WitSvidTtl: false},
+			update: func(e *common.RegistrationEntry) { e.WitSvidTtl = newEntry.WitSvidTtl },
+			result: func(e *common.RegistrationEntry) {},
+		},
 		{
 			name:   "Update WIT SVID TTL, Bad Data, Mask True",
 			mask:   &common.RegistrationEntryMask{WitSvidTtl: true},
@@ -5729,7 +5748,7 @@ func (s *Suite) TestSetCAJournal() {
 			code: codes.NotFound,
 			msg:  "datastore-sql: record not found",
 			caJournal: &datastore.CAJournal{
-				ID:                    999,
+				JournalID:             "6e9b5e0d-9d1a-4c1e-8b2f-2f0f0a3b7c11",
 				Data:                  []byte("test data"),
 				ActiveX509AuthorityID: "x509-authority-id",
 			},
@@ -5746,8 +5765,8 @@ func (s *Suite) TestSetCAJournal() {
 			}
 
 			assertCAJournal(t, tt.caJournal, caJournal)
-			require.NotZero(t, caJournal.ID)
-			s.requireCAJournalIDUnset(caJournal.ID)
+			_, err = uuid.FromString(caJournal.JournalID)
+			require.NoError(t, err)
 		})
 	}
 }
@@ -5758,54 +5777,130 @@ func (s *Suite) TestSetCAJournalUpdatesInPlace() {
 		ActiveX509AuthorityID: "x509-authority-1",
 	})
 	s.Require().NoError(err)
-	s.Require().NotZero(created.ID)
-	s.requireCAJournalIDUnset(created.ID)
+	s.Require().NotEmpty(created.JournalID)
+	s.Require().Equal(created.JournalID, s.storedCAJournalID(created.JournalID))
 
 	updated, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
-		ID:                    created.ID,
+		JournalID:             created.JournalID,
 		Data:                  []byte("second"),
 		ActiveX509AuthorityID: "x509-authority-2",
 	})
 	s.Require().NoError(err)
-	s.Require().Equal(created.ID, updated.ID)
-	s.requireCAJournalIDUnset(updated.ID)
+	s.Require().Equal(created.JournalID, updated.JournalID)
 	s.Require().Equal([]byte("second"), updated.Data)
 	s.Require().Equal(1, s.countCAJournals())
 }
 
 func (s *Suite) TestCAJournalWithoutJournalID() {
-	query := s.ds.Rebind("INSERT INTO ca_journals(data, active_x509_authority_id) VALUES (?, ?)")
-	s.Require().NoError(s.ds.RawExec(query, []byte("first"), "x509-authority-1"))
+	// Records created by servers older than v1.17.0 have no journal ID.
+	s.insertCAJournalWithoutJournalID([]byte("first"), "x509-authority-1")
 
-	var row struct{ ID uint }
+	var row struct {
+		ID uint `gorm:"column:id"`
+	}
 	s.Require().NoError(s.ds.RawScan(&row, "SELECT id FROM ca_journals"))
+	expectedJournalID := strconv.FormatUint(uint64(row.ID), 10)
 
 	caJournal, err := s.ds.FetchCAJournal(ctx, "x509-authority-1")
 	s.Require().NoError(err)
-	s.Require().Equal(row.ID, caJournal.ID)
+	s.Require().Equal(expectedJournalID, caJournal.JournalID)
 
 	updated, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
-		ID:                    caJournal.ID,
+		JournalID:             caJournal.JournalID,
 		Data:                  []byte("second"),
 		ActiveX509AuthorityID: "x509-authority-2",
 	})
 	s.Require().NoError(err)
-	s.Require().Equal(row.ID, updated.ID)
-	s.requireCAJournalIDUnset(updated.ID)
+	s.Require().Equal(expectedJournalID, updated.JournalID)
 	s.Require().Equal([]byte("second"), updated.Data)
 	s.Require().Equal(1, s.countCAJournals())
 
+	// The fallback journal ID is persisted once the record is updated.
+	s.Require().Equal(expectedJournalID, s.storedCAJournalID(expectedJournalID))
+
 	fetched, err := s.ds.FetchCAJournal(ctx, "x509-authority-2")
 	s.Require().NoError(err)
-	s.Require().Equal(row.ID, fetched.ID)
+	s.Require().Equal(updated, fetched)
 }
 
-func (s *Suite) requireCAJournalIDUnset(id uint) {
+func (s *Suite) TestSetCAJournalAdoptsRecordWithoutJournalID() {
+	s.insertCAJournalWithoutJournalID([]byte("first"), "x509-authority-1")
+
+	updated, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
+		Data:                  []byte("second"),
+		ActiveX509AuthorityID: "x509-authority-1",
+	})
+	s.Require().NoError(err)
+	s.Require().NotEmpty(updated.JournalID)
+	s.Require().Equal([]byte("second"), updated.Data)
+	s.Require().Equal(1, s.countCAJournals())
+	s.Require().Equal(updated.JournalID, s.storedCAJournalID(updated.JournalID))
+}
+
+func (s *Suite) TestSetCAJournalAdoptsRecordWithJournalID() {
+	// A server whose create committed but whose response was lost creates
+	// again for the same X509 authority. It gets the record it already wrote.
+	created, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
+		Data:                  []byte("first"),
+		ActiveX509AuthorityID: "x509-authority-1",
+	})
+	s.Require().NoError(err)
+
+	again, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
+		Data:                  []byte("second"),
+		ActiveX509AuthorityID: "x509-authority-1",
+	})
+	s.Require().NoError(err)
+	s.Require().Equal(created.JournalID, again.JournalID)
+	s.Require().Equal([]byte("second"), again.Data)
+	s.Require().Equal(1, s.countCAJournals())
+}
+
+func (s *Suite) TestSetCAJournalFallbackIgnoresRecordWithJournalID() {
+	created, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
+		Data:                  []byte("first"),
+		ActiveX509AuthorityID: "x509-authority-1",
+	})
+	s.Require().NoError(err)
+
+	var row struct {
+		ID uint `gorm:"column:id"`
+	}
+	s.Require().NoError(s.ds.RawScan(&row, fmt.Sprintf("SELECT id FROM ca_journals WHERE journal_id = '%s'", created.JournalID)))
+
+	// The primary key only identifies records that have no journal ID, and an
+	// unknown primary key identifies nothing.
+	for _, journalID := range []string{strconv.FormatUint(uint64(row.ID), 10), "999"} {
+		caJournal, err := s.ds.SetCAJournal(ctx, &datastore.CAJournal{
+			JournalID:             journalID,
+			Data:                  []byte("second"),
+			ActiveX509AuthorityID: "x509-authority-2",
+		})
+		spiretest.RequireGRPCStatus(s.T(), err, codes.NotFound, "datastore-sql: record not found")
+		s.Require().Nil(caJournal)
+	}
+
+	fetched, err := s.ds.FetchCAJournal(ctx, "x509-authority-1")
+	s.Require().NoError(err)
+	s.Require().Equal(created, fetched)
+	s.Require().Equal(1, s.countCAJournals())
+}
+
+func (s *Suite) insertCAJournalWithoutJournalID(data []byte, activeX509AuthorityID string) {
+	query := s.ds.Rebind("INSERT INTO ca_journals(data, active_x509_authority_id) VALUES (?, ?)")
+	s.Require().NoError(s.ds.RawExec(query, data, activeX509AuthorityID))
+}
+
+// storedCAJournalID returns the journal_id column of the record that has the
+// given journal ID, failing if there is none.
+func (s *Suite) storedCAJournalID(journalID string) string {
 	var row struct {
 		JournalID sql.NullString `gorm:"column:journal_id"`
 	}
-	s.Require().NoError(s.ds.RawScan(&row, fmt.Sprintf("SELECT journal_id FROM ca_journals WHERE id = %d", id)))
-	s.Require().False(row.JournalID.Valid)
+	query := fmt.Sprintf("SELECT journal_id FROM ca_journals WHERE journal_id = '%s'", journalID)
+	s.Require().NoError(s.ds.RawScan(&row, query))
+	s.Require().True(row.JournalID.Valid)
+	return row.JournalID.String
 }
 
 func (s *Suite) countCAJournals() int {
@@ -6185,8 +6280,8 @@ func assertCAJournal(t *testing.T, exp, actual *datastore.CAJournal) {
 		assert.Nil(t, actual)
 		return
 	}
-	if exp.ID != 0 {
-		assert.Equal(t, exp.ID, actual.ID)
+	if exp.JournalID != "" {
+		assert.Equal(t, exp.JournalID, actual.JournalID)
 	}
 	assert.Equal(t, exp.ActiveX509AuthorityID, actual.ActiveX509AuthorityID)
 	assert.Equal(t, exp.Data, actual.Data)

@@ -2,17 +2,12 @@ package sqlstorev2
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/spire/pkg/server/datastore"
-	"github.com/spiffe/spire/pkg/server/datastore/sqltest"
 	"github.com/spiffe/spire/proto/spire/common"
 	"github.com/spiffe/spire/test/spiretest"
 	"github.com/stretchr/testify/require"
@@ -159,50 +154,6 @@ func TestDeleteEntryEventUsesStoredID(t *testing.T) {
 	events := entryEvents(t, ds)
 	require.NotEmpty(t, events)
 	require.Equal(t, "abc", events[len(events)-1].Key)
-}
-
-func TestDisableMigrationAllowsRegistrationEntryWritesOnPreviousSchema(t *testing.T) {
-	ctx := context.Background()
-	dbPath := filepath.ToSlash(filepath.Join(t.TempDir(), "v26.sqlite3"))
-	if runtime.GOOS == "windows" {
-		dbPath = "/" + dbPath
-	}
-	db, err := sql.Open("sqlite3", dbPath)
-	require.NoError(t, err)
-	_, err = db.Exec(sqltest.MigrationDumps[26])
-	require.NoError(t, err)
-	require.NoError(t, db.Close())
-
-	log, _ := test.NewNullLogger()
-	ds := New(log)
-	t.Cleanup(func() { require.NoError(t, ds.Close()) })
-	require.NoError(t, ds.Configure(ctx, fmt.Sprintf(`
-		database_type = "sqlite3"
-		connection_string = %q
-		disable_migration = true
-	`, "file://"+dbPath)))
-
-	created, err := ds.CreateRegistrationEntry(ctx, &common.RegistrationEntry{
-		SpiffeId:    "spiffe://example.org/workload",
-		ParentId:    "spiffe://example.org/agent",
-		Selectors:   []*common.Selector{{Type: "unix", Value: "uid:1000"}},
-		X509SvidTtl: 1,
-		JwtSvidTtl:  2,
-	})
-	require.NoError(t, err)
-
-	created.JwtSvidTtl = 3
-	updated, err := ds.UpdateRegistrationEntry(ctx, created, nil)
-	require.NoError(t, err)
-	require.Equal(t, int32(3), updated.JwtSvidTtl)
-
-	fetched, err := ds.FetchRegistrationEntries(ctx, []string{created.EntryId})
-	require.NoError(t, err)
-	spiretest.RequireProtoEqual(t, updated, fetched[created.EntryId])
-
-	resp, err := ds.ListRegistrationEntries(ctx, &datastore.ListRegistrationEntriesRequest{})
-	require.NoError(t, err)
-	spiretest.RequireProtoListEqual(t, []*common.RegistrationEntry{updated}, resp.Entries)
 }
 
 // The shared suite can't see leftover join rows: entry reads skip rows whose

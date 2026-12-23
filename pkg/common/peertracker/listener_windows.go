@@ -17,7 +17,7 @@ func (lf *ListenerFactory) ListenPipe(pipe string, pipeConfig *winio.PipeConfig)
 		lf.NewPipeListener = winio.ListenPipe
 	}
 	if lf.NewTracker == nil {
-		lf.NewTracker = NewTracker
+		lf.NewTracker = Config{}.NewTracker
 	}
 	if lf.Log == nil {
 		lf.Log = newNoopLogger()

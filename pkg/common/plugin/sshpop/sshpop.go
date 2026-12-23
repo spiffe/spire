@@ -272,7 +272,10 @@ func pubkeysFromPath(pubkeysPath string) ([]string, error) {
 	splitPubkeys := strings.Split(string(pubkeysBytes), "\n")
 	var pubkeys []string
 	for _, pubkey := range splitPubkeys {
-		if pubkey == "" {
+		// As in the authorized_keys format, blank lines and lines starting
+		// with "#" are ignored.
+		pubkey = strings.TrimSpace(pubkey)
+		if pubkey == "" || strings.HasPrefix(pubkey, "#") {
 			continue
 		}
 		pubkeys = append(pubkeys, pubkey)

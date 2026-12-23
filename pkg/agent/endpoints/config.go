@@ -60,6 +60,8 @@ type Config struct {
 
 	TrustDomain spiffeid.TrustDomain
 
+	AllowPIDFDUIDGIDMismatch bool
+
 	DisableWorkloadAPI bool
 
 	DisableSDSAPI bool

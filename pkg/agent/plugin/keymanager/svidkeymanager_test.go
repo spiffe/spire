@@ -51,7 +51,7 @@ func TestSVIDKeyManagerWithKeyType(t *testing.T) {
 		name    string
 		keyType keymanager.KeyType
 	}{
-		{name: "default (ECP256)", keyType: keymanager.KeyTypeUnset},
+		{name: "default (ECP384)", keyType: keymanager.KeyTypeUnset},
 		{name: "ECP256", keyType: keymanager.ECP256},
 		{name: "ECP384", keyType: keymanager.ECP384},
 		{name: "RSA2048", keyType: keymanager.RSA2048},

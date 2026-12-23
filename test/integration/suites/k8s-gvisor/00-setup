@@ -1,0 +1,54 @@
+#!/bin/bash
+
+# Create a temporary path that will be added to the PATH to avoid picking up
+# binaries from the environment that aren't a version match.
+mkdir -p ./bin
+
+KIND_PATH=./bin/kind
+KUBECTL_PATH=./bin/kubectl
+
+# gVisor release installed in the kind node. When bumping it, update the
+# SHA-512 of each architecture's gvisor.tar.bz2 below, from the release's
+# gvisor.tar.bz2.sha512 files.
+GVISOR_VERSION=20261130.0
+GVISOR_SHA512_x86_64=8f8f9763dc3dc7df0962ad1cd694d06542154f9b56bfc5d385d94efb698a55e5bef9835841840f173725c3a8f029c33d786f6902225dbd05edeb5984fa2c2a55
+GVISOR_SHA512_aarch64=a4b84d18a5908a9aecf9fc4267d0832d8232a7cb199bd0b29a71c7f08aace9935a2fc98f543b29ac1479524a59a2837ba5e1716d2cf81cf1d0714cb83d07c617
+
+# Download kind at the expected version at the given path.
+download-kind "${KIND_PATH}"
+
+# Download kubectl at the expected version.
+download-kubectl "${KUBECTL_PATH}"
+
+# Download runsc and its containerd shim; kind mounts them into the node.
+ARCH=$(uname -m)
+case "${ARCH}" in
+    x86_64) GVISOR_SHA512=${GVISOR_SHA512_x86_64} ;;
+    aarch64) GVISOR_SHA512=${GVISOR_SHA512_aarch64} ;;
+    *) fail-now "no gVisor checksum for ${ARCH}" ;;
+esac
+GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
+mkdir -p ./conf/gvisor/bin
+(
+    cd ./conf/gvisor || exit 1
+    curl-with-retry -sSfLO "${GVISOR_URL}/gvisor.tar.bz2" || exit 1
+    echo "${GVISOR_SHA512}  gvisor.tar.bz2" | sha512sum -c - || exit 1
+    # runsc expects its sidecar binaries in gvisor-bin/ next to itself.
+    tar -xjf gvisor.tar.bz2 -C bin || exit 1
+) || fail-now "unable to download gVisor ${GVISOR_VERSION} for ${ARCH}"
+
+# kind needs absolute host paths for the mounts.
+sed -i.bak "s#CONFDIR#${PWD}/conf#g" conf/kind-config.yaml
+rm conf/kind-config.yaml.bak
+
+# Start the kind cluster
+start-kind-cluster "${KIND_PATH}" k8sgvisor ./conf/kind-config.yaml
+
+# Load the given images in the cluster.
+container_images=("spire-server:latest-local" "spire-agent:latest-local")
+load-images "${KIND_PATH}" k8sgvisor "${container_images[@]}"
+
+# Set the kubectl context.
+set-kubectl-context "${KUBECTL_PATH}" kind-k8sgvisor
+
+./bin/kubectl apply -f ./conf/runtimeclass.yaml
