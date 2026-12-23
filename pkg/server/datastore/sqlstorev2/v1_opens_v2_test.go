@@ -2,6 +2,7 @@ package sqlstorev2_test
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"testing"
@@ -143,10 +144,11 @@ func requireV1ReadsRows(t *testing.T, hcl string, want storedRows) {
 	require.NoError(t, err)
 	spiretest.RequireProtoListEqual(t, want.nodeSelectors, nodeSelectors)
 
-	nodeEvents, err := ds.ListAttestedNodeEvents(ctx, &datastore.ListAttestedNodeEventsRequest{})
+	// The first fetch scans the stored events without reporting them.
+	nodeChanges, err := ds.FetchAttestedNodeChanges(ctx, &datastore.FetchAttestedNodeChangesRequest{})
 	require.NoError(t, err)
-	require.NotEmpty(t, nodeEvents.Events)
-	require.Equal(t, want.node.SpiffeId, nodeEvents.Events[0].SpiffeID)
+	require.True(t, nodeChanges.Reset)
+	requireV1ReadsEvent(t, ds, "attested_node_entries_events", "spiffe_id", want.node.SpiffeId)
 
 	joinToken, err := ds.FetchJoinToken(ctx, want.joinToken.Token)
 	require.NoError(t, err)
@@ -167,10 +169,18 @@ func requireV1ReadsRows(t *testing.T, hcl string, want storedRows) {
 	require.NoError(t, err)
 	spiretest.RequireProtoEqual(t, want.entry, entries[want.entry.EntryId])
 
-	entryEvents, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{})
+	entryChanges, err := ds.FetchRegistrationEntryChanges(ctx, &datastore.FetchRegistrationEntryChangesRequest{})
 	require.NoError(t, err)
-	require.NotEmpty(t, entryEvents.Events)
-	require.Equal(t, want.entry.EntryId, entryEvents.Events[0].EntryID)
+	require.True(t, entryChanges.Reset)
+	requireV1ReadsEvent(t, ds, "registered_entries_events", "entry_id", want.entry.EntryId)
+}
+
+// requireV1ReadsEvent checks that the event table has an event for key.
+func requireV1ReadsEvent(t *testing.T, ds *v1.Plugin, table, keyColumn, key string) {
+	t.Helper()
+	var result struct{ Count int }
+	require.NoError(t, ds.RawScan(&result, fmt.Sprintf("SELECT COUNT(*) AS count FROM %s WHERE %s = '%s'", table, keyColumn, key)))
+	require.NotZero(t, result.Count)
 }
 
 // sqliteDDL returns the CREATE statements stored in the database at dbPath.

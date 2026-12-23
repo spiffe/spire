@@ -145,21 +145,19 @@ func NewManager(config ManagerConfig) *Manager {
 }
 
 func (m *Manager) Run(ctx context.Context) error {
-	// Initialize the timer that will reload the configs. The initial duration
-	// isn't very important since we'll reset it after the reload has
-	// completed.
-	timer := m.clock.Timer(configRefreshInterval)
-	defer timer.Stop()
-
 	for {
 		if err := m.refreshConfigs(ctx); err != nil {
 			m.log.WithError(err).Error("Failed to reload configs")
 		}
-		timer.Reset(configRefreshInterval)
+		// A new timer is used for each wait instead of resetting a single
+		// one. Resetting a timer that has just fired races with the mock
+		// clock, which removes the timer after delivering the tick and can
+		// end up removing the timer that was just reset.
+		timerCh := m.clock.After(configRefreshInterval)
 		m.notifyConfigRefreshed(ctx, configRefreshInterval)
 		select {
 		case <-m.configRefreshCh:
-		case <-timer.C:
+		case <-timerCh:
 		case <-ctx.Done():
 			m.log.Info("Shutting down")
 			return ctx.Err()
@@ -270,11 +268,6 @@ func (m *Manager) refreshConfigs(ctx context.Context) error {
 }
 
 func (m *Manager) runUpdater(ctx context.Context, trustDomain spiffeid.TrustDomain, updater BundleUpdater) {
-	// Initialize the timer. The initial duration does not matter since it will
-	// be reset with the actual refresh interval before first use.
-	timer := m.clock.Timer(time.Hour)
-	defer timer.Stop()
-
 	log := m.log.WithField("trust_domain", trustDomain.Name())
 	lastRefresh := m.clock.Now()
 	for {
@@ -287,13 +280,17 @@ func (m *Manager) runUpdater(ctx context.Context, trustDomain spiffeid.TrustDoma
 			"at": m.clock.Now().Add(nextRefresh).UTC().Format(time.RFC3339),
 		}).Debug("Scheduling next bundle refresh")
 
-		// Notify the test hook
-		timer.Reset(nextRefresh)
+		// A new timer is used for each wait instead of resetting a single
+		// one. Resetting a timer that has just fired races with the mock
+		// clock, which removes the timer after delivering the tick and can
+		// end up removing the timer that was just reset.
+		timerCh := m.clock.After(nextRefresh)
 
+		// Notify the test hook
 		m.notifyBundleRefreshed(ctx, nextRefresh)
 
 		select {
-		case <-timer.C:
+		case <-timerCh:
 		case <-ctx.Done():
 			log.Info("No longer polling for updates")
 			return

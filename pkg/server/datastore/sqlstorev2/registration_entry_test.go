@@ -89,8 +89,7 @@ func TestEntryReadsAcrossChunks(t *testing.T) {
 
 	// Prune the first 7.
 	require.NoError(t, ds.RawExec("UPDATE registered_entries SET expiry = 1 WHERE spiffe_id < 'spiffe://example.org/w07'"))
-	before, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{})
-	require.NoError(t, err)
+	before := entryEvents(t, ds)
 	require.NoError(t, ds.PruneRegistrationEntries(ctx, time.Now()))
 
 	resp, err := ds.ListRegistrationEntries(ctx, &datastore.ListRegistrationEntriesRequest{})
@@ -98,14 +97,7 @@ func TestEntryReadsAcrossChunks(t *testing.T) {
 	require.Len(t, resp.Entries, 5)
 	require.Equal(t, created[7].EntryId, resp.Entries[0].EntryId)
 
-	after, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{
-		GreaterThanEventID: before.Events[len(before.Events)-1].EventID,
-	})
-	require.NoError(t, err)
-	var pruned []string
-	for _, e := range after.Events {
-		pruned = append(pruned, e.EntryID)
-	}
+	pruned := eventKeys(entryEvents(t, ds)[len(before):])
 	require.ElementsMatch(t, ids[:7], pruned)
 
 	var children int64
@@ -159,10 +151,9 @@ func TestDeleteEntryEventUsesStoredID(t *testing.T) {
 	deleted, err := ds.DeleteRegistrationEntry(ctx, "ABC")
 	require.NoError(t, err)
 	require.Equal(t, "abc", deleted.EntryId)
-	resp, err := ds.ListRegistrationEntryEvents(ctx, &datastore.ListRegistrationEntryEventsRequest{})
-	require.NoError(t, err)
-	require.NotEmpty(t, resp.Events)
-	require.Equal(t, "abc", resp.Events[len(resp.Events)-1].EntryID)
+	events := entryEvents(t, ds)
+	require.NotEmpty(t, events)
+	require.Equal(t, "abc", events[len(events)-1].Key)
 }
 
 // The shared suite can't see leftover join rows: entry reads skip rows whose
