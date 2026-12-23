@@ -212,9 +212,7 @@ func TestCreateDuplicateAttestedNode(t *testing.T) {
 	_, err = ds.CreateAttestedNode(ctx, node)
 	require.Equal(t, codes.AlreadyExists, status.Code(err), err)
 
-	events, err := ds.ListAttestedNodeEvents(ctx, &datastore.ListAttestedNodeEventsRequest{})
-	require.NoError(t, err)
-	require.Equal(t, []string{node.SpiffeId}, eventSpiffeIDs(events))
+	require.Equal(t, []string{node.SpiffeId}, nodeEventSpiffeIDs(t, ds, datastore.RequireCurrent))
 }
 
 func TestListAttestedNodesValidation(t *testing.T) {
@@ -243,19 +241,6 @@ func TestListAttestedNodesValidation(t *testing.T) {
 	require.EqualError(t, err, "rpc error: code = InvalidArgument desc = unhandled match behavior 99")
 }
 
-func TestFetchAttestedNodeEvent(t *testing.T) {
-	ds := newNodeTestPlugin(t)
-	ctx := context.Background()
-	require.NoError(t, ds.CreateAttestedNodeEventForTesting(ctx, &datastore.AttestedNodeEvent{EventID: 7, SpiffeID: "spiffe://example.org/node"}))
-
-	event, err := ds.FetchAttestedNodeEvent(ctx, 7)
-	require.NoError(t, err)
-	require.Equal(t, &datastore.AttestedNodeEvent{EventID: 7, SpiffeID: "spiffe://example.org/node"}, event)
-
-	_, err = ds.FetchAttestedNodeEvent(ctx, 42)
-	spiretest.RequireGRPCStatus(t, err, codes.NotFound, "datastore-sql: record not found")
-}
-
 func TestPruneAttestedExpiredNodesWritesEvents(t *testing.T) {
 	ds := newNodeTestPlugin(t)
 	ctx := context.Background()
@@ -265,9 +250,7 @@ func TestPruneAttestedExpiredNodesWritesEvents(t *testing.T) {
 
 	require.NoError(t, ds.PruneAttestedExpiredNodes(ctx, time.Now(), false, 0))
 
-	resp, err := ds.ListAttestedNodeEvents(ctx, &datastore.ListAttestedNodeEventsRequest{})
-	require.NoError(t, err)
-	require.Equal(t, []string{node.SpiffeId, node.SpiffeId}, eventSpiffeIDs(resp), "create and prune events")
+	require.Equal(t, []string{node.SpiffeId, node.SpiffeId}, nodeEventSpiffeIDs(t, ds, datastore.RequireCurrent), "create and prune events")
 }
 
 func TestFailedNodeWritesLeaveNoEvent(t *testing.T) {
@@ -281,9 +264,7 @@ func TestFailedNodeWritesLeaveNoEvent(t *testing.T) {
 	_, err = ds.DeleteAttestedNode(ctx, "spiffe://example.org/missing")
 	spiretest.RequireGRPCStatus(t, err, codes.NotFound, "datastore-sql: record not found")
 
-	resp, err := ds.ListAttestedNodeEvents(ctx, &datastore.ListAttestedNodeEventsRequest{})
-	require.NoError(t, err)
-	require.Empty(t, resp.Events)
+	require.Empty(t, nodeEventSpiffeIDs(t, ds, datastore.RequireCurrent))
 }
 
 func TestPruneJoinTokenAndUntypedNodes(t *testing.T) {
@@ -302,9 +283,7 @@ func TestPruneJoinTokenAndUntypedNodes(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, resp.Nodes)
 
-	events, err := ds.ListAttestedNodeEvents(ctx, &datastore.ListAttestedNodeEventsRequest{})
-	require.NoError(t, err)
-	require.ElementsMatch(t, []string{joinToken.SpiffeId, untyped.SpiffeId, joinToken.SpiffeId, untyped.SpiffeId}, eventSpiffeIDs(events))
+	require.ElementsMatch(t, []string{joinToken.SpiffeId, untyped.SpiffeId, joinToken.SpiffeId, untyped.SpiffeId}, nodeEventSpiffeIDs(t, ds, datastore.RequireCurrent))
 }
 
 func TestDeleteJoinTokenNodeCascadesWithOtherCase(t *testing.T) {
@@ -366,9 +345,7 @@ func TestTolerateStaleReadsUseReadOnlyConnection(t *testing.T) {
 		require.NoError(t, err)
 		spiretest.AssertProtoListEqual(t, expected, listed.Selectors[id])
 
-		events, err := ds.ListAttestedNodeEvents(ctx, &datastore.ListAttestedNodeEventsRequest{DataConsistency: tt.consistency})
-		require.NoError(t, err)
-		require.Equal(t, []string{id, "spiffe://example.org/" + tt.expected}, eventSpiffeIDs(events))
+		require.Equal(t, []string{id, "spiffe://example.org/" + tt.expected}, nodeEventSpiffeIDs(t, ds, tt.consistency))
 	}
 }
 
@@ -470,14 +447,6 @@ func nodeIDs(nodes []*common.AttestedNode) []string {
 	ids := make([]string, 0, len(nodes))
 	for _, node := range nodes {
 		ids = append(ids, node.SpiffeId)
-	}
-	return ids
-}
-
-func eventSpiffeIDs(resp *datastore.ListAttestedNodeEventsResponse) []string {
-	ids := make([]string, 0, len(resp.Events))
-	for _, event := range resp.Events {
-		ids = append(ids, event.SpiffeID)
 	}
 	return ids
 }

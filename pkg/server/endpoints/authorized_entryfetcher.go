@@ -25,13 +25,15 @@ const pageSize = 10000
 // It is kept small to avoid huge IN (...) lists that are expensive for the DB.
 const fetchPageSize = 1000
 
+// errChangesReset is returned by eventsBasedCache.updateCache when changes may
+// have been missed and the cache must be fully reloaded.
+var errChangesReset = errors.New("datastore reset the change cursor")
+
 type AuthorizedEntryFetcherEventsConfig struct {
 	clk                     clock.Clock
 	log                     logrus.FieldLogger
 	cacheReloadInterval     time.Duration
 	fullCacheReloadInterval time.Duration
-	pruneEventsOlderThan    time.Duration
-	eventTimeout            time.Duration
 	ds                      datastore.DataStore
 	nodeCache               *nodecache.Cache
 	metrics                 telemetry.Metrics
@@ -97,47 +99,30 @@ func (a *AuthorizedEntryFetcherEvents) RunUpdateCacheTask(ctx context.Context) e
 			a.c.log.Debug("Stopping in-memory entry cache hydrator")
 			return ctx.Err()
 		case <-cacheReloadTicker.C:
-			if fullCacheReload {
-				if err := a.reloadCache(ctx); err != nil {
-					a.c.log.WithError(err).Error("Failed to full refresh entry cache")
-					continue
-				}
-				fullCacheReload = false
-			} else {
-				if err := a.updateCache(ctx); err != nil {
+			if !fullCacheReload {
+				err := a.updateCache(ctx)
+				switch {
+				case errors.Is(err, errChangesReset):
+					a.c.log.WithError(err).Warn("Entry cache may have missed changes; reloading it")
+					fullCacheReload = true
+				case err != nil:
 					a.c.log.WithError(err).Error("Failed to update entry cache")
 				}
 				if pruned := a.cache.PruneExpiredAgents(); pruned > 0 {
 					a.c.log.WithField("count", pruned).Debug("Pruned expired agents from entry cache")
 				}
 			}
+			if fullCacheReload {
+				if err := a.reloadCache(ctx); err != nil {
+					a.c.log.WithError(err).Error("Failed to full refresh entry cache")
+					continue
+				}
+				fullCacheReload = false
+			}
 		case <-fullCacheReloadTicker.C:
 			fullCacheReload = true
 		}
 	}
-}
-
-// PruneEventsTask start a ticker which prunes old events
-func (a *AuthorizedEntryFetcherEvents) PruneEventsTask(ctx context.Context) error {
-	for {
-		select {
-		case <-ctx.Done():
-			a.c.log.Debug("Stopping event pruner")
-			return ctx.Err()
-		case <-a.c.clk.After(a.c.pruneEventsOlderThan / 2):
-			a.c.log.Debug("Pruning events")
-			if err := a.pruneEvents(ctx, a.c.pruneEventsOlderThan); err != nil {
-				a.c.log.WithError(err).Error("Failed to prune events")
-			}
-		}
-	}
-}
-
-func (a *AuthorizedEntryFetcherEvents) pruneEvents(ctx context.Context, olderThan time.Duration) error {
-	pruneRegistrationEntryEventsErr := a.c.ds.PruneRegistrationEntryEvents(ctx, olderThan)
-	pruneAttestedNodeEventsErr := a.c.ds.PruneAttestedNodeEvents(ctx, olderThan)
-
-	return errors.Join(pruneRegistrationEntryEventsErr, pruneAttestedNodeEventsErr)
 }
 
 func (a *AuthorizedEntryFetcherEvents) updateCache(ctx context.Context) error {
@@ -171,12 +156,12 @@ func (a *AuthorizedEntryFetcherEvents) reloadCache(ctx context.Context) error {
 func (a *AuthorizedEntryFetcherEvents) buildCache(ctx context.Context) error {
 	cache := authorizedentries.NewCache(a.c.clk, a.trustDomain)
 
-	registrationEntries, err := buildRegistrationEntriesCache(ctx, a.c.log, a.c.metrics, a.c.ds, a.c.clk, cache, pageSize, fetchPageSize, a.c.cacheReloadInterval, a.c.eventTimeout)
+	registrationEntries, err := buildRegistrationEntriesCache(ctx, a.c.log, a.c.metrics, a.c.ds, a.c.clk, cache, pageSize, fetchPageSize)
 	if err != nil {
 		return err
 	}
 
-	attestedNodes, err := buildAttestedNodesCache(ctx, a.c.log, a.c.metrics, a.c.ds, a.c.clk, cache, a.c.nodeCache, fetchPageSize, a.c.cacheReloadInterval, a.c.eventTimeout)
+	attestedNodes, err := buildAttestedNodesCache(ctx, a.c.log, a.c.metrics, a.c.ds, a.c.clk, cache, a.c.nodeCache, fetchPageSize)
 	if err != nil {
 		return err
 	}
