@@ -1937,15 +1937,6 @@ func listAttestedNodesOnce(ctx context.Context, db *sqlDB, req *datastore.ListAt
 	return resp, nil
 }
 
-// dbExpiresBefore converts the expires-before filter to the local time zone,
-// which is the zone expires_at is written in. SQLite stores and compares
-// timestamps as text, so a filter in another zone (e.g. one given to
-// "spire-server agent list -expiresBefore") would otherwise be compared by
-// its wall clock instead of by instant.
-func dbExpiresBefore(t time.Time) time.Time {
-	return t.Local()
-}
-
 func buildListAttestedNodesQuery(dbType string, supportsCTE bool, req *datastore.ListAttestedNodesRequest) (string, []any, error) {
 	switch {
 	case sqlcommon.IsSQLiteDbType(dbType):
@@ -1996,8 +1987,8 @@ func buildListAttestedNodesQueryCTE(req *datastore.ListAttestedNodesRequest, dbT
 
 	// Filter by expiration
 	if !req.ByExpiresBefore.IsZero() {
-		builder.WriteString("\t\tAND expires_at < ?\n")
-		args = append(args, dbExpiresBefore(req.ByExpiresBefore))
+		builder.WriteString("\t\tAND " + sqlcommon.TimeBeforeCondition(dbType, "expires_at") + "\n")
+		args = append(args, req.ByExpiresBefore.UTC())
 	}
 
 	if !req.ValidAt.IsZero() {
@@ -2248,7 +2239,7 @@ FROM attested_node_entries N
 		// Filter by expiration
 		if !req.ByExpiresBefore.IsZero() {
 			builder.WriteString(" AND N.expires_at < ?")
-			args = append(args, dbExpiresBefore(req.ByExpiresBefore))
+			args = append(args, req.ByExpiresBefore)
 		}
 
 		if !req.ValidAt.IsZero() {

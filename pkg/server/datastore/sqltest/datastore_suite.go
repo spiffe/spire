@@ -1481,6 +1481,71 @@ func (s *Suite) TestListAttestedNodes() {
 	}
 }
 
+func (s *Suite) TestAttestedNodesByExpiresBeforeAcrossDSTChange() {
+	newYork, err := time.LoadLocation("America/New_York")
+	s.Require().NoError(err)
+
+	// Timestamps are written in the local time zone.
+	local := time.Local
+	time.Local = newYork
+	defer func() { time.Local = local }()
+
+	// Clocks went back from 02:00-04:00 to 01:00-05:00 on 2026-11-01, so the
+	// wall clock of the first node is ahead of the later cutoffs even though
+	// it expires before them.
+	beforeChange := &common.AttestedNode{
+		SpiffeId:            makeID("before-change"),
+		AttestationDataType: "T1",
+		CertSerialNumber:    "1",
+		CertNotAfter:        time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC).Unix(), // 01:30-04:00
+	}
+	afterChange := &common.AttestedNode{
+		SpiffeId:            makeID("after-change"),
+		AttestationDataType: "T1",
+		CertSerialNumber:    "2",
+		CertNotAfter:        time.Date(2026, 11, 1, 6, 20, 0, 0, time.UTC).Unix(), // 01:20-05:00
+	}
+	for _, node := range []*common.AttestedNode{beforeChange, afterChange} {
+		_, err := s.ds.CreateAttestedNode(ctx, node)
+		s.Require().NoError(err)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		cutoff time.Time
+		expect []*common.AttestedNode
+	}{
+		{
+			name:   "at the first expiration",
+			cutoff: time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC),
+		},
+		{
+			name:   "between the expirations",
+			cutoff: time.Date(2026, 11, 1, 6, 15, 0, 0, time.UTC), // 01:15-05:00
+			expect: []*common.AttestedNode{beforeChange},
+		},
+		{
+			name:   "after both expirations",
+			cutoff: time.Date(2026, 11, 1, 6, 25, 0, 0, time.UTC), // 01:25-05:00
+			expect: []*common.AttestedNode{beforeChange, afterChange},
+		},
+	} {
+		for _, zone := range []*time.Location{time.UTC, newYork, time.FixedZone("UTC+14", 14*60*60)} {
+			s.T().Run(tt.name+" in "+zone.String(), func(t *testing.T) {
+				cutoff := tt.cutoff.In(zone)
+
+				list, err := s.ds.ListAttestedNodes(ctx, &datastore.ListAttestedNodesRequest{ByExpiresBefore: cutoff})
+				require.NoError(t, err)
+				spiretest.RequireProtoListEqual(t, tt.expect, list.Nodes)
+
+				count, err := s.ds.CountAttestedNodes(ctx, &datastore.CountAttestedNodesRequest{ByExpiresBefore: cutoff})
+				require.NoError(t, err)
+				require.Len(t, tt.expect, int(count))
+			})
+		}
+	}
+}
+
 func (s *Suite) TestUpdateAttestedNode() {
 	// Current nodes values
 	nodeID := "spiffe-id"
