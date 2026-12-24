@@ -73,6 +73,9 @@ func TestClient(t *testing.T) {
 			serverID:       spiffeid.RequireFromString("spiffe://domain.test/my-spiffe-bundle-endpoint-server"),
 			expectedID:     spiffeid.RequireFromString("spiffe://domain.test/authorized"),
 			fetchBundleErr: fmt.Sprintf(`unexpected ID %q`, spiffeid.RequireFromString("spiffe://domain.test/my-spiffe-bundle-endpoint-server")),
+			mutateConfig: func(c *ClientConfig) {
+				c.TLSPolicy.RequirePQKEM = true
+			},
 		},
 		{
 			name:           "non-200 status",
@@ -115,6 +118,7 @@ func TestClient(t *testing.T) {
 			useWebAuth:     true,
 			mutateConfig: func(c *ClientConfig) {
 				c.SPIFFEAuth = nil
+				c.TLSPolicy.RequirePQKEM = true
 			},
 		},
 	}
@@ -145,7 +149,7 @@ func TestClient(t *testing.T) {
 				mutateTransportHook = func(transport *http.Transport) {
 					rootCAs := x509.NewCertPool()
 					rootCAs.AddCert(serverCert)
-					transport.TLSClientConfig = &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12}
+					transport.TLSClientConfig.RootCAs = rootCAs
 				}
 			}
 
