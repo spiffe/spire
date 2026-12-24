@@ -13,6 +13,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/bundleutil"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	telemetry_server "github.com/spiffe/spire/pkg/common/telemetry/server"
+	"github.com/spiffe/spire/pkg/common/tlspolicy"
 	"github.com/spiffe/spire/pkg/server/datastore"
 )
 
@@ -79,6 +80,7 @@ type ManagerConfig struct {
 	DataStore datastore.DataStore
 	Clock     clock.Clock
 	Source    TrustDomainConfigSource
+	TLSPolicy tlspolicy.Policy
 
 	// newBundleUpdater is a test hook to inject updater behavior
 	newBundleUpdater func(BundleUpdaterConfig) BundleUpdater
@@ -98,6 +100,7 @@ type Manager struct {
 	clock            clock.Clock
 	ds               datastore.DataStore
 	source           TrustDomainConfigSource
+	tlsPolicy        tlspolicy.Policy
 	configRefreshCh  chan struct{}
 	configRefreshMtx sync.Mutex
 	updatersMtx      sync.RWMutex
@@ -136,6 +139,7 @@ func NewManager(config ManagerConfig) *Manager {
 		clock:             config.Clock,
 		ds:                config.DataStore,
 		source:            config.Source,
+		tlsPolicy:         config.TLSPolicy,
 		newBundleUpdater:  config.newBundleUpdater,
 		configRefreshCh:   make(chan struct{}, 1),
 		configRefreshedCh: config.configRefreshedCh,
@@ -255,6 +259,7 @@ func (m *Manager) refreshConfigs(ctx context.Context) error {
 				TrustDomainConfig: config,
 				TrustDomain:       td,
 				DataStore:         m.ds,
+				TLSPolicy:         m.tlsPolicy,
 			}),
 			cancel: cancel,
 			runCh:  make(chan chan error),

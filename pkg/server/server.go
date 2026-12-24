@@ -520,6 +520,7 @@ func (s *Server) newBundleManager(cat catalog.Catalog, metrics telemetry.Metrics
 		Log:       log,
 		Metrics:   metrics,
 		DataStore: cat.GetDataStore(),
+		TLSPolicy: s.config.TLSPolicy,
 		Source: bundle_client.MergeTrustDomainConfigSources(
 			bundle_client.NewTrustDomainConfigSet(s.config.Federation.FederatesWith),
 			bundle_client.DataStoreTrustDomainConfigSource(log, cat.GetDataStore()),

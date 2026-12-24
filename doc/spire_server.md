@@ -107,7 +107,7 @@ This may be useful for templating configuration files, for example across differ
 
 `tls_config` is a top-level `server { ... }` block (not experimental). It is parsed once at startup; invalid values prevent the server from starting. Settings apply only to **inbound TLS listeners** — gRPC TCP API, federation bundle HTTPS endpoint, and Prometheus HTTPS (`ApplyPolicy` with `WithServerTLSConfig()`). They are **not** applied to outbound TLS clients.
 
-When `experimental.require_pq_kem` is enabled, it overrides `min_tls_version` and `curve_preferences` on connections where the policy is applied.
+Enabling `experimental.require_pq_kem` overrides `min_tls_version` and `curve_preferences` on these listeners. It also requires a compatible post-quantum key exchange when SPIRE fetches federation bundles using `https_spiffe` or `https_web`. Check endpoint compatibility before enabling this option.
 
 | ca_subject                  | Description                    | Default        |
 |:----------------------------|--------------------------------|----------------|
@@ -143,7 +143,7 @@ a no-op, so a scheduled reopen on an idle service does not consume the
 | `event_timeout`                 | Maximum time to wait for an event to come in before giving up.                                                                                                                                                         | 15m                                |
 | `auth_opa_policy_engine`        | The [auth opa_policy engine](/doc/authorization_policy_engine.md) used for authorization decisions                                                                                                                     | default SPIRE authorization policy |
 | `named_pipe_name`               | Pipe name of the SPIRE Server API named pipe (Windows only)                                                                                                                                                            | \spire-server\private\api          |
-| `require_pq_kem`                | Require post-quantum-safe KEM on terminating server listeners.                                                                                                                                                         | false                              |
+| `require_pq_kem`                | Require post-quantum key exchange on terminating server listeners and outbound federation bundle fetches (`https_spiffe` and `https_web`).                                                                             | false                              |
 | `enable_wit_svids`              | Enable the WIT-SVID profile and its APIs. When disabled, WIT-SVID APIs return Unimplemented                                                                                                                            | false                              |
 | `wit_issuer`                    | The issuer claim used when minting WIT-SVIDs                                                                                                                                                                           |                                    |
 | `default_wit_svid_ttl`          | The default WIT-SVID TTL. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).                                                                                                                                         | 1h                                 |

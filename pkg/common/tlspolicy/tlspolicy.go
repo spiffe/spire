@@ -62,7 +62,7 @@ func WithServerTLSConfig() ApplyOption {
 // successfully enabled.
 func LogPolicy(policy Policy, logger hclog.Logger) {
 	if policy.RequirePQKEM {
-		logger.Debug("Experimental option 'require_pq_kem' is enabled; all TLS connections will require use of a post-quantum safe KEM")
+		logger.Debug("Experimental option 'require_pq_kem' is enabled")
 	}
 	if policy.TLSCfg == nil {
 		logger.Debug("No TLS config configured")
