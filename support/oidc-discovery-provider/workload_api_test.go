@@ -211,6 +211,24 @@ func TestWorkloadAPISourceStalledX509BundleFetch(t *testing.T) {
 	api := &fakeWorkloadAPIServer{}
 	api.StallX509Bundles()
 
+	setJWTBundle := func(keyID string) {
+		api.SetJWTBundles(map[string][]byte{
+			"spiffe://domain.test": makeJWKS(t, &jose.JSONWebKeySet{
+				Keys: []jose.JSONWebKey{
+					{
+						KeyID: keyID,
+						Key:   ec256Pubkey,
+					},
+				},
+			}),
+		})
+	}
+
+	// The source starts polling as soon as it is created, so the JWT
+	// authorities must be served before that. Otherwise the first poll can
+	// find no bundle and return before it asks for the X.509 authorities.
+	setJWTBundle("KID")
+
 	addr := spiretest.StartWorkloadAPI(t, api)
 	log, _ := test.NewNullLogger()
 	clock := clock.NewMock(t)
@@ -226,23 +244,9 @@ func TestWorkloadAPISourceStalledX509BundleFetch(t *testing.T) {
 	require.NoError(t, err)
 	defer source.Close()
 
-	setJWTBundle := func(keyID string) {
-		api.SetJWTBundles(map[string][]byte{
-			"spiffe://domain.test": makeJWKS(t, &jose.JSONWebKeySet{
-				Keys: []jose.JSONWebKey{
-					{
-						KeyID: keyID,
-						Key:   ec256Pubkey,
-					},
-				},
-			}),
-		})
-	}
-
 	// The Workload API never answers the request for the X.509 authorities.
 	// The poll must give up on it rather than wait forever, so the key set
 	// keeps being refreshed on every poll.
-	setJWTBundle("KID")
 	clock.WaitForAfter(time.Minute, "failed to wait for the poll timer")
 	keySet1, _, ok := source.FetchKeySet()
 	require.True(t, ok)
