@@ -512,3 +512,92 @@ func makeJWT(t *testing.T, claims any) string {
 	require.NoError(t, err)
 	return token
 }
+
+func TestValidateWorkloadJWTSVIDAllowedSignatureAlgorithms(t *testing.T) {
+	claims := &jwt.Claims{
+		Subject:  workloadID.String(),
+		Expiry:   jwt.NewNumericDate(now.Add(time.Hour)),
+		Audience: []string{"AUDIENCE1"},
+	}
+
+	esToken := makeJWT(t, claims)
+
+	rsaSigner, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: testkey.MustRSA2048()}, nil)
+	require.NoError(t, err)
+	rsToken, err := jwt.Signed(rsaSigner).Claims(claims).Serialize()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		desc      string
+		allowed   []jose.SignatureAlgorithm
+		token     string
+		expectErr string
+	}{
+		{
+			desc:  "no restriction accepts ES256",
+			token: esToken,
+		},
+		{
+			desc:  "no restriction accepts RS256",
+			token: rsToken,
+		},
+		{
+			desc:    "ES256 token accepted when ES256 is allowed",
+			allowed: []jose.SignatureAlgorithm{jose.ES256},
+			token:   esToken,
+		},
+		{
+			desc:      "RS256 token rejected when only ES256 is allowed",
+			allowed:   []jose.SignatureAlgorithm{jose.ES256},
+			token:     rsToken,
+			expectErr: "failed to parse JWT-SVID for validation",
+		},
+		{
+			desc:      "ES256 token rejected when only RS256 is allowed",
+			allowed:   []jose.SignatureAlgorithm{jose.RS256},
+			token:     esToken,
+			expectErr: "failed to parse JWT-SVID for validation",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			validator, err := credvalidator.New(credvalidator.Config{
+				TrustDomain:                td,
+				Clock:                      clock.NewMockAt(t, now),
+				AllowedSignatureAlgorithms: tc.allowed,
+			})
+			require.NoError(t, err)
+
+			err = validator.ValidateWorkloadJWTSVID(tc.token, workloadID)
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestValidateWorkloadWITSVIDAllowedSignatureAlgorithms(t *testing.T) {
+	claims := &jwt.Claims{
+		Subject: workloadID.String(),
+		Expiry:  jwt.NewNumericDate(now.Add(time.Hour)),
+	}
+	token := makeJWT(t, claims)
+
+	validator, err := credvalidator.New(credvalidator.Config{
+		TrustDomain:                td,
+		Clock:                      clock.NewMockAt(t, now),
+		AllowedSignatureAlgorithms: []jose.SignatureAlgorithm{jose.RS256},
+	})
+	require.NoError(t, err)
+	err = validator.ValidateWorkloadWITSVID(token, workloadID)
+	require.ErrorContains(t, err, "failed to parse WIT-SVID for validation")
+
+	validator, err = credvalidator.New(credvalidator.Config{
+		TrustDomain:                td,
+		Clock:                      clock.NewMockAt(t, now),
+		AllowedSignatureAlgorithms: []jose.SignatureAlgorithm{jose.ES256},
+	})
+	require.NoError(t, err)
+	require.NoError(t, validator.ValidateWorkloadWITSVID(token, workloadID))
+}

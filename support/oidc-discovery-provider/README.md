@@ -101,6 +101,7 @@ The configuration file is **required** by the provider. It contains
 | `jwt_issuer`                    | string  | optional           | Specifies the issuer for the OIDC provider configuration request                               |          |
 | `jwks_uri`                      | string  | optional           | Specifies the JWKS URI returned in the discovery document                                      |          |
 | `server_path_prefix`            | string  | optional           | If specified, all endpoints listened to will be prefixed by this value                         | `"/"`    |
+| `signing_algorithms`            | list of strings | optional           | The signing algorithms advertised in the discovery document. Must be a subset of the algorithms supported by SPIRE (`ES256`, `ES384`, `ES512`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`) | All algorithms the provider supports |
 | `tls_config`                    | section | optional           | TLS config for terminating HTTPS listeners (disk certificate, ACME and Workload API modes).    |          |
 
 | experimental             | Type   | Required?          | Description                                          | Default |

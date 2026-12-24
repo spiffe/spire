@@ -40,6 +40,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/fflag"
 	"github.com/spiffe/spire/pkg/common/health"
 	"github.com/spiffe/spire/pkg/common/idutil"
+	"github.com/spiffe/spire/pkg/common/jwtsvid"
 	"github.com/spiffe/spire/pkg/common/log"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
@@ -75,39 +76,40 @@ type Config struct {
 }
 
 type agentConfig struct {
-	DataDir                       string              `hcl:"data_dir" yaml:"data_dir"`
-	AdminSocketPath               string              `hcl:"admin_socket_path" yaml:"admin_socket_path"`
-	InsecureBootstrap             bool                `hcl:"insecure_bootstrap" yaml:"insecure_bootstrap"`
-	RebootstrapMode               string              `hcl:"rebootstrap_mode" yaml:"rebootstrap_mode"`
-	RebootstrapDelay              string              `hcl:"rebootstrap_delay" yaml:"rebootstrap_delay"`
-	JoinToken                     string              `hcl:"join_token" yaml:"join_token"`
-	JoinTokenFile                 string              `hcl:"join_token_file" yaml:"join_token_file"`
-	LogFile                       string              `hcl:"log_file" yaml:"log_file"`
-	LogFileRotation               *log.RotationConfig `hcl:"log_file_rotation" yaml:"log_file_rotation"`
-	LogFormat                     string              `hcl:"log_format" yaml:"log_format"`
-	LogLevel                      string              `hcl:"log_level" yaml:"log_level"`
-	LogSelectors                  []string            `hcl:"log_selectors" yaml:"log_selectors"`
-	LogSourceLocation             bool                `hcl:"log_source_location" yaml:"log_source_location"`
-	SDS                           sdsConfig           `hcl:"sds" yaml:"sds"`
-	ServerAddress                 string              `hcl:"server_address" yaml:"server_address"`
-	ServerPort                    int                 `hcl:"server_port" yaml:"server_port"`
-	SocketPath                    string              `hcl:"socket_path" yaml:"socket_path"`
-	AllowPIDFDUIDGIDMismatch      bool                `hcl:"allow_pidfd_uid_gid_mismatch" yaml:"allow_pidfd_uid_gid_mismatch"`
-	DisableWorkloadAPI            bool                `hcl:"disable_workload_api" yaml:"disable_workload_api"`
-	DisableSDSAPI                 bool                `hcl:"disable_sds_api" yaml:"disable_sds_api"`
-	AgentSVIDKeyType              string              `hcl:"agent_svid_key_type" yaml:"agent_svid_key_type"`
-	WorkloadX509SVIDKeyType       string              `hcl:"workload_x509_svid_key_type" yaml:"workload_x509_svid_key_type"`
-	TrustBundleFormat             string              `hcl:"trust_bundle_format" yaml:"trust_bundle_format"`
-	TrustBundlePath               string              `hcl:"trust_bundle_path" yaml:"trust_bundle_path"`
-	TrustBundleSpiffeWorkloadAPI  string              `hcl:"trust_bundle_spiffe_workload_api" yaml:"trust_bundle_spiffe_workload_api"`
-	TrustBundleUnixSocket         string              `hcl:"trust_bundle_unix_socket" yaml:"trust_bundle_unix_socket"`
-	TrustBundleURL                string              `hcl:"trust_bundle_url" yaml:"trust_bundle_url"`
-	TrustDomain                   string              `hcl:"trust_domain" yaml:"trust_domain"`
-	AllowUnauthenticatedVerifiers bool                `hcl:"allow_unauthenticated_verifiers" yaml:"allow_unauthenticated_verifiers"`
-	AllowedForeignJWTClaims       []string            `hcl:"allowed_foreign_jwt_claims" yaml:"allowed_foreign_jwt_claims"`
-	AvailabilityTarget            string              `hcl:"availability_target" yaml:"availability_target"`
-	X509SVIDCacheMaxSize          int                 `hcl:"x509_svid_cache_max_size" yaml:"x509_svid_cache_max_size"`
-	JWTSVIDCacheMaxSize           int                 `hcl:"jwt_svid_cache_max_size" yaml:"jwt_svid_cache_max_size"`
+	DataDir                         string              `hcl:"data_dir" yaml:"data_dir"`
+	AdminSocketPath                 string              `hcl:"admin_socket_path" yaml:"admin_socket_path"`
+	InsecureBootstrap               bool                `hcl:"insecure_bootstrap" yaml:"insecure_bootstrap"`
+	RebootstrapMode                 string              `hcl:"rebootstrap_mode" yaml:"rebootstrap_mode"`
+	RebootstrapDelay                string              `hcl:"rebootstrap_delay" yaml:"rebootstrap_delay"`
+	JoinToken                       string              `hcl:"join_token" yaml:"join_token"`
+	JoinTokenFile                   string              `hcl:"join_token_file" yaml:"join_token_file"`
+	LogFile                         string              `hcl:"log_file" yaml:"log_file"`
+	LogFileRotation                 *log.RotationConfig `hcl:"log_file_rotation" yaml:"log_file_rotation"`
+	LogFormat                       string              `hcl:"log_format" yaml:"log_format"`
+	LogLevel                        string              `hcl:"log_level" yaml:"log_level"`
+	LogSelectors                    []string            `hcl:"log_selectors" yaml:"log_selectors"`
+	LogSourceLocation               bool                `hcl:"log_source_location" yaml:"log_source_location"`
+	SDS                             sdsConfig           `hcl:"sds" yaml:"sds"`
+	ServerAddress                   string              `hcl:"server_address" yaml:"server_address"`
+	ServerPort                      int                 `hcl:"server_port" yaml:"server_port"`
+	SocketPath                      string              `hcl:"socket_path" yaml:"socket_path"`
+	AllowPIDFDUIDGIDMismatch        bool                `hcl:"allow_pidfd_uid_gid_mismatch" yaml:"allow_pidfd_uid_gid_mismatch"`
+	DisableWorkloadAPI              bool                `hcl:"disable_workload_api" yaml:"disable_workload_api"`
+	DisableSDSAPI                   bool                `hcl:"disable_sds_api" yaml:"disable_sds_api"`
+	AgentSVIDKeyType                string              `hcl:"agent_svid_key_type" yaml:"agent_svid_key_type"`
+	WorkloadX509SVIDKeyType         string              `hcl:"workload_x509_svid_key_type" yaml:"workload_x509_svid_key_type"`
+	TrustBundleFormat               string              `hcl:"trust_bundle_format" yaml:"trust_bundle_format"`
+	TrustBundlePath                 string              `hcl:"trust_bundle_path" yaml:"trust_bundle_path"`
+	TrustBundleSpiffeWorkloadAPI    string              `hcl:"trust_bundle_spiffe_workload_api" yaml:"trust_bundle_spiffe_workload_api"`
+	TrustBundleUnixSocket           string              `hcl:"trust_bundle_unix_socket" yaml:"trust_bundle_unix_socket"`
+	TrustBundleURL                  string              `hcl:"trust_bundle_url" yaml:"trust_bundle_url"`
+	TrustDomain                     string              `hcl:"trust_domain" yaml:"trust_domain"`
+	AllowUnauthenticatedVerifiers   bool                `hcl:"allow_unauthenticated_verifiers" yaml:"allow_unauthenticated_verifiers"`
+	AllowedForeignJWTClaims         []string            `hcl:"allowed_foreign_jwt_claims" yaml:"allowed_foreign_jwt_claims"`
+	AllowedJWTSVIDSigningAlgorithms []string            `hcl:"allowed_jwt_svid_signing_algorithms" yaml:"allowed_jwt_svid_signing_algorithms"`
+	AvailabilityTarget              string              `hcl:"availability_target" yaml:"availability_target"`
+	X509SVIDCacheMaxSize            int                 `hcl:"x509_svid_cache_max_size" yaml:"x509_svid_cache_max_size"`
+	JWTSVIDCacheMaxSize             int                 `hcl:"jwt_svid_cache_max_size" yaml:"jwt_svid_cache_max_size"`
 
 	AuthorizedDelegates []string `hcl:"authorized_delegates" yaml:"authorized_delegates"`
 
@@ -965,6 +967,14 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 
 	ac.LogSelectors = c.Agent.LogSelectors
 	ac.AllowedForeignJWTClaims = c.Agent.AllowedForeignJWTClaims
+
+	if len(c.Agent.AllowedJWTSVIDSigningAlgorithms) > 0 {
+		allowedAlgorithms, err := jwtsvid.ParseAllowedSignatureAlgorithms(c.Agent.AllowedJWTSVIDSigningAlgorithms)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing allowed_jwt_svid_signing_algorithms: %w", err)
+		}
+		ac.AllowedJWTSVIDSigningAlgorithms = allowedAlgorithms
+	}
 
 	var pluginConfigs catalog.PluginConfigs
 	if c.ConfigFormat == catalog.ConfigFormatYAML {
