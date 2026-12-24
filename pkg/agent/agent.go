@@ -437,12 +437,18 @@ func (a *Agent) handleUnknownAuthority(sto storage.Storage) error {
 		}).Info("Trust Bundle and Server don't agree, ignoring for now")
 		return nil
 	}
-	a.c.Log.WithFields(logrus.Fields{
+	a.rebootstrapAlertLog().Warn("Trust Bundle and Server don't agree, rebootstrapping")
+	return sto.StoreBundle(nil)
+}
+
+// rebootstrapAlertLog returns a logger that marks the record as the agent
+// identity alert for a rebootstrap.
+func (a *Agent) rebootstrapAlertLog() logrus.FieldLogger {
+	return a.c.Log.WithFields(logrus.Fields{
 		telemetry.Alert:          true,
 		telemetry.AlertType:      telemetry.AgentIdentityAlertType,
 		telemetry.AlertCondition: telemetry.RebootstrapAlertCondition,
-	}).Warn("Trust Bundle and Server don't agree, rebootstrapping")
-	return sto.StoreBundle(nil)
+	})
 }
 
 func (a *Agent) attest(ctx context.Context, sto storage.Storage, cat catalog.Catalog, metrics telemetry.Metrics, na nodeattestor.NodeAttestor, bootstrapTrustBundle []*x509.Certificate, insecureBootstrap bool) (*node_attestor.AttestationResult, error) {
@@ -530,7 +536,7 @@ func (a *Agent) newManager(ctx context.Context, sto storage.Storage, cat catalog
 					"time_left": a.c.RebootstrapDelay - seconds,
 				}).Info("Trust Bundle and Server don't agree, ignoring for now")
 			} else {
-				a.c.Log.Info("Trust Bundle and Server don't agree, rebootstrapping")
+				a.rebootstrapAlertLog().Warn("Trust Bundle and Server don't agree, rebootstrapping")
 				err = a.c.TrustBundleSources.SetForceRebootstrap()
 				if err != nil {
 					return nil, err
