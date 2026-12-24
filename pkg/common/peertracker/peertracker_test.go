@@ -17,6 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// grandchildSign is what the grandchild writes to the socket it inherits.
+const grandchildSign = "i'm alive!"
+
 type peertrackerTest struct {
 	childPath string
 	listener  *Listener
@@ -132,6 +135,7 @@ func testExitDetection(t *testing.T, test *peertrackerTest, wantPIDFD bool) {
 
 	conn, ok = rawConn.(*Conn)
 	require.True(t, ok)
+	awaitGrandchild(t, conn)
 
 	// We know the child has exited because we called releaseChild
 	// Call to IsAlive should now return an error
@@ -185,6 +189,18 @@ func testExitDetection(t *testing.T, test *peertrackerTest, wantPIDFD bool) {
 	test.listener.Close()
 	test.listener = nil
 	require.EqualError(t, conn.Info.Watcher.IsAlive(), "caller is no longer being watched")
+}
+
+// awaitGrandchild reads the sign the grandchild writes to the connection.
+// The connection is the grandchild's stdout, so closing it before that
+// write lands would kill the grandchild with SIGPIPE and leave nothing for
+// killGrandchild to signal.
+func awaitGrandchild(t *testing.T, conn net.Conn) {
+	t.Helper()
+	sign := make([]byte, len(grandchildSign))
+	_, err := io.ReadFull(conn, sign)
+	require.NoError(t, err)
+	require.Equal(t, grandchildSign, string(sign))
 }
 
 func newFakePeer(t *testing.T) *fakePeer {
