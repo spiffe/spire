@@ -111,7 +111,8 @@ type agentConfig struct {
 
 	AuthorizedDelegates []string `hcl:"authorized_delegates" yaml:"authorized_delegates"`
 
-	TLSConfig *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
+	RequirePQKEM bool                 `hcl:"require_pq_kem" yaml:"require_pq_kem"`
+	TLSConfig    *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
 
 	AllowPIDFDUIDGIDMismatchFlag *bool  `hcl:"-" yaml:"-"`
 	ConfigPath                   string `yaml:"-"`
@@ -1066,9 +1067,17 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 		ac.AvailabilityTarget = t
 	}
 
+	if c.Agent.Experimental.RequirePQKEM {
+		ac.Log.WithFields(logrus.Fields{
+			telemetry.Alert:     true,
+			telemetry.AlertType: telemetry.DeprecatedConfigAlertType,
+		}).Warn("experimental.require_pq_kem is deprecated; use top-level require_pq_kem instead")
+	}
+
+	requirePQKEM := c.Agent.RequirePQKEM || c.Agent.Experimental.RequirePQKEM
 	tlsPolicyLogger := log.NewHCLogAdapter(logger, "tlspolicy")
 
-	ac.TLSPolicy, err = tlspolicy.NewPolicy(c.Agent.Experimental.RequirePQKEM, c.Agent.TLSConfig, tlsPolicyLogger)
+	ac.TLSPolicy, err = tlspolicy.NewPolicy(requirePQKEM, c.Agent.TLSConfig, tlsPolicyLogger)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse configured TLS configuration: %w", err)
 	}

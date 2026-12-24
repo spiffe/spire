@@ -22,6 +22,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/idutil"
 	"github.com/spiffe/spire/pkg/common/pluginconf"
 	"github.com/spiffe/spire/pkg/common/plugindecode"
+	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -38,6 +39,7 @@ type Configuration struct {
 	ServerAddr        string             `hcl:"server_address" json:"server_address" yaml:"server_address"`
 	ServerPort        string             `hcl:"server_port" json:"server_port" yaml:"server_port"`
 	WorkloadAPISocket string             `hcl:"workload_api_socket" json:"workload_api_socket" yaml:"workload_api_socket"`
+	RequirePQKEM      bool               `hcl:"require_pq_kem" json:"require_pq_kem" yaml:"require_pq_kem"`
 	Experimental      experimentalConfig `hcl:"experimental" yaml:"experimental"`
 }
 
@@ -55,6 +57,9 @@ func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.Conf
 		status.ReportError("server_port is required")
 	}
 	validateWorkloadAPIConfig(newConfig, status)
+	if newConfig.Experimental.RequirePQKEM {
+		status.ReportInfo("experimental.require_pq_kem is deprecated; use top-level require_pq_kem instead")
+	}
 	return newConfig
 }
 
@@ -135,8 +140,15 @@ func (p *Plugin) Configure(_ context.Context, req *configv1.ConfigureRequest) (*
 		return nil, status.Errorf(codes.Internal, "unable to build server ID: %v", err)
 	}
 
+	if p.config.Experimental.RequirePQKEM {
+		p.log.Warn("experimental.require_pq_kem is deprecated; use top-level require_pq_kem instead",
+			telemetry.Alert, true,
+			telemetry.AlertType, telemetry.DeprecatedConfigAlertType,
+		)
+	}
+
 	tlsPolicy := tlspolicy.Policy{
-		RequirePQKEM: p.config.Experimental.RequirePQKEM,
+		RequirePQKEM: p.config.RequirePQKEM || p.config.Experimental.RequirePQKEM,
 	}
 
 	tlspolicy.LogPolicy(tlsPolicy, p.log)

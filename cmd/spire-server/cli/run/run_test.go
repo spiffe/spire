@@ -1931,9 +1931,39 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
-			msg: "require PQ KEM is enabled",
+			msg: "require PQ KEM is enabled (top-level)",
+			input: func(c *Config) {
+				c.Server.RequirePQKEM = true
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.True(t, c.TLSPolicy.RequirePQKEM)
+			},
+		},
+		{
+			msg: "require PQ KEM is enabled via deprecated experimental option",
 			input: func(c *Config) {
 				c.Server.Experimental.RequirePQKEM = true
+			},
+			logOptions: func(t *testing.T) []log.Option {
+				return []log.Option{
+					func(logger *log.Logger) error {
+						logger.SetOutput(io.Discard)
+						hook := test.NewLocal(logger.Logger)
+						t.Cleanup(func() {
+							spiretest.AssertLogsContainEntries(t, hook.AllEntries(), []spiretest.LogEntry{
+								{
+									Level:   logrus.WarnLevel,
+									Message: "experimental.require_pq_kem is deprecated; use top-level require_pq_kem instead",
+									Data: logrus.Fields{
+										telemetry.Alert:     "true",
+										telemetry.AlertType: telemetry.DeprecatedConfigAlertType,
+									},
+								},
+							})
+						})
+						return nil
+					},
+				}
 			},
 			test: func(t *testing.T, c *server.Config) {
 				require.True(t, c.TLSPolicy.RequirePQKEM)
@@ -2036,6 +2066,28 @@ plugins {}
 	require.Equal(t, uint16(tls.VersionTLS13), sc.TLSPolicy.TLSCfg.MinTLSVersion)
 	require.Nil(t, sc.TLSPolicy.TLSCfg.CipherSuites)
 	require.Equal(t, []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}, sc.TLSPolicy.TLSCfg.CurvePreferences)
+}
+
+func TestParseTopLevelRequirePQKEMFromHCL(t *testing.T) {
+	const configString = `
+server {
+    bind_address = "0.0.0.0"
+    bind_port = "8081"
+    trust_domain = "example.org"
+    data_dir = "."
+    log_level = "INFO"
+    require_pq_kem = true
+}
+plugins {}
+`
+	c := &Config{}
+	require.NoError(t, hcl.Decode(c, configString))
+	require.True(t, c.Server.RequirePQKEM)
+	require.False(t, c.Server.Experimental.RequirePQKEM)
+
+	sc, err := NewServerConfig(c, nil, false)
+	require.NoError(t, err)
+	require.True(t, sc.TLSPolicy.RequirePQKEM)
 }
 
 // defaultValidConfig returns the bare minimum config required to

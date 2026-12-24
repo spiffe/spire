@@ -22,6 +22,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/workloadkey"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/log"
+	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
 	"github.com/spiffe/spire/test/configtest"
 	"github.com/spiffe/spire/test/spiretest"
@@ -1916,7 +1917,16 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
-			msg: "require PQ KEM is enabled",
+			msg: "require PQ KEM is enabled (top-level)",
+			input: func(c *Config) {
+				c.Agent.RequirePQKEM = true
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.True(t, c.TLSPolicy.RequirePQKEM)
+			},
+		},
+		{
+			msg: "require PQ KEM is enabled via deprecated experimental option",
 			input: func(c *Config) {
 				c.Agent.Experimental.RequirePQKEM = true
 			},
@@ -2345,6 +2355,72 @@ plugins {}
 	require.Equal(t, uint16(tls.VersionTLS13), ac.TLSPolicy.TLSCfg.MinTLSVersion)
 	require.Nil(t, ac.TLSPolicy.TLSCfg.CipherSuites)
 	require.Equal(t, []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}, ac.TLSPolicy.TLSCfg.CurvePreferences)
+}
+
+func TestAgentRequirePQKEMTopLevelAndDeprecation(t *testing.T) {
+	t.Run("top-level HCL require_pq_kem enables policy without deprecation alert", func(t *testing.T) {
+		const configString = `
+agent {
+    server_address = "127.0.0.1"
+    server_port = "8081"
+    trust_domain = "example.org"
+    insecure_bootstrap = true
+    require_pq_kem = true
+}
+plugins {}
+`
+		c := &Config{}
+		require.NoError(t, hcl.Decode(c, configString))
+		require.True(t, c.Agent.RequirePQKEM)
+		require.False(t, c.Agent.Experimental.RequirePQKEM)
+
+		valid := defaultValidConfig()
+		valid.Agent.InsecureBootstrap = true
+		valid.Agent.TrustBundlePath = ""
+		valid.Agent.RequirePQKEM = c.Agent.RequirePQKEM
+
+		var hook *test.Hook
+		ac, err := NewAgentConfig(valid, []log.Option{
+			func(logger *log.Logger) error {
+				logger.SetOutput(io.Discard)
+				hook = test.NewLocal(logger.Logger)
+				return nil
+			},
+		}, false)
+		require.NoError(t, err)
+		require.True(t, ac.TLSPolicy.RequirePQKEM)
+		for _, entry := range hook.AllEntries() {
+			require.NotContains(t, entry.Message, "experimental.require_pq_kem is deprecated")
+		}
+	})
+
+	t.Run("deprecated experimental.require_pq_kem emits deprecation alert", func(t *testing.T) {
+		valid := defaultValidConfig()
+		valid.Agent.InsecureBootstrap = true
+		valid.Agent.TrustBundlePath = ""
+		valid.Agent.Experimental.RequirePQKEM = true
+
+		var hook *test.Hook
+		ac, err := NewAgentConfig(valid, []log.Option{
+			func(logger *log.Logger) error {
+				logger.SetOutput(io.Discard)
+				hook = test.NewLocal(logger.Logger)
+				return nil
+			},
+		}, false)
+		require.NoError(t, err)
+		require.True(t, ac.TLSPolicy.RequirePQKEM)
+		spiretest.AssertLogsContainEntries(t, hook.AllEntries(), []spiretest.LogEntry{
+			{
+				Level:   logrus.WarnLevel,
+				Message: "experimental.require_pq_kem is deprecated; use top-level require_pq_kem instead",
+				Data: logrus.Fields{
+					telemetry.Alert:     "true",
+					telemetry.AlertType: telemetry.DeprecatedConfigAlertType,
+				},
+			},
+		})
+	})
 }
 
 func TestParseBrokerAllowedReferenceTypes(t *testing.T) {
