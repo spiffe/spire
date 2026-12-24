@@ -12,6 +12,7 @@ import (
 	"github.com/andres-erbsen/clock"
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/server/datastore"
 	"github.com/spiffe/spire/pkg/server/plugin/bundlepublisher"
 	"github.com/spiffe/spire/proto/spire/common"
@@ -20,6 +21,10 @@ import (
 const (
 	// refreshInterval is the interval to check for an updated trust bundle.
 	refreshInterval = 30 * time.Second
+
+	// publishAlertThreshold is how long bundle publishing must continuously
+	// fail before failures are marked as alerts.
+	publishAlertThreshold = 5 * time.Minute
 )
 
 // NewManager creates a new bundle publishing manager.
@@ -45,6 +50,9 @@ type Manager struct {
 	dataStore        datastore.DataStore
 	log              logrus.FieldLogger
 	trustDomain      spiffeid.TrustDomain
+
+	datastoreState  publishState
+	publisherStates []publishState
 
 	hooks struct {
 		// Test hook used to indicate an attempt to publish a bundle using a
@@ -85,7 +93,7 @@ func (m *Manager) BundleUpdated() {
 // error.
 func (m *Manager) callPublishBundle(ctx context.Context) {
 	if err := m.publishBundle(ctx); err != nil && ctx.Err() == nil {
-		m.log.WithError(err).Error("Failed to publish bundle")
+		m.publishFailureLog(m.log, &m.datastoreState).WithError(err).Error("Failed to publish bundle")
 	}
 }
 
@@ -106,14 +114,20 @@ func (m *Manager) publishBundle(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to fetch bundle from datastore: %w", err)
 	}
+	m.datastoreState.firstFailure = time.Time{}
+	m.datastoreState.lastSuccess = m.clock.Now()
 
 	var wg sync.WaitGroup
-	for _, bp := range m.bundlePublishers {
+	for i, bp := range m.bundlePublishers {
+		state := &m.publisherStates[i]
 		wg.Go(func() {
 			log := m.log.WithField(bp.Type(), bp.Name())
 			err := bp.PublishBundle(ctx, bundle)
 			if err != nil {
-				log.WithError(err).Error("Failed to publish bundle")
+				m.publishFailureLog(log, state).WithError(err).Error("Failed to publish bundle")
+			} else {
+				state.firstFailure = time.Time{}
+				state.lastSuccess = m.clock.Now()
 			}
 
 			m.triggerPublishResultHook(&publishResult{
@@ -130,6 +144,34 @@ func (m *Manager) publishBundle(ctx context.Context) (err error) {
 	// each plugin to handle failure conditions and implement a retry logic if
 	// needed.
 	return nil
+}
+
+// publishFailureLog returns the logger for a failed publish attempt. Once
+// failures persist for publishAlertThreshold from the first failure of the
+// current streak, the entry is marked as a federation alert so operators can
+// alert on broken bundle publishing without paging on a single failure.
+func (m *Manager) publishFailureLog(log logrus.FieldLogger, state *publishState) logrus.FieldLogger {
+	now := m.clock.Now()
+	if state.firstFailure.IsZero() {
+		state.firstFailure = now
+	}
+	if now.Sub(state.firstFailure) < publishAlertThreshold {
+		return log
+	}
+	fields := logrus.Fields{
+		telemetry.Alert:          true,
+		telemetry.AlertType:      telemetry.FederationAlertType,
+		telemetry.AlertCondition: telemetry.BundlePublishFailedAlertCondition,
+	}
+	if !state.lastSuccess.IsZero() {
+		fields[telemetry.LastPublish] = state.lastSuccess.UTC().Format(time.RFC3339)
+	}
+	return log.WithFields(fields)
+}
+
+type publishState struct {
+	firstFailure time.Time
+	lastSuccess  time.Time
 }
 
 // triggerPublishResultHook is called to know when the publish action using a
@@ -186,5 +228,6 @@ func newManager(c *ManagerConfig) (*Manager, error) {
 		dataStore:        c.DataStore,
 		log:              c.Log,
 		trustDomain:      c.TrustDomain,
+		publisherStates:  make([]publishState, len(c.BundlePublishers)),
 	}, nil
 }
