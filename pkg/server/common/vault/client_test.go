@@ -1002,47 +1002,118 @@ func TestSignDataErrorFromEndpoint(t *testing.T) {
 	require.Empty(t, resp)
 }
 
+func TestCreateKeyMLDSA(t *testing.T) {
+	for _, keyType := range []TransitKeyType{
+		TransitKeyTypeMLDSA44,
+		TransitKeyTypeMLDSA65,
+		TransitKeyTypeMLDSA87,
+	} {
+		t.Run(string(keyType), func(t *testing.T) {
+			var capturedBody map[string]any
+
+			fakeVaultServer := newFakeVaultServer()
+			fakeVaultServer.CertAuthResponseCode = 200
+			fakeVaultServer.CertAuthResponse = []byte(testCertAuthResponse)
+			fakeVaultServer.CreateKeyResponseCode = 204
+			fakeVaultServer.CreateKeyReqHandler = func(code int, resp []byte) func(http.ResponseWriter, *http.Request) {
+				return func(w http.ResponseWriter, r *http.Request) {
+					if err := json.NewDecoder(r.Body).Decode(&capturedBody); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(code)
+					_, _ = w.Write(resp)
+				}
+			}
+
+			s, addr, err := fakeVaultServer.NewTLSServer()
+			require.NoError(t, err)
+			s.Start()
+			defer s.Close()
+
+			cp := &ClientParams{
+				VaultAddr:      fmt.Sprintf("https://%v/", addr),
+				CACertPath:     testRootCert,
+				ClientCertPath: testClientCert,
+				ClientKeyPath:  testClientKey,
+			}
+			cc, err := NewClientConfig(cp, hclog.Default())
+			require.NoError(t, err)
+
+			renewCh := make(chan struct{})
+			client, err := cc.NewAuthenticatedClient(CERT, renewCh)
+			require.NoError(t, err)
+
+			err = client.CreateKey(context.Background(), "x509-CA-A", keyType)
+			require.NoError(t, err)
+			require.Equal(t, string(keyType), capturedBody["type"])
+		})
+	}
+}
+
 func TestSignData(t *testing.T) {
 	const signResponse = `{"data":{"signature":"vault:v1:AAAA"}}`
 
 	for _, tt := range []struct {
-		name              string
-		hashAlgo          TransitHashAlgorithm
-		sigAlgo           TransitSignatureAlgorithm
-		wantURLSuffix     string
-		wantSigAlgoInBody bool
+		name               string
+		hashAlgo           TransitHashAlgorithm
+		sigAlgo            TransitSignatureAlgorithm
+		wantPath           string
+		wantPrehashed      bool
+		wantMarshalingAlgo string
+		wantSigAlgoInBody  bool
 	}{
 		{
-			name:              "EC P-256: sha2-256 hash, no signature_algorithm in body",
-			hashAlgo:          TransitHashAlgorithmSHA256,
-			sigAlgo:           TransitSignatureAlgorithmNone,
-			wantURLSuffix:     "/sha2-256",
-			wantSigAlgoInBody: false,
+			name:               "EC P-256: sha2-256 hash, no signature_algorithm in body",
+			hashAlgo:           TransitHashAlgorithmSHA256,
+			sigAlgo:            TransitSignatureAlgorithmNone,
+			wantPath:           "/v1/transit/sign/my-key/sha2-256",
+			wantPrehashed:      true,
+			wantMarshalingAlgo: "asn1",
+			wantSigAlgoInBody:  false,
 		},
 		{
-			name:              "EC P-384: sha2-384 hash, no signature_algorithm in body",
-			hashAlgo:          TransitHashAlgorithmSHA384,
-			sigAlgo:           TransitSignatureAlgorithmNone,
-			wantURLSuffix:     "/sha2-384",
-			wantSigAlgoInBody: false,
+			name:               "EC P-384: sha2-384 hash, no signature_algorithm in body",
+			hashAlgo:           TransitHashAlgorithmSHA384,
+			sigAlgo:            TransitSignatureAlgorithmNone,
+			wantPath:           "/v1/transit/sign/my-key/sha2-384",
+			wantPrehashed:      true,
+			wantMarshalingAlgo: "asn1",
+			wantSigAlgoInBody:  false,
 		},
 		{
-			name:              "RSA PKCS1v15: sha2-256 hash, signature_algorithm present in body",
-			hashAlgo:          TransitHashAlgorithmSHA256,
-			sigAlgo:           TransitSignatureAlgorithmPKCS1v15,
-			wantURLSuffix:     "/sha2-256",
-			wantSigAlgoInBody: true,
+			name:               "RSA PKCS1v15: sha2-256 hash, signature_algorithm present in body",
+			hashAlgo:           TransitHashAlgorithmSHA256,
+			sigAlgo:            TransitSignatureAlgorithmPKCS1v15,
+			wantPath:           "/v1/transit/sign/my-key/sha2-256",
+			wantPrehashed:      true,
+			wantMarshalingAlgo: "asn1",
+			wantSigAlgoInBody:  true,
 		},
 		{
-			name:              "RSA PSS: sha2-384 hash, signature_algorithm present in body",
-			hashAlgo:          TransitHashAlgorithmSHA384,
-			sigAlgo:           TransitSignatureAlgorithmPSS,
-			wantURLSuffix:     "/sha2-384",
-			wantSigAlgoInBody: true,
+			name:               "RSA PSS: sha2-384 hash, signature_algorithm present in body",
+			hashAlgo:           TransitHashAlgorithmSHA384,
+			sigAlgo:            TransitSignatureAlgorithmPSS,
+			wantPath:           "/v1/transit/sign/my-key/sha2-384",
+			wantPrehashed:      true,
+			wantMarshalingAlgo: "asn1",
+			wantSigAlgoInBody:  true,
+		},
+		{
+			name:               "ML-DSA: no hash algorithm, prehashed false, no marshaling_algorithm or signature_algorithm",
+			hashAlgo:           TransitHashAlgorithmNone,
+			sigAlgo:            TransitSignatureAlgorithmNone,
+			wantPath:           "/v1/transit/sign/my-key",
+			wantPrehashed:      false,
+			wantMarshalingAlgo: "",
+			wantSigAlgoInBody:  false,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var capturedBody map[string]any
+			var (
+				capturedPath string
+				capturedBody map[string]any
+			)
 
 			fakeVaultServer := newFakeVaultServer()
 			fakeVaultServer.CertAuthResponseCode = 200
@@ -1051,6 +1122,7 @@ func TestSignData(t *testing.T) {
 			fakeVaultServer.SignDataResponse = []byte(signResponse)
 			fakeVaultServer.SignDataReqHandler = func(code int, resp []byte) func(http.ResponseWriter, *http.Request) {
 				return func(w http.ResponseWriter, r *http.Request) {
+					capturedPath = r.URL.Path
 					if err := json.NewDecoder(r.Body).Decode(&capturedBody); err != nil {
 						http.Error(w, err.Error(), http.StatusBadRequest)
 						return
@@ -1084,9 +1156,16 @@ func TestSignData(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, sig)
 
+			require.Equal(t, tt.wantPath, capturedPath)
 			require.NotNil(t, capturedBody, "sign request body not captured")
-			require.Equal(t, true, capturedBody["prehashed"], "prehashed must be boolean true")
-			require.Equal(t, "asn1", capturedBody["marshaling_algorithm"])
+			require.Equal(t, tt.wantPrehashed, capturedBody["prehashed"])
+
+			if tt.wantMarshalingAlgo != "" {
+				require.Equal(t, tt.wantMarshalingAlgo, capturedBody["marshaling_algorithm"])
+			} else {
+				_, hasMarshalingAlgo := capturedBody["marshaling_algorithm"]
+				require.False(t, hasMarshalingAlgo, "marshaling_algorithm must be omitted for ML-DSA")
+			}
 
 			_, hasSigAlgo := capturedBody["signature_algorithm"]
 			require.Equal(t, tt.wantSigAlgoInBody, hasSigAlgo,
