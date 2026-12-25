@@ -46,7 +46,7 @@ func (kf *keyFetcher) fetchKeyEntries(ctx context.Context) ([]*keyEntry, error) 
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to list SPIRE Server keys in Cloud KMS: %v", err)
 		}
-		spireKeyID, ok := getSPIREKeyIDFromCryptoKeyName(cryptoKey.Name, kf.serverID)
+		spireKeyID, ok := getSPIREKeyIDFromCryptoKey(cryptoKey, kf.serverID)
 		if !ok {
 			kf.log.Warn("Could not get SPIRE Key ID from CryptoKey", cryptoKeyNameTag, cryptoKey.Name)
 			continue
@@ -126,6 +126,16 @@ func (kf *keyFetcher) getKeyEntriesFromCryptoKey(ctx context.Context, cryptoKey 
 	}
 
 	return keyEntries, nil
+}
+
+// getSPIREKeyIDFromCryptoKey gets the SPIRE Key ID from a CryptoKey. Most
+// CryptoKeys carry it in the ID. When the SPIRE key ID could not be used in
+// the CryptoKey ID, it is recovered from the labels instead.
+func getSPIREKeyIDFromCryptoKey(cryptoKey *kmspb.CryptoKey, serverID string) (string, bool) {
+	if spireKeyID, ok := getSPIREKeyIDFromCryptoKeyName(cryptoKey.Name, serverID); ok {
+		return spireKeyID, true
+	}
+	return decodeSPIREKeyIDLabels(cryptoKey.Labels)
 }
 
 // getSPIREKeyIDFromCryptoKeyName parses a CryptoKey resource name to get the
