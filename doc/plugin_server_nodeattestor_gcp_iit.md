@@ -18,6 +18,8 @@ This plugin requires an allow list of ProjectID from which nodes can be attested
 | `max_metadata_value_size` | Sets the maximum metadata value size considered by the plugin for selectors                                                             | 128                                                       |
 | `agent_path_template`     | A URL path portion format of Agent's SPIFFE ID. Describe in text/template format.                                                       | `"/{{ .PluginName }}/{{ .ProjectID }}/{{ .InstanceID }}"` |
 
+The rendered `agent_path_template` is appended to `/spire/agent`. It must start with `/{{ .PluginName }}/` so the agent ID stays under `/spire/agent/gcp_iit/`; otherwise the server rejects the attestation unless the `allow_nonconforming_agent_ids` [experimental server setting](spire_server.md) is enabled.
+
 A sample configuration:
 
 ```hcl
