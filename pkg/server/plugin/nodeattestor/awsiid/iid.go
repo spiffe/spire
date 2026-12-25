@@ -605,7 +605,7 @@ func (p *IIDAttestorPlugin) resolveSelectors(parent context.Context, instancesDe
 					InstanceProfileName: aws.String(instanceProfileName),
 				})
 				if err != nil {
-					return nil, status.Errorf(codes.Internal, "failed to get intance profile: %v", err)
+					return nil, status.Errorf(codes.Internal, "failed to get instance profile: %v", err)
 				}
 				addSelectors(resolveInstanceProfile(output.InstanceProfile))
 			}
