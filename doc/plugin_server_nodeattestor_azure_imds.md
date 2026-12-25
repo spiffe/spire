@@ -22,6 +22,8 @@ attestation or to resolve selectors.
 | `allowed_metadata_domains`  | Optional | A list of allowed Azure metadata domains for certificate validation. Each domain accepts the base domain (e.g., `metadata.azure.com`) and automatically validates certificates with that domain or any subdomain (e.g., `eastus.metadata.azure.com`, `sub.eastus.metadata.azure.com`). | `["metadata.azure.com"]`                                                 |
 | `trust_bundle_path`         | Optional | Path to a PEM file with one or more additional root CA certificates to trust when validating the signing certificate chain. These are added to (not a replacement for) the roots embedded in SPIRE, so operators can trust a new Azure root CA without a new SPIRE release.            |                                                                          |
 
+The rendered `agent_path_template` is appended to `/spire/agent`. It must start with `/{{ .PluginName }}/` so the agent ID stays under `/spire/agent/azure_imds/`; otherwise the server rejects the attestation unless the `allow_nonconforming_agent_ids` [experimental server setting](spire_server.md) is enabled.
+
 Each tenant in the main configuration supports the following
 
 | Configuration               | Required                                       | Description                                                                                           | Default |
