@@ -111,18 +111,12 @@ func (kf *keyFetcher) getKeyEntriesFromCryptoKey(ctx context.Context, cryptoKey 
 			return nil, status.Errorf(codes.Internal, "error getting public key: %v", err)
 		}
 
-		keyEntry := &keyEntry{
-			cryptoKey:            cryptoKey,
-			cryptoKeyVersionName: cryptoKeyVersion.Name,
-			publicKey: &keymanagerv1.PublicKey{
-				Id:          spireKeyID,
-				Type:        keyType,
-				PkixData:    pubKey,
-				Fingerprint: makeFingerprint(pubKey),
-			},
+		entry, err := newKeyEntry(cryptoKey, cryptoKeyVersion.Name, spireKeyID, keyType, pubKey)
+		if err != nil {
+			return nil, err
 		}
 
-		keyEntries = append(keyEntries, keyEntry)
+		keyEntries = append(keyEntries, entry)
 	}
 
 	return keyEntries, nil
@@ -166,6 +160,15 @@ func keyTypeFromCryptoKeyVersionAlgorithm(algorithm kmspb.CryptoKeyVersion_Crypt
 		return keymanagerv1.KeyType_RSA_2048, true
 	case kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256:
 		return keymanagerv1.KeyType_RSA_4096, true
+	// The plugin creates ML-DSA keys with the *_EXTERNAL_MU algorithms and
+	// signs over an externally computed μ, which Cloud KMS also accepts for
+	// the PQ_SIGN_ML_DSA_* algorithms, so keys with either are usable.
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU:
+		return keymanagerv1.KeyType_ML_DSA_44, true
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU:
+		return keymanagerv1.KeyType_ML_DSA_65, true
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
+		return keymanagerv1.KeyType_ML_DSA_87, true
 	default:
 		return keymanagerv1.KeyType_UNSPECIFIED_KEY_TYPE, false
 	}

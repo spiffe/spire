@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -278,7 +279,7 @@ type fakeKMSClient struct {
 	listCryptoKeysErr            error
 	listCryptoKeyVersionsErr     error
 	opts                         []option.ClientOption
-	pemCrc32C                    *wrapperspb.Int64Value
+	publicKeyCrc32C              *wrapperspb.Int64Value
 	signatureCrc32C              *wrapperspb.Int64Value
 	store                        fakeStore
 	tokeninfo                    *oauth2.Tokeninfo
@@ -367,11 +368,11 @@ func (k *fakeKMSClient) setListCryptoKeysErr(fakeError error) {
 	k.listCryptoKeysErr = fakeError
 }
 
-func (k *fakeKMSClient) setPEMCrc32C(pemCrc32C *wrapperspb.Int64Value) {
+func (k *fakeKMSClient) setPublicKeyCrc32C(publicKeyCrc32C *wrapperspb.Int64Value) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
-	k.pemCrc32C = pemCrc32C
+	k.publicKeyCrc32C = publicKeyCrc32C
 }
 
 func (k *fakeKMSClient) setSignatureCrc32C(signatureCrc32C *wrapperspb.Int64Value) {
@@ -417,6 +418,18 @@ func (k *fakeKMSClient) AsymmetricSign(_ context.Context, signReq *kmspb.Asymmet
 		}
 		return fakeCryptoKeyVersion.privateKey.Sign(rand.Reader, digest, opts)
 	}
+	// The plugin is expected to sign ML-DSA over an externally computed
+	// message representative (μ).
+	signMLDSA := func() ([]byte, error) {
+		if _, ok := fakeCryptoKeyVersion.privateKey.(*mldsa.PrivateKey); !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid signing algorithm for ML-DSA key")
+		}
+		mu := signReq.Digest.GetExternalMu()
+		if len(mu) != crypto.MLDSAMu.Size() {
+			return nil, status.Errorf(codes.InvalidArgument, "plugin should be signing over an external mu of %d bytes for ML-DSA, got %d", crypto.MLDSAMu.Size(), len(mu))
+		}
+		return fakeCryptoKeyVersion.privateKey.Sign(rand.Reader, mu, crypto.MLDSAMu)
+	}
 
 	cryptoKeyName := path.Dir(path.Dir(signReq.Name))
 	fck, ok := k.store.fetchFakeCryptoKey(cryptoKeyName)
@@ -433,6 +446,9 @@ func (k *fakeKMSClient) AsymmetricSign(_ context.Context, signReq *kmspb.Asymmet
 		signature, err = signRSA(signReq.Digest.GetSha256(), crypto.SHA256)
 	case kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256:
 		signature, err = signRSA(signReq.Digest.GetSha256(), crypto.SHA256)
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
+		signature, err = signMLDSA()
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported signing algorithm: %s", fck.VersionTemplate.Algorithm)
 	}
@@ -585,15 +601,41 @@ func (k *fakeKMSClient) GetPublicKey(_ context.Context, req *kmspb.GetPublicKeyR
 		return nil, err
 	}
 
-	if k.pemCrc32C != nil {
-		// Override pemCrc32C on a clone so the shared fixture public key is
-		// not mutated, which would corrupt it for other tests and reruns.
-		publicKey := proto.Clone(fakeCryptoKeyVersion.publicKey).(*kmspb.PublicKey)
-		publicKey.PemCrc32C = k.pemCrc32C
-		return publicKey, nil
+	// Build the response on a clone so the shared fixture public key is not
+	// mutated, which would corrupt it for other tests and reruns.
+	publicKey := proto.Clone(fakeCryptoKeyVersion.publicKey).(*kmspb.PublicKey)
+	switch req.PublicKeyFormat {
+	case kmspb.PublicKey_PUBLIC_KEY_FORMAT_UNSPECIFIED:
+		// Like Cloud KMS, refuse to return a post-quantum public key without
+		// a format.
+		if strings.HasPrefix(fakeCryptoKeyVersion.Algorithm.String(), "PQ_") {
+			return nil, status.Error(codes.InvalidArgument, "public_key_format is required for post-quantum algorithms")
+		}
+		if k.publicKeyCrc32C != nil {
+			publicKey.PemCrc32C = k.publicKeyCrc32C
+		}
+	case kmspb.PublicKey_DER:
+		block, _ := pem.Decode([]byte(publicKey.Pem))
+		if block == nil {
+			return nil, errors.New("could not decode the fake public key")
+		}
+		checksum := &wrapperspb.Int64Value{Value: int64(crc32Checksum(block.Bytes))}
+		if k.publicKeyCrc32C != nil {
+			checksum = k.publicKeyCrc32C
+		}
+		publicKey = &kmspb.PublicKey{
+			Algorithm:       fakeCryptoKeyVersion.Algorithm,
+			Name:            req.Name,
+			PublicKeyFormat: kmspb.PublicKey_DER,
+			PublicKey: &kmspb.ChecksummedData{
+				Data:           block.Bytes,
+				Crc32CChecksum: checksum,
+			},
+		}
+	default:
+		return nil, status.Errorf(codes.Unimplemented, "the fake does not support public key format %s", req.PublicKeyFormat)
 	}
-
-	return fakeCryptoKeyVersion.publicKey, nil
+	return publicKey, nil
 }
 
 func (k *fakeKMSClient) GetTokeninfo() (*oauth2.Tokeninfo, error) {
@@ -724,8 +766,12 @@ func (k *fakeKMSClient) UpdateCryptoKey(_ context.Context, req *kmspb.UpdateCryp
 }
 
 func (k *fakeKMSClient) createFakeCryptoKeyVersion(cryptoKey *kmspb.CryptoKey, version string) (*fakeCryptoKeyVersion, error) {
-	var privateKey crypto.Signer
-	var testKeys testkey.Keys
+	var (
+		privateKey   crypto.Signer
+		testKeys     testkey.Keys
+		keyGenerator testkey.Generator
+		err          error
+	)
 
 	switch cryptoKey.VersionTemplate.Algorithm {
 	case kmspb.CryptoKeyVersion_EC_SIGN_P256_SHA256:
@@ -736,8 +782,17 @@ func (k *fakeKMSClient) createFakeCryptoKeyVersion(cryptoKey *kmspb.CryptoKey, v
 		privateKey = testKeys.NewRSA2048(k.t)
 	case kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256:
 		privateKey = testKeys.NewRSA4096(k.t)
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU:
+		privateKey, err = keyGenerator.GenerateMLDSAKey(mldsa.MLDSA44())
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU:
+		privateKey, err = keyGenerator.GenerateMLDSAKey(mldsa.MLDSA65())
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
+		privateKey, err = keyGenerator.GenerateMLDSAKey(mldsa.MLDSA87())
 	default:
 		return nil, fmt.Errorf("unknown algorithm %q", cryptoKey.VersionTemplate.Algorithm)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	pkixData, err := x509.MarshalPKIXPublicKey(privateKey.Public())
