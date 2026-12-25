@@ -504,6 +504,38 @@ func TestServiceMintX509SVID(t *testing.T) {
 			},
 		},
 		{
+			name: "DNS name with trailing whitespace covered by a wildcard",
+			csrTemplate: &x509.CertificateRequest{
+				URIs:     []*url.URL{workloadID.URL()},
+				DNSNames: []string{"*.example.com", "foo.example.com "},
+			},
+			code: codes.InvalidArgument,
+			err:  "CSR DNS name is invalid: leading or trailing whitespace",
+			expectLogs: func(csr []byte) []spiretest.LogEntry {
+				return []spiretest.LogEntry{
+					{
+						Level:   logrus.ErrorLevel,
+						Message: "Invalid argument: CSR DNS name is invalid",
+						Data: logrus.Fields{
+							logrus.ErrorKey: "leading or trailing whitespace",
+						},
+					},
+					{
+						Level:   logrus.InfoLevel,
+						Message: "API accessed",
+						Data: logrus.Fields{
+							telemetry.Status:        "error",
+							telemetry.Type:          "audit",
+							telemetry.StatusCode:    "InvalidArgument",
+							telemetry.StatusMessage: "CSR DNS name is invalid: leading or trailing whitespace",
+							telemetry.Csr:           api.HashByte(csr),
+							telemetry.TTL:           "0",
+						},
+					},
+				}
+			},
+		},
+		{
 			name: "signing fails",
 			csrTemplate: &x509.CertificateRequest{
 				URIs: []*url.URL{workloadID.URL()},
