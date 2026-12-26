@@ -3,6 +3,9 @@ package azureimds
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -132,6 +135,51 @@ func TestLookupTenantID(t *testing.T) {
 		// Invalid issuer
 		_, err = parseIssuer("not-a-valid-issuer")
 		require.Error(t, err)
+	})
+
+	t.Run("empty domain rejected", func(t *testing.T) {
+		tenantID, err := lookupTenantIDFromEndpoint(context.Background(), http.DefaultClient, "http://127.0.0.1:0", "   ")
+		require.Error(t, err)
+		require.Empty(t, tenantID)
+	})
+
+	t.Run("valid domain returns tenant ID", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/example.com/.well-known/openid-configuration", r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issuer":"https://sts.windows.net/tenant-123/"}`))
+		}))
+		defer srv.Close()
+
+		tenantID, err := lookupTenantIDFromEndpoint(context.Background(), srv.Client(), srv.URL, "example.com")
+		require.NoError(t, err)
+		require.Equal(t, "tenant-123", tenantID)
+	})
+
+	t.Run("non-200 status returns error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		tenantID, err := lookupTenantIDFromEndpoint(context.Background(), srv.Client(), srv.URL, "example.com")
+		require.ErrorContains(t, err, "status: 404")
+		require.Empty(t, tenantID)
+	})
+
+	t.Run("special characters in domain are path escaped", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Empty(t, r.URL.RawQuery)
+			require.True(t, strings.HasSuffix(r.URL.EscapedPath(), "/.well-known/openid-configuration"))
+			require.Equal(t, "/foo%2Fbar%3Fx=1%23frag/.well-known/openid-configuration", r.URL.EscapedPath())
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issuer":"https://sts.windows.net/tenant-456/"}`))
+		}))
+		defer srv.Close()
+
+		tenantID, err := lookupTenantIDFromEndpoint(context.Background(), srv.Client(), srv.URL, "foo/bar?x=1#frag")
+		require.NoError(t, err)
+		require.Equal(t, "tenant-456", tenantID)
 	})
 }
 
