@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -61,15 +62,24 @@ func getAzureAssertionFunc(tokenPath string, reader func(name string) ([]byte, e
 }
 
 func lookupTenantID(domain string) (string, error) {
+	return lookupTenantIDFromEndpoint(context.Background(), http.DefaultClient, "https://login.microsoftonline.com", domain)
+}
+
+func lookupTenantIDFromEndpoint(parentCtx context.Context, client *http.Client, baseURL, domain string) (string, error) {
+	if strings.TrimSpace(domain) == "" {
+		return "", errors.New("tenant domain is empty")
+	}
+
 	// make an http request to https://login.microsoftonline.com/<domain>/.well-known/openid-configuration
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	ctx, cancel := context.WithTimeout(parentCtx, time.Second*10)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("https://login.microsoftonline.com/%s/.well-known/openid-configuration", domain), nil)
+	endpoint := fmt.Sprintf("%s/%s/.well-known/openid-configuration", strings.TrimRight(baseURL, "/"), url.PathEscape(domain))
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create request for tenant ID: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch tenant ID: %w", err)
 	}

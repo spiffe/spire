@@ -137,7 +137,7 @@ func (p *IMDSAttestorPlugin) buildConfig(coreConfig catalog.CoreConfig, text str
 				status.ReportErrorf("misconfigured tenant %q: missing app id", tenantID)
 			}
 			if tenant.SecretAuth.AppSecret == "" {
-				status.ReportErrorf("misconfigured tenant %q: missing app id", tenantID)
+				status.ReportErrorf("misconfigured tenant %q: missing app secret", tenantID)
 			}
 
 			cred, err := azidentity.NewClientSecretCredential(tenantID, tenant.SecretAuth.AppID, tenant.SecretAuth.AppSecret, nil)
