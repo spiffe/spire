@@ -415,6 +415,61 @@ func TestCAActivationDelayMinimum(t *testing.T) {
 	}
 }
 
+func TestCAPreparationThresholdRestoredAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	config := test.selfSignedConfig()
+	builderConfig := config.CredBuilder.Config()
+	builderConfig.X509CATTL = 24 * time.Hour
+	var err error
+	config.CredBuilder, err = credtemplate.NewBuilder(builderConfig)
+	require.NoError(t, err)
+	config.CAPreparationThresholdPercent = 75
+	config.CAActivationDelay = time.Hour
+	test.m, err = NewManager(ctx, config)
+	require.NoError(t, err)
+
+	issuedAt := test.clock.Now()
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+	require.NoError(t, test.m.PrepareJWTKey(ctx))
+	require.NoError(t, test.m.PrepareWITKey(ctx))
+	test.m.ActivateX509CA(ctx)
+	test.m.ActivateJWTKey(ctx)
+	test.m.ActivateWITKey(ctx)
+
+	check := func() {
+		for _, slot := range []Slot{test.m.GetCurrentX509CASlot(), test.m.GetCurrentJWTKeySlot(), test.m.GetCurrentWITKeySlot()} {
+			require.False(t, slot.ShouldPrepareNext(issuedAt.Add(6 * time.Hour)))
+			require.True(t, slot.ShouldPrepareNext(issuedAt.Add(6 * time.Hour + time.Second)))
+		}
+	}
+	check()
+	test.m, err = NewManager(ctx, config)
+	require.NoError(t, err)
+	check()
+}
+
+func TestCAPreparationThresholdShortenedLifetime(t *testing.T) {
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(context.Background())
+	test.m.c.CAPreparationThresholdPercent = 75
+	test.m.c.CAActivationDelay = 2 * time.Hour
+	now := test.clock.Now()
+
+	// A 24-hour CA can accommodate the delay.
+	require.Equal(t, 75, test.m.effectivePreparationThreshold("X509 CA", now, now.Add(24 * time.Hour)))
+
+	// An upstream CA that lives for only 8 hours cannot.
+	slot := test.m.currentX509CA
+	slot.issuedAt = now
+	slot.notAfter = now.Add(8 * time.Hour)
+	slot.preparationThresholdPercent = test.m.effectivePreparationThreshold("X509 CA", slot.issuedAt, slot.notAfter)
+	require.Zero(t, slot.preparationThresholdPercent)
+	require.False(t, slot.ShouldPrepareNext(now.Add(4 * time.Hour)))
+	require.True(t, slot.ShouldPrepareNext(now.Add(4 * time.Hour + time.Second)))
+	require.Equal(t, "Authority lifetime is too short for configured preparation threshold; using default preparation threshold", test.logHook.LastEntry().Message)
+}
+
 func TestCAActivationDelayUsesEffectiveExpiry(t *testing.T) {
 	test := setupTest(t)
 	test.initAndActivateSelfSignedManager(context.Background())

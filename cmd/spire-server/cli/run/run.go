@@ -43,6 +43,7 @@ import (
 	"github.com/spiffe/spire/pkg/server/authpolicy"
 	bundleClient "github.com/spiffe/spire/pkg/server/bundle/client"
 	"github.com/spiffe/spire/pkg/server/ca"
+	"github.com/spiffe/spire/pkg/server/ca/manager"
 	"github.com/spiffe/spire/pkg/server/credtemplate"
 	"github.com/spiffe/spire/pkg/server/endpoints/bundle"
 	"github.com/spiffe/spire/pkg/server/plugin/keymanager"
@@ -67,40 +68,41 @@ type Config struct {
 }
 
 type serverConfig struct {
-	AdminIDs                     []string             `hcl:"admin_ids"`
-	AgentTTL                     string               `hcl:"agent_ttl"`
-	AuditLogEnabled              bool                 `hcl:"audit_log_enabled"`
-	AuditLogExcludeAgentSync     bool                 `hcl:"audit_log_exclude_agent_sync"`
-	BindAddress                  string               `hcl:"bind_address"`
-	BindPort                     int                  `hcl:"bind_port"`
-	CAKeyType                    string               `hcl:"ca_key_type"`
-	CASubject                    *caSubjectConfig     `hcl:"ca_subject"`
-	CATTL                        string               `hcl:"ca_ttl"`
-	CAActivationDelay            string               `hcl:"ca_activation_delay"`
-	DataDir                      string               `hcl:"data_dir"`
-	DefaultX509SVIDTTL           string               `hcl:"default_x509_svid_ttl"`
-	DefaultJWTSVIDTTL            string               `hcl:"default_jwt_svid_ttl"`
-	Experimental                 experimentalConfig   `hcl:"experimental"`
-	Federation                   *federationConfig    `hcl:"federation"`
-	DisableJWTSVIDs              bool                 `hcl:"disable_jwt_svids"`
-	JWTIssuer                    string               `hcl:"jwt_issuer"`
-	JWTKeyType                   string               `hcl:"jwt_key_type"`
-	LogFile                      string               `hcl:"log_file"`
-	LogFileRotation              *log.RotationConfig  `hcl:"log_file_rotation"`
-	LogLevel                     string               `hcl:"log_level"`
-	LogFormat                    string               `hcl:"log_format"`
-	LogSourceLocation            bool                 `hcl:"log_source_location"`
-	PruneAttestedNodesExpiredFor string               `hcl:"prune_attested_nodes_expired_for"`
-	PruneAttestedNodesBatchSize  int                  `hcl:"prune_attested_nodes_batch_size"`
-	PruneNonReattestableNodes    bool                 `hcl:"prune_tofu_nodes"`
-	ProxyProtocolTrustedCIDRs    []string             `hcl:"proxy_protocol_trusted_cidrs"`
-	RateLimit                    rateLimitConfig      `hcl:"ratelimit"`
-	SocketPath                   string               `hcl:"socket_path"`
-	TrustDomain                  string               `hcl:"trust_domain"`
-	MaxAttestedNodeInfoStaleness *string              `hcl:"max_attested_node_info_staleness"`
-	TLSConfig                    *tlspolicy.TLSConfig `hcl:"tls_config"`
-	ConfigPath                   string
-	ExpandEnv                    bool
+	AdminIDs                      []string             `hcl:"admin_ids"`
+	AgentTTL                      string               `hcl:"agent_ttl"`
+	AuditLogEnabled               bool                 `hcl:"audit_log_enabled"`
+	AuditLogExcludeAgentSync      bool                 `hcl:"audit_log_exclude_agent_sync"`
+	BindAddress                   string               `hcl:"bind_address"`
+	BindPort                      int                  `hcl:"bind_port"`
+	CAKeyType                     string               `hcl:"ca_key_type"`
+	CASubject                     *caSubjectConfig     `hcl:"ca_subject"`
+	CATTL                         string               `hcl:"ca_ttl"`
+	CAActivationDelay             string               `hcl:"ca_activation_delay"`
+	CAPreparationThresholdPercent int                  `hcl:"ca_preparation_threshold_percent"`
+	DataDir                       string               `hcl:"data_dir"`
+	DefaultX509SVIDTTL            string               `hcl:"default_x509_svid_ttl"`
+	DefaultJWTSVIDTTL             string               `hcl:"default_jwt_svid_ttl"`
+	Experimental                  experimentalConfig   `hcl:"experimental"`
+	Federation                    *federationConfig    `hcl:"federation"`
+	DisableJWTSVIDs               bool                 `hcl:"disable_jwt_svids"`
+	JWTIssuer                     string               `hcl:"jwt_issuer"`
+	JWTKeyType                    string               `hcl:"jwt_key_type"`
+	LogFile                       string               `hcl:"log_file"`
+	LogFileRotation               *log.RotationConfig  `hcl:"log_file_rotation"`
+	LogLevel                      string               `hcl:"log_level"`
+	LogFormat                     string               `hcl:"log_format"`
+	LogSourceLocation             bool                 `hcl:"log_source_location"`
+	PruneAttestedNodesExpiredFor  string               `hcl:"prune_attested_nodes_expired_for"`
+	PruneAttestedNodesBatchSize   int                  `hcl:"prune_attested_nodes_batch_size"`
+	PruneNonReattestableNodes     bool                 `hcl:"prune_tofu_nodes"`
+	ProxyProtocolTrustedCIDRs     []string             `hcl:"proxy_protocol_trusted_cidrs"`
+	RateLimit                     rateLimitConfig      `hcl:"ratelimit"`
+	SocketPath                    string               `hcl:"socket_path"`
+	TrustDomain                   string               `hcl:"trust_domain"`
+	MaxAttestedNodeInfoStaleness  *string              `hcl:"max_attested_node_info_staleness"`
+	TLSConfig                     *tlspolicy.TLSConfig `hcl:"tls_config"`
+	ConfigPath                    string
+	ExpandEnv                     bool
 
 	// Undocumented configurables
 	ProfilingEnabled bool     `hcl:"profiling_enabled"`
@@ -636,6 +638,10 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		}
 		sc.CAActivationDelay = delay
 	}
+	if err := manager.ValidateCAPreparationThreshold(sc.CATTL, c.Server.CAPreparationThresholdPercent, sc.CAActivationDelay); err != nil {
+		return nil, err
+	}
+	sc.CAPreparationThresholdPercent = c.Server.CAPreparationThresholdPercent
 
 	sc.Experimental.AgentSpiffeIdAsSelector = c.Server.Experimental.AgentSpiffeIdAsSelector
 	sc.Experimental.AllowNonconformingAgentIDs = c.Server.Experimental.AllowNonconformingAgentIDs

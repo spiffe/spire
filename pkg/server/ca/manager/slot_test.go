@@ -60,6 +60,48 @@ func TestX509CASlotShouldPrepareNext(t *testing.T) {
 	require.True(t, slot.ShouldPrepareNext(now.Add(31*time.Second)))
 }
 
+func TestPreparationThresholdPercent(t *testing.T) {
+	now := time.Unix(0, 0)
+	for _, tt := range []struct {
+		name     string
+		lifetime time.Duration
+		percent  int
+		window   time.Duration
+	}{
+		{name: "default short lifetime", lifetime: 24 * time.Hour, window: 12 * time.Hour},
+		{name: "default long lifetime", lifetime: 120 * 24 * time.Hour, window: 30 * 24 * time.Hour},
+		{name: "never later than default", lifetime: 24 * time.Hour, percent: 25, window: 12 * time.Hour},
+		{name: "lower percent can advance capped default", lifetime: 400 * 24 * time.Hour, percent: 25, window: 100 * 24 * time.Hour},
+		{name: "75 percent", lifetime: 120 * 24 * time.Hour, percent: 75, window: 90 * 24 * time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			expiry := now.Add(tt.lifetime)
+			threshold := expiry.Add(-tt.window)
+			// The certificate's own expiry is later than its usable chain expiry.
+			x509Slot := &x509CASlot{
+				issuedAt:                    now,
+				notAfter:                    expiry,
+				x509CA:                      &ca.X509CA{Certificate: &x509.Certificate{NotAfter: expiry.Add(time.Hour)}},
+				preparationThresholdPercent: tt.percent,
+			}
+			jwtSlot := &jwtKeySlot{
+				issuedAt:                    now,
+				jwtKey:                      &ca.JWTKey{NotAfter: expiry},
+				preparationThresholdPercent: tt.percent,
+			}
+			witSlot := &witKeySlot{
+				issuedAt:                    now,
+				witKey:                      &ca.WITKey{NotAfter: expiry},
+				preparationThresholdPercent: tt.percent,
+			}
+			for _, slot := range []Slot{x509Slot, jwtSlot, witSlot} {
+				require.False(t, slot.ShouldPrepareNext(threshold))
+				require.True(t, slot.ShouldPrepareNext(threshold.Add(time.Nanosecond)))
+			}
+		})
+	}
+}
+
 func TestX509CASlotShouldActivateNext(t *testing.T) {
 	clock := clock.NewMock()
 	now := clock.Now()

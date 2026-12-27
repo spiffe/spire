@@ -94,6 +94,8 @@ type Config struct {
 	// CAActivationDelay applies to automatic rotation, including authorities
 	// prepared through the LocalAuthority API. Zero keeps the default schedule.
 	CAActivationDelay time.Duration
+	// CAPreparationThresholdPercent can only advance preparation. Zero uses the default.
+	CAPreparationThresholdPercent int
 }
 
 type Manager struct {
@@ -135,6 +137,9 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 	if c.CAActivationDelay != 0 && c.CAActivationDelay < time.Hour {
 		return nil, errors.New("CA activation delay must be at least 1h")
 	}
+	if err := ValidateCAPreparationThreshold(c.CredBuilder.Config().X509CATTL, c.CAPreparationThresholdPercent, c.CAActivationDelay); err != nil {
+		return nil, err
+	}
 
 	m := &Manager{
 		c:                            c,
@@ -175,6 +180,9 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 	m.journal = journal
 	if currentX509CA, ok := slots[CurrentX509CASlot]; ok {
 		m.currentX509CA = currentX509CA.(*x509CASlot)
+		if !m.currentX509CA.IsEmpty() {
+			m.currentX509CA.preparationThresholdPercent = m.effectivePreparationThreshold("X509 CA", m.currentX509CA.issuedAt, m.currentX509CA.NotAfter())
+		}
 
 		if !currentX509CA.IsEmpty() && !currentX509CA.ShouldActivateNext(now) {
 			// activate the X509 CA immediately if it is set and not within
@@ -185,10 +193,16 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 
 	if nextX509CA, ok := slots[NextX509CASlot]; ok {
 		m.nextX509CA = nextX509CA.(*x509CASlot)
+		if !m.nextX509CA.IsEmpty() {
+			m.nextX509CA.preparationThresholdPercent = m.effectivePreparationThreshold("X509 CA", m.nextX509CA.issuedAt, m.nextX509CA.NotAfter())
+		}
 	}
 
 	if currentJWTKey, ok := slots[CurrentJWTKeySlot]; ok {
 		m.currentJWTKey = currentJWTKey.(*jwtKeySlot)
+		if !m.currentJWTKey.IsEmpty() {
+			m.currentJWTKey.preparationThresholdPercent = m.effectivePreparationThreshold("JWT key", m.currentJWTKey.issuedAt, m.currentJWTKey.NotAfter())
+		}
 
 		// TODO: Activation on journal depends on dates, it will need to be
 		// refactored to allow to set a status, because when forcing a rotation,
@@ -202,10 +216,16 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 
 	if nextJWTKey, ok := slots[NextJWTKeySlot]; ok {
 		m.nextJWTKey = nextJWTKey.(*jwtKeySlot)
+		if !m.nextJWTKey.IsEmpty() {
+			m.nextJWTKey.preparationThresholdPercent = m.effectivePreparationThreshold("JWT key", m.nextJWTKey.issuedAt, m.nextJWTKey.NotAfter())
+		}
 	}
 
 	if currentWITKey, ok := slots[CurrentWITKeySlot]; ok {
 		m.currentWITKey = currentWITKey.(*witKeySlot)
+		if !m.currentWITKey.IsEmpty() {
+			m.currentWITKey.preparationThresholdPercent = m.effectivePreparationThreshold("WIT key", m.currentWITKey.issuedAt, m.currentWITKey.NotAfter())
+		}
 
 		if !currentWITKey.IsEmpty() && !currentWITKey.ShouldActivateNext(now) {
 			// activate the WIT key immediately if it is set and not within
@@ -216,6 +236,9 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 
 	if nextWITKey, ok := slots[NextWITKeySlot]; ok {
 		m.nextWITKey = nextWITKey.(*witKeySlot)
+		if !m.nextWITKey.IsEmpty() {
+			m.nextWITKey.preparationThresholdPercent = m.effectivePreparationThreshold("WIT key", m.nextWITKey.issuedAt, m.nextWITKey.NotAfter())
+		}
 	}
 
 	if m.nextX509CA != nil && !m.nextX509CA.IsEmpty() {
@@ -223,6 +246,23 @@ func NewManager(ctx context.Context, c Config) (*Manager, error) {
 	}
 
 	return m, nil
+}
+
+// effectivePreparationThreshold checks the actual authority lifetime once on
+// preparation or journal restore, rather than logging on every rotation tick.
+func (m *Manager) effectivePreparationThreshold(kind string, issuedAt, notAfter time.Time) int {
+	percent := m.c.CAPreparationThresholdPercent
+	lifetime := notAfter.Sub(issuedAt)
+	if err := ValidateCAPreparationThreshold(lifetime, percent, m.c.CAActivationDelay); err != nil {
+		m.c.Log.WithError(err).WithFields(logrus.Fields{
+			"authority_type":                kind,
+			"effective_lifetime":            lifetime,
+			"preparation_threshold_percent": percent,
+			"activation_delay":              m.c.CAActivationDelay,
+		}).Warn("Authority lifetime is too short for configured preparation threshold; using default preparation threshold")
+		return 0
+	}
+	return percent
 }
 
 func (m *Manager) Close() {
@@ -339,6 +379,7 @@ func (m *Manager) PrepareX509CA(ctx context.Context) (err error) {
 	slot.upstreamAuthorityID = x509util.SubjectKeyIDToString(x509CA.Certificate.AuthorityKeyId)
 	slot.publicKey = slot.x509CA.Certificate.PublicKey
 	slot.notAfter = slot.x509CA.NotAfter
+	slot.preparationThresholdPercent = m.effectivePreparationThreshold("X509 CA", slot.issuedAt, slot.notAfter)
 
 	// Compare against request time, rather than NotBefore (which may be
 	// backdated), and allow for upstream clock skew plus certificate timestamp
@@ -480,6 +521,7 @@ func (m *Manager) PrepareJWTKey(ctx context.Context) (err error) {
 	slot.status = journal.Status_PREPARED
 	slot.authorityID = jwtKey.Kid
 	slot.notAfter = jwtKey.NotAfter
+	slot.preparationThresholdPercent = m.effectivePreparationThreshold("JWT key", slot.issuedAt, slot.notAfter)
 
 	if err := m.journal.AppendJWTKey(ctx, slot.id, slot.issuedAt, slot.jwtKey); err != nil {
 		log.WithError(err).Error("Unable to append JWT key to journal")
@@ -631,6 +673,7 @@ func (m *Manager) PrepareWITKey(ctx context.Context) (err error) {
 	slot.status = journal.Status_PREPARED
 	slot.authorityID = witKey.Kid
 	slot.notAfter = witKey.NotAfter
+	slot.preparationThresholdPercent = m.effectivePreparationThreshold("WIT key", slot.issuedAt, slot.notAfter)
 
 	if err := m.journal.AppendWITKey(ctx, slot.id, slot.issuedAt, slot.witKey); err != nil {
 		log.WithError(err).Error("Unable to append WIT key to journal")

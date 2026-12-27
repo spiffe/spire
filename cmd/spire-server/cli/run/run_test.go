@@ -2,6 +2,7 @@ package run
 
 import (
 	"crypto/x509/pkix"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1703,6 +1704,40 @@ func TestNewServerConfig(t *testing.T) {
 			}
 
 			testCase.test(t, sc)
+		})
+	}
+}
+
+func TestCAPreparationThresholdConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		percent int
+		delay   string
+		ttl     string
+		wantErr string
+	}{
+		{name: "default", ttl: "24h"},
+		{name: "negative", percent: -1, ttl: "24h", wantErr: "must be between 0 and 75"},
+		{name: "over limit", percent: 76, ttl: "24h", delay: "1h", wantErr: "must be between 0 and 75"},
+		{name: "50 without delay", percent: 50, ttl: "24h"},
+		{name: "51 without delay", percent: 51, ttl: "24h", wantErr: "above 50 requires ca_activation_delay"},
+		{name: "75 with delay", percent: 75, ttl: "9600h", delay: "24h"},
+		{name: "delay fits", percent: 75, ttl: "24h", delay: "5h59m"},
+		{name: "delay equals time to prepare", percent: 75, ttl: "24h", delay: "6h", wantErr: "too long"},
+		{name: "delay exceeds activation deadline", percent: 51, ttl: "24h", delay: "9h", wantErr: "too long"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := defaultValidConfig()
+			require.NoError(t, hcl.Decode(c, fmt.Sprintf(`server { ca_preparation_threshold_percent = %d }`, tt.percent)))
+			c.Server.CATTL = tt.ttl
+			c.Server.CAActivationDelay = tt.delay
+			sc, err := NewServerConfig(c, nil, false)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.percent, sc.CAPreparationThresholdPercent)
 		})
 	}
 }
