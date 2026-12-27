@@ -221,7 +221,7 @@ With a bootstrap file pointed to by `GRPC_XDS_BOOTSTRAP`:
 
 On Linux, the agent checks that the owner UID and GID of `/proc/<pid>` match the peer credentials recorded when a workload connected to the public Workload API or SDS socket. A mismatch fails attestation. When the kernel supports `SO_PEERPIDFD`, the agent also uses the socket peer pidfd to verify that the connecting process is still alive.
 
-Set `allow_pidfd_uid_gid_mismatch = true` to skip the owner check on connections tracked by pidfd. For example, a gVisor gofer can connect on a workload's behalf with credentials that differ from the owner of the gofer's proc directory. The setting applies to every workload using that agent's public socket. On kernels without `SO_PEERPIDFD`, the agent always performs the owner check.
+Set `allow_pidfd_uid_gid_mismatch = true` to skip the owner check on connections tracked by pidfd. For example, a gVisor gofer can connect on a workload's behalf with credentials that differ from the owner of the gofer's proc directory (see [Workload attestation for gVisor workloads](gvisor.md)). The setting applies to every workload using that agent's public socket. On kernels without `SO_PEERPIDFD`, the agent always performs the owner check.
 
 Enabling this option is unsafe with the `unix` workload attestor or any external attestor that derives user or group selectors from live process credentials. These attestors can report IDs different from those recorded at connection time.
 

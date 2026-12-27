@@ -232,7 +232,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		if err == nil {
 			as, err = a.attest(ctx, sto, cat, metrics, nodeAttestor, bootstrapTrustBundle, insecureBootstrap)
 			if err == nil {
-				err = a.c.TrustBundleSources.SetSuccess()
+				err = a.c.TrustBundleSources.SetSuccessIfRunning()
 				if err != nil {
 					return err
 				}

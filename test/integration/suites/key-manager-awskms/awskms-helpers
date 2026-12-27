@@ -17,7 +17,8 @@ alias-key-ids() {
 tagged-key-ids() {
     local trust_domain=$1
     local server_id=$2
-    aws-cli resourcegroupstaggingapi get-resources \
+    local region=${3:-us-east-1}
+    aws-cli --region "${region}" resourcegroupstaggingapi get-resources \
         --resource-type-filters kms:key \
         --tag-filters \
             "Key=spire-server-td,Values=${trust_domain}" \

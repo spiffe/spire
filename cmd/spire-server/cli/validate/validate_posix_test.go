@@ -33,6 +33,7 @@ func TestValidateConfig(t *testing.T) {
 		config                 string
 		expectedErrors         []string
 		expectedStderr         string
+		expectedStdout         []string
 		pluginDataFileName     string
 		pluginDataFileContents string
 	}{
@@ -65,6 +66,33 @@ UpstreamAuthority "disk" {
 }
 `),
 			expectedStderr: "",
+		},
+		{
+			name: "valid config with informational plugin notes",
+			config: serverConfigWithPlugins(`
+DataStore "sql" {
+    plugin_data {
+        database_type = "sqlite3"
+        connection_string = "/some/path/to/the/datastore.sqlite3"
+    }
+}
+KeyManager "memory" {
+    plugin_data = {}
+}
+
+UpstreamAuthority "cert-manager" {
+	plugin_data = {
+		namespace = "spire"
+		issuer_name = "spire-ca"
+	}
+}
+`),
+			expectedStderr: "",
+			expectedStdout: []string{
+				"SPIRE server configuration file is valid.\nNotes:\n",
+				"UpstreamAuthority \"cert-manager\":\n",
+				"plugin configuration has empty issuer_kind property, defaulting to value 'Issuer'\n",
+			},
 		},
 		{
 			name: "unknown plugin",
@@ -268,6 +296,9 @@ UpstreamAuthority "disk" {}
 			}
 			if testCase.expectedStderr != "" {
 				require.Equal(t, testCase.expectedStderr, stderr.String())
+			}
+			for _, expectedOutput := range testCase.expectedStdout {
+				require.Contains(t, stdout.String(), expectedOutput)
 			}
 		})
 	}

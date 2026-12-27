@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.17.0] - 2026-12-21
+
+### Added
+
+- `replica_regions` option in the `aws_kms` KeyManager plugin to create multi-Region keys and replicate them into other regions, for disaster recovery with a cold standby server (#7262)
+- `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87` key types in the `aws_kms` KeyManager plugin (#7530)
+- Support for the `wit_svid_ttl` field of registration entries in the Entry API, which was previously rejected as not supported, and a `-witSVIDTTL` flag in the `spire-server entry create` and `spire-server entry update` commands to set it. It sets the TTL of the WIT-SVIDs issued for the entry (#7538)
+- `-keyType` flag in the `spire-server x509 mint` command to choose the key type of the minted X509-SVID (#7541)
+- `enable_spiffe_bundle_endpoint` option in the OIDC Discovery Provider to serve the trust bundle in the SPIFFE bundle format at `/spiffe/bundle`, so that it can be used as a federation bundle endpoint (#7508)
+- Workload connection tracking based on the pidfd of the socket peer, used by the agent on Linux kernels that support `SO_PEERPIDFD`. It detects workload exit without relying on the PID, which could be reused by another process (#7499)
+- `allow_pidfd_uid_gid_mismatch` agent option to skip the workload peer UID/GID check on connections that are tracked with a pidfd, as needed by gVisor workloads, along with documentation for attesting gVisor workloads (#7499, #7533)
+- Experimental `api_server.cache.rest_mapper_refresh_interval` option in the `k8s` workload attestor to control how often Kubernetes API discovery is refreshed for cached object-reference lookups (#7424)
+- `ca` alert type on the server log records emitted when CA, JWT key or WIT key rotation keeps failing (#7509)
+- `federation` alert type on the server log records emitted when the refresh of a federated bundle is overdue (#7487)
+
+### Changed
+
+- The default ECDSA key type is now `ec-p384` instead of `ec-p256`. This applies to the `ca_key_type` and `jwt_key_type` server options, the experimental `wit_key_type` server option, the `agent_svid_key_type` and `workload_x509_svid_key_type` agent options, and the `spire-server x509 mint` and `spire-server wit mint` commands, the latter now defaulting to the `ES384` signing algorithm. Deployments that do not set these options start using P-384 keys as keys are rotated, and can keep the previous behavior by setting them to `ec-p256`. JWT-SVIDs and WITs are then signed with `ES384`, and setting `jwt_key_type` or `wit_key_type` to `ec-p256` keeps `ES256` (#7507)
+- The agent no longer caches an X509-SVID whose SPIFFE ID does not match the registration entry it was requested for, which could happen when the signing server had not yet synced an entry update (#7493)
+- Updated Go to 1.27.5 (#7523)
+
+### Fixed
+
+- The agent now reports the status returned by the server, instead of `EOF`, when an entry sync is rejected (#7546)
+- The `aws_kms` KeyManager plugin now deletes the KMS key it created when it fails to finish generating it, instead of leaving it behind (#7492)
+- The `docker` and `k8s` workload attestors no longer fail with `multiple container IDs found` when the workload has cgroup entries without a container ID (#7447)
+- The `sshpop` node attestor now skips comments and blank lines in the `cert_authorities_path` file instead of failing to load it (#7524)
+- `prune_attested_nodes_expired_for` and the `-expiredFor` flag of `spire-server agent purge` now reject negative durations, which selected agents whose SVID had not expired yet (#7527)
+- `spire-agent api watch` now prints the hint of each X509-SVID (#7534)
+- The Prometheus telemetry sink now accepts an unbracketed IPv6 address as its `host` (#7526)
+- Health checks no longer log spurious failures while the server or agent is shutting down (#7427)
+- The OIDC Discovery Provider now reports why an invalid `jwks_uri` was rejected (#7516)
+- The `x509pop` node attestor documentation now refers to the `spiffe_prefix` option by its real name, instead of `svid_prefix` (#7514)
+
 ## [1.16.1] - 2026-12-12
 
 ### Added

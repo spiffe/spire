@@ -53,13 +53,17 @@ func TestPlugin(t *testing.T) {
 // migration state, raw query builders) and therefore cannot run through the
 // sqltest.DataStoreUnderTest interface.
 func newTestPlugin(t *testing.T) *Plugin {
+	// Register the temporary directory cleanup before the datastore cleanup.
+	// Cleanups run in LIFO order, so this ensures SQLite is closed before the
+	// directory is removed on Windows.
+	tempDir := t.TempDir()
 	log, _ := test.NewNullLogger()
 	ds := New(log)
 	t.Cleanup(func() {
 		ds.Close()
 	})
 
-	dbPath := filepath.ToSlash(filepath.Join(t.TempDir(), "db.sqlite3"))
+	dbPath := filepath.ToSlash(filepath.Join(tempDir, "db.sqlite3"))
 	err := ds.Configure(ctx, fmt.Sprintf(`
 		database_type = "sqlite3"
 		log_sql = true
@@ -452,7 +456,7 @@ func TestMigration(t *testing.T) {
 				caJournals, err := ds.ListCAJournalsForTesting(ctx)
 				require.NoError(err)
 				require.Len(caJournals, 1)
-				require.Equal(uint(1), caJournals[0].ID)
+				require.Equal("1", caJournals[0].JournalID)
 			case 26:
 				// Migration from v26 to v27 adds wit_svid_ttl column
 				prepareDB(true)

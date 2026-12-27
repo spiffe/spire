@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload"
@@ -338,4 +339,59 @@ func openStorage(t *testing.T, dir string) storage.Storage {
 	sto, err := storage.Open(dir)
 	require.NoError(t, err)
 	return sto
+}
+
+// TestSetSuccessKeepsCachedBundle covers marking success when no trust
+// bundle was fetched in this process, so the cached bundle must be kept
+// (see issue #7399).
+func TestSetSuccessKeepsCachedBundle(t *testing.T) {
+	certs, err := pemutil.LoadCertificates(path.Join(util.ProjectRoot(), "conf/agent/dummy_root_ca.crt"))
+	require.NoError(t, err)
+	require.NotEmpty(t, certs)
+
+	setup := func(t *testing.T) (*Bundle, storage.Storage, *test.Hook) {
+		sto := openStorage(t, spiretest.TempDir(t))
+		// State left behind by a previous successful bootstrap: a cached
+		// bundle, UseRebootstrap, and an unset start time.
+		require.NoError(t, sto.StoreBundle(certs))
+		require.NoError(t, sto.StoreBootstrapState(UseRebootstrap, time.Time{}, 0))
+
+		log, hook := test.NewNullLogger()
+		tbs := New(&Config{}, log)
+		tbs.SetMetrics(&telemetry.Blackhole{})
+		require.NoError(t, tbs.SetStorage(sto))
+		return &tbs, sto, hook
+	}
+
+	requireCached := func(t *testing.T, sto storage.Storage) {
+		cached, err := sto.LoadBundle()
+		require.NoError(t, err)
+		require.Len(t, cached, len(certs))
+	}
+
+	t.Run("no bootstrap in progress", func(t *testing.T) {
+		tbs, sto, hook := setup(t)
+
+		require.NoError(t, tbs.SetSuccessIfRunning())
+
+		requireCached(t, sto)
+		for _, entry := range hook.AllEntries() {
+			require.NotContains(t, entry.Message, "Success after")
+		}
+	})
+
+	t.Run("start time set but nothing fetched", func(t *testing.T) {
+		tbs, sto, _ := setup(t)
+
+		startTime, err := tbs.GetStartTime()
+		require.NoError(t, err)
+		require.False(t, startTime.IsZero())
+
+		require.NoError(t, tbs.SetSuccessIfRunning())
+
+		requireCached(t, sto)
+		_, startTime, _, err = sto.LoadBootstrapState()
+		require.NoError(t, err)
+		require.True(t, startTime.IsZero())
+	})
 }

@@ -2294,6 +2294,73 @@ func TestFetchJWTSVID(t *testing.T) {
 	require.Nil(t, svid)
 }
 
+func TestFetchJWTSVIDRejectsSVIDForUnexpectedSPIFFEID(t *testing.T) {
+	dir := spiretest.TempDir(t)
+	km := fakeagentkeymanager.New(t, dir)
+
+	fetchResp := &svidv1.NewJWTSVIDResponse{}
+
+	clk := clock.NewMock(t)
+	mockAPI := newMockAPI(t, &mockAPIConfig{
+		km: km,
+		getAuthorizedEntries: func(*mockAPI, int32, *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
+			return makeGetAuthorizedEntriesResponse(t, "resp1", "resp2"), nil
+		},
+		batchNewX509SVIDEntries: func(*mockAPI, int32) []*common.RegistrationEntry {
+			return makeBatchNewX509SVIDEntries("resp1", "resp2")
+		},
+		newJWTSVID: func(*mockAPI, *svidv1.NewJWTSVIDRequest) (*svidv1.NewJWTSVIDResponse, error) {
+			return fetchResp, nil
+		},
+		clk:     clk,
+		svidTTL: 200,
+	})
+
+	cat := fakeagentcatalog.New()
+	cat.SetKeyManager(km)
+
+	baseSVID, baseSVIDKey := mockAPI.newSVID(joinTokenID, 1*time.Hour)
+
+	c := &Config{
+		ServerAddr:       mockAPI.addr,
+		SVID:             baseSVID,
+		SVIDKey:          baseSVIDKey,
+		Log:              testLogger,
+		TrustDomain:      trustDomain,
+		Storage:          openStorage(t, dir),
+		Bundle:           mockAPI.bundle,
+		Metrics:          &telemetry.Blackhole{},
+		Catalog:          cat,
+		Clk:              clk,
+		WorkloadKeyType:  workloadkey.ECP256,
+		SVIDStoreCache:   storecache.New(&storecache.Config{TrustDomain: trustDomain, Log: testLogger}),
+		RotationStrategy: rotationutil.NewRotationStrategy(0),
+	}
+
+	m := newManager(c)
+	require.NoError(t, m.Initialize(context.Background()))
+
+	entry := regEntriesMap["resp2"][0]
+
+	otherID := spiffeid.RequireFromPath(trustDomain, "/other-workload")
+	otherSPIFFEID, err := idutil.IDProtoFromString(otherID.String())
+	require.NoError(t, err)
+
+	audience := []string{"foo"}
+	now := clk.Now()
+	fetchResp.Svid = &types.JWTSVID{
+		Token:     "token",
+		Id:        otherSPIFFEID,
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(time.Minute).Unix(),
+	}
+
+	svid, err := m.FetchJWTSVID(context.Background(), entry, audience)
+	require.Error(t, err)
+	require.Nil(t, svid)
+	require.Zero(t, m.CountJWTSVIDs(), "mismatched SVID must not be cached")
+}
+
 func TestFetchJWTSVIDWithJTIBypassesCache(t *testing.T) {
 	dir := spiretest.TempDir(t)
 	km := fakeagentkeymanager.New(t, dir)

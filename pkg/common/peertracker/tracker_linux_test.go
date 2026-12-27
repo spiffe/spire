@@ -48,6 +48,7 @@ func testPeerExitBeforeAccept(t *testing.T) {
 	conn, err := test.listener.l.Accept()
 	require.NoError(t, err)
 	defer conn.Close()
+	awaitGrandchild(t, conn)
 	caller, err := CallerFromUDSConn(conn)
 	require.NoError(t, err)
 	require.EqualValues(t, pid, caller.PID)

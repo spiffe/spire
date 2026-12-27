@@ -1,0 +1,41 @@
+#!/bin/bash
+
+source init-kubectl
+
+# The workload must really run under gVisor, so that the agent's caller is a
+# gofer and not the workload process itself.
+RUNTIMECLASS=$(./bin/kubectl -nspire get pod -l app=example-workload -o jsonpath='{.items[0].spec.runtimeClassName}')
+if [ "${RUNTIMECLASS}" != "gvisor" ]; then
+    fail-now "example workload is not running under the gvisor runtime class (got '${RUNTIMECLASS}')."
+fi
+if ! docker exec k8sgvisor-control-plane pgrep -f runsc-gofer > /dev/null; then
+    fail-now "no runsc gofer process found on the node."
+fi
+
+# Container selectors cannot be produced for a gVisor caller: register the
+# workload with pod-level selectors.
+NODEUID=$(./bin/kubectl get nodes k8sgvisor-control-plane -o jsonpath='{.metadata.uid}')
+./bin/kubectl -nspire exec -t deployment/spire-server -- \
+    /opt/spire/bin/spire-server entry create \
+        -spiffeID spiffe://example.org/gvisor-workload \
+        -parentID "spiffe://example.org/spire/agent/k8s_psat/example-cluster/${NODEUID}" \
+        -selector "k8s:ns:spire" \
+        -selector "k8s:pod-label:app:example-workload"
+
+MAXFETCHCHECKS=60
+FETCHCHECKINTERVAL=1
+for ((i=1; i<=${MAXFETCHCHECKS}; i++)); do
+    log-info "checking for workload SPIFFE ID ($i of $MAXFETCHCHECKS max)..."
+    if ./bin/kubectl -nspire logs deployment/example-workload \
+        | grep "spiffe://example.org/gvisor-workload"; then
+        DONE=1
+        break
+    fi
+    sleep "${FETCHCHECKINTERVAL}"
+done
+
+if [ "${DONE}" -eq 1 ]; then
+    log-info "SPIFFE ID found."
+else
+    fail-now "timed out waiting for the gVisor workload to obtain credentials."
+fi

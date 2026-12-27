@@ -104,7 +104,10 @@ func (b *Bundle) SetSuccess() error {
 			return err
 		}
 		b.updateMetrics()
-		return b.storage.StoreBundle(b.lastBundle)
+		// Only replace the cached bundle with one fetched in this process.
+		if len(b.lastBundle) > 0 {
+			return b.storage.StoreBundle(b.lastBundle)
+		}
 	}
 	return nil
 }

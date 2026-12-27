@@ -604,7 +604,7 @@ func TestBadProto(t *testing.T) {
 	}
 	caJournalID, err := j.saveInDatastore(ctx, []byte("FOO"))
 	require.NoError(t, err)
-	require.NotZero(t, caJournalID)
+	require.NotEmpty(t, caJournalID)
 	j, err = LoadJournal(ctx, test.jc)
 	require.Error(t, err)
 	require.Nil(t, j)
@@ -636,7 +636,7 @@ func TestLoadJournalMatchesAnySubjectKeyIDDerivation(t *testing.T) {
 			require.NoError(t, err)
 
 			j := test.loadJournal(t)
-			require.Equal(t, stored.ID, j.caJournalID)
+			require.Equal(t, stored.JournalID, j.caJournalID)
 			require.Equal(t, authorityID, j.activeX509AuthorityID)
 		})
 	}

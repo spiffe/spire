@@ -14,6 +14,7 @@ import (
 	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/telemetry"
+	"github.com/spiffe/spire/pkg/server/datastore/changefeed"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -39,6 +40,14 @@ type Plugin struct {
 	// second, matching the precision some databases store, so tests get
 	// deterministic timestamp data.
 	useServerTimestamps bool
+
+	now func() time.Time
+
+	// changes tracks the consumers of the event tables.
+	changes *changefeed.Feed
+
+	pruneEventsOlderThan time.Duration
+	stopPruner           func()
 }
 
 type sqlDB struct {
@@ -56,12 +65,21 @@ type sqlDB struct {
 
 // New returns an unconfigured Plugin. Configure must be called before use.
 func New(log logrus.FieldLogger) *Plugin {
-	return &Plugin{log: log, dialectFor: newDialect}
+	ds := &Plugin{
+		log:        log,
+		dialectFor: newDialect,
+		now:        time.Now,
+	}
+	// Read the clock through ds.now so tests can replace it.
+	ds.changes = changefeed.New(log, func() time.Time { return ds.now() })
+	return ds
 }
 
 // Close closes the read-write and read-only connections if open. It is safe
 // to call multiple times.
 func (ds *Plugin) Close() error {
+	ds.stopEventPruner()
+
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
@@ -149,7 +167,12 @@ func (ds *Plugin) ConfigureFormat(ctx context.Context, configuration string, for
 	if err := sqlcommon.ConfigValidate(config); err != nil {
 		return err
 	}
-	return ds.openConnections(ctx, config)
+
+	if err := ds.openConnections(ctx, config); err != nil {
+		return err
+	}
+	ds.startEventPruner()
+	return nil
 }
 
 // Validate checks the configuration without connecting.
@@ -192,6 +215,7 @@ func (ds *Plugin) openConnections(ctx context.Context, config *sqlcommon.Configu
 	ds.closeUnlessReused(ds.roDb, roDb)
 	ds.db = db
 	ds.roDb = roDb
+	ds.changes.Reset()
 	return nil
 }
 

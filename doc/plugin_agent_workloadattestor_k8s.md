@@ -77,6 +77,8 @@ since [hostprocess](https://kubernetes.io/docs/tasks/configure-pod-container/cre
 | `use_new_container_locator`             | If true, enables the new container locator algorithm that has support for cgroups v2. Defaults to true.                                                                                                                                     |
 | `verbose_container_locator_logs`        | If true, enables verbose logging of cgroup information used to locate containers. Defaults to false.                                                                                                                                        |
 
+**Note** Workloads running in gVisor sandboxes need `disable_container_selectors` set to true. See [Workload attestation for gVisor workloads](gvisor.md).
+
 **Note** Enabling `exclude_completed_pods` trades away the ability to resolve terminal pods in exchange for a smaller memory footprint. It mainly helps on nodes that accumulate many terminated pods, such as evicted pods, pods left in `ContainerStatusUnknown` after a node problem, or completed jobs. Before enabling it, be aware that:
 
 * A pod is only dropped once it has reached a terminal phase *and* none of its containers report a `running` state, so a terminal pod whose containers are still running remains attestable. Note that a container status keeps reporting its container ID after the container stops, so the ID is not used to make this decision. Once a pod is dropped, the `disable_container_selectors` pod-selector fallback can no longer fire for it either, because the pod is no longer in the cache.

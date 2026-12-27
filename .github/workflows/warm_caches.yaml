@@ -34,11 +34,14 @@ jobs:
           - runs-on: ubuntu-22.04
             packages: ./...
             full: true
-          # Runner image of the x64 integration test shards, which only compile
-          # the datastore test binaries. The arm64 shards compile them cold:
-          # their cache would cost 0.5 GB of the 10 GB repository budget for
-          # about a minute on three shards.
+          # Runner images of the integration test shards, which only compile
+          # the datastore test binaries. Each cache takes about 0.2 GB of the
+          # 10 GB repository budget and saves about a minute on the four
+          # shards that run a datastore suite, which are the slowest ones.
           - runs-on: ubuntu-24.04
+            packages: ./pkg/server/datastore/...
+            full: false
+          - runs-on: ubuntu-24.04-arm
             packages: ./pkg/server/datastore/...
             full: false
           - runs-on: macos-latest
