@@ -188,19 +188,21 @@ SPIRE Server emits warnings tagged `alert_type=shortened_lifetime` when requeste
 
 ### Changing the upstream authority
 
-If you point SPIRE Server at a different upstream CA and restart it, the server keeps signing with its current X.509 CA. If the old upstream already signed the next CA, the server activates that one at the next scheduled rotation, so it can take a second rotation to reach the new upstream. Except with the `spire` plugin, the new upstream root isn't in the trust bundle until the server prepares a CA from that upstream.
+**Warning:** if the server uses the `memory` KeyManager, it loses its CA key on restart and signs with the new upstream as soon as it starts. Agents that don't have the new root yet can't verify the server, so they can't fetch the updated bundle from it.
 
-To switch sooner, run these steps on each server after the restart:
+With a KeyManager that persists keys, the server keeps signing with its current X.509 CA after you point it at a different upstream CA and restart it. It moves to the new upstream at a scheduled rotation, or at the one after that if the old upstream already signed the next CA. Except with the `spire` plugin, the new upstream root isn't in the trust bundle until the server prepares a CA from that upstream.
+
+Don't rely on the scheduled rotation if the old upstream CA is close to expiry. If the next CA wouldn't outlive the current one, the server prepares a new CA and activates it at once, before agents receive the new root.
+
+To switch yourself, run these steps on each server after the restart:
 
 1. Run `spire-server localauthority x509 prepare`. The new upstream signs the prepared CA, which replaces any CA already prepared, and the server adds the new root to the bundle.
 2. Wait for agents, workloads and federated trust domains to receive the updated bundle.
 3. Run `spire-server localauthority x509 activate -authorityID <id>` with the authority ID that `prepare` printed.
 
-With the `spire` plugin, also run `spire-server localauthority jwt prepare`, wait for the bundle update, and run `spire-server localauthority jwt activate`. The server only publishes a JWT key to its upstream when it prepares that key.
+With the `spire` plugin, also run `spire-server localauthority jwt prepare`, wait for the bundle update, and run `spire-server localauthority jwt activate -authorityID <id>`. The server only publishes a JWT key to its upstream when it prepares that key.
 
-The old root stays in the trust bundle until it expires or you revoke it.
-
-**Warning:** a server that uses the `memory` KeyManager loses its CA key on restart and signs with the new upstream as soon as it starts. Agents that don't have the new root yet can't verify the server, so they can't fetch the updated bundle from it.
+The old root stays in the trust bundle until it expires. To remove it sooner, run `spire-server upstreamauthority taint` and then `spire-server upstreamauthority revoke` with its subject key ID, before the server prepares another CA. Tainting the root makes agents and workloads rotate the SVIDs that chain to it.
 
 ### ML-DSA keys
 
