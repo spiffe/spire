@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	"golang.org/x/net/idna"
 )
@@ -39,12 +40,13 @@ func AllowAnyDomain() DomainPolicy {
 }
 
 func toDomainKey(domain string) (string, error) {
-	punycode, err := idna.Lookup.ToASCII(domain)
+	lowered := strings.ToLower(domain)
+	punycode, err := idna.Lookup.ToASCII(lowered)
 	if err != nil {
 		return "", fmt.Errorf("domain %q is not a valid domain name: %w", domain, err)
 	}
-	if punycode != domain {
+	if punycode != lowered {
 		return "", fmt.Errorf("domain %q must already be punycode encoded", domain)
 	}
-	return domain, nil
+	return lowered, nil
 }
