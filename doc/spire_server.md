@@ -192,9 +192,7 @@ SPIRE Server emits warnings tagged `alert_type=shortened_lifetime` when requeste
 
 With a KeyManager that persists keys, the server keeps signing with its current X.509 CA after you point it at a different upstream CA and restart it. It moves to the new upstream at a scheduled rotation, or at the one after that if the old upstream already signed the next CA. Except with the `spire` plugin, the new upstream root isn't in the trust bundle until the server prepares a CA from that upstream.
 
-Don't rely on the scheduled rotation if the old upstream CA is close to expiry. If the next CA wouldn't outlive the current one, the server prepares a new CA and activates it at once, before agents receive the new root.
-
-To switch yourself, run these steps on each server after the restart:
+To switch yourself, run the steps below on each server after the restart. Start before the current CA enters the last sixth of its lifetime, or its last seven days if that is shorter. After that point, the server can activate the new CA as soon as it's prepared, before agents receive the new root.
 
 1. Run `spire-server localauthority x509 prepare`. The new upstream signs the prepared CA, which replaces any CA already prepared, and the server adds the new root to the bundle.
 2. Wait for agents, workloads and federated trust domains to receive the updated bundle.
@@ -202,7 +200,7 @@ To switch yourself, run these steps on each server after the restart:
 
 With the `spire` plugin, also run `spire-server localauthority jwt prepare`, wait for the bundle update, and run `spire-server localauthority jwt activate -authorityID <id>`. The server only publishes a JWT key to its upstream when it prepares that key.
 
-The old root stays in the trust bundle until it expires. To remove it sooner, run `spire-server upstreamauthority taint` and then `spire-server upstreamauthority revoke` with its subject key ID, before the server prepares another CA. Tainting the root makes agents and workloads rotate the SVIDs that chain to it.
+The old root stays in the trust bundle until it expires or you taint and revoke it with the `spire-server upstreamauthority` commands. Don't revoke it until all servers have switched and no SVIDs in use chain to it.
 
 ### ML-DSA keys
 
