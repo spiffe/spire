@@ -2042,15 +2042,14 @@ func TestMLDSACryptoKeyVersionAlgorithms(t *testing.T) {
 		require.Equal(t, keyType, back)
 	}
 
-	// Keys created outside the plugin with the PQ_SIGN_ML_DSA_* algorithms are
-	// usable too: Cloud KMS also signs an external mu with them.
-	for algorithm, keyType := range map[kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm]keymanagerv1.KeyType{
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44: keymanagerv1.KeyType_ML_DSA_44,
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65: keymanagerv1.KeyType_ML_DSA_65,
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87: keymanagerv1.KeyType_ML_DSA_87,
+	// Keys with the PQ_SIGN_ML_DSA_* algorithms are not used: Cloud KMS
+	// documents external mu for the *_EXTERNAL_MU algorithms only.
+	for _, algorithm := range []kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm{
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87,
 	} {
-		got, ok := keyTypeFromCryptoKeyVersionAlgorithm(algorithm)
-		require.True(t, ok)
-		require.Equal(t, keyType, got)
+		_, ok := keyTypeFromCryptoKeyVersionAlgorithm(algorithm)
+		require.False(t, ok, algorithm.String())
 	}
 }

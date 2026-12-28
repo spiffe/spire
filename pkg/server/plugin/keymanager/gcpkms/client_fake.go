@@ -446,8 +446,8 @@ func (k *fakeKMSClient) AsymmetricSign(_ context.Context, signReq *kmspb.Asymmet
 		signature, err = signRSA(signReq.Digest.GetSha256(), crypto.SHA256)
 	case kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256:
 		signature, err = signRSA(signReq.Digest.GetSha256(), crypto.SHA256)
-	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87,
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
+	// Only the *_EXTERNAL_MU algorithms: Cloud KMS documents external mu for them alone.
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
 		signature, err = signMLDSA()
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported signing algorithm: %s", fck.VersionTemplate.Algorithm)

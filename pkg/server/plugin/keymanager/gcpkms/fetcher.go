@@ -161,13 +161,14 @@ func keyTypeFromCryptoKeyVersionAlgorithm(algorithm kmspb.CryptoKeyVersion_Crypt
 	case kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_4096_SHA256:
 		return keymanagerv1.KeyType_RSA_4096, true
 	// The plugin creates ML-DSA keys with the *_EXTERNAL_MU algorithms and
-	// signs over an externally computed μ, which Cloud KMS also accepts for
-	// the PQ_SIGN_ML_DSA_* algorithms, so keys with either are usable.
-	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU:
+	// signs over an externally computed μ. Cloud KMS documents external mu
+	// for those algorithms only, so a key with a PQ_SIGN_ML_DSA_* algorithm is
+	// not used.
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU:
 		return keymanagerv1.KeyType_ML_DSA_44, true
-	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU:
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU:
 		return keymanagerv1.KeyType_ML_DSA_65, true
-	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87, kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
 		return keymanagerv1.KeyType_ML_DSA_87, true
 	default:
 		return keymanagerv1.KeyType_UNSPECIFIED_KEY_TYPE, false
