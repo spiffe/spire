@@ -14,6 +14,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/cryptoutil"
 	"github.com/spiffe/spire/pkg/common/telemetry"
+	"github.com/spiffe/spire/pkg/common/x509util"
 	"github.com/spiffe/spire/pkg/server/ca"
 	"github.com/spiffe/spire/pkg/server/catalog"
 	"github.com/spiffe/spire/proto/private/server/journal"
@@ -434,17 +435,23 @@ func (s *SlotLoader) loadX509CASlotFromEntry(ctx context.Context, entry *journal
 	}
 
 	notAfter := cert.NotAfter
+	upstreamAuthorityID := entry.UpstreamAuthorityId
 	if len(upstreamChain) > 0 {
 		notAfter = time.Unix(entry.NotAfter, 0).UTC()
+		verifiedChains, err := s.verifyStoredX509CA(ctx, entry, cert, upstreamChain)
+		if err == nil {
+			// Older journal entries hold the ID of the issuer, which can be an intermediate.
+			upstreamAuthorityID = upstreamRootID(verifiedChains)
+		}
 		if !entry.NotAfterIsEffective {
-			if effectiveNotAfter, err := s.reconstructEffectiveX509CAExpiry(ctx, entry, cert, upstreamChain); err != nil {
+			if err != nil {
 				s.Log.WithError(err).WithFields(logrus.Fields{
 					telemetry.Slot:                  entry.SlotId,
 					telemetry.CertificateExpiration: notAfter,
 				}).Warn("Unable to reconstruct effective X509 CA expiration; using stored expiration")
 			} else {
-				notAfter = effectiveNotAfter
-				entry.NotAfter = effectiveNotAfter.Unix()
+				notAfter = ca.EffectiveX509ChainExpiry(verifiedChains)
+				entry.NotAfter = notAfter.Unix()
 				entry.NotAfterIsEffective = true
 			}
 		}
@@ -466,10 +473,11 @@ func (s *SlotLoader) loadX509CASlotFromEntry(ctx context.Context, entry *journal
 	}
 
 	x509CA := &ca.X509CA{
-		Signer:        signer,
-		Certificate:   cert,
-		UpstreamChain: upstreamChain,
-		NotAfter:      notAfter,
+		Signer:              signer,
+		Certificate:         cert,
+		UpstreamChain:       upstreamChain,
+		UpstreamAuthorityID: upstreamAuthorityID,
+		NotAfter:            notAfter,
 	}
 
 	return &x509CASlot{
@@ -478,53 +486,64 @@ func (s *SlotLoader) loadX509CASlotFromEntry(ctx context.Context, entry *journal
 		x509CA:              x509CA,
 		status:              entry.Status,
 		authorityID:         entry.AuthorityId,
-		upstreamAuthorityID: entry.UpstreamAuthorityId,
+		upstreamAuthorityID: upstreamAuthorityID,
 		publicKey:           signer.Public(),
 		notAfter:            notAfter,
 	}, "", nil
 }
 
-func (s *SlotLoader) reconstructEffectiveX509CAExpiry(ctx context.Context, entry *journal.X509CAEntry, cert *x509.Certificate, upstreamChain []*x509.Certificate) (time.Time, error) {
+func (s *SlotLoader) verifyStoredX509CA(ctx context.Context, entry *journal.X509CAEntry, cert *x509.Certificate, upstreamChain []*x509.Certificate) ([][]*x509.Certificate, error) {
 	bundle, err := s.fetchOptionalBundle(ctx)
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
 	if bundle == nil {
-		return time.Time{}, errors.New("bundle not found")
+		return nil, errors.New("bundle not found")
 	}
 
-	roots := x509.NewCertPool()
+	var roots []*x509.Certificate
 	for _, root := range bundle.RootCas {
 		candidate, err := x509.ParseCertificate(root.DerBytes)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("unable to parse bundle root: %w", err)
+			return nil, fmt.Errorf("unable to parse bundle root: %w", err)
 		}
-		if !bytes.Equal(candidate.Raw, cert.Raw) {
-			roots.AddCert(candidate)
-		}
-	}
-
-	intermediates := x509.NewCertPool()
-	for _, intermediate := range upstreamChain {
-		if !bytes.Equal(intermediate.Raw, cert.Raw) {
-			intermediates.AddCert(intermediate)
-		}
+		roots = append(roots, candidate)
 	}
 
 	verificationTime := time.Unix(entry.IssuedAt, 0)
 	if verificationTime.Before(cert.NotBefore) {
 		verificationTime = cert.NotBefore
 	}
+	return verifyUpstreamChain(cert, upstreamChain, roots, verificationTime)
+}
+
+func verifyUpstreamChain(cert *x509.Certificate, upstreamChain, upstreamRoots []*x509.Certificate, verificationTime time.Time) ([][]*x509.Certificate, error) {
 	verifiedChains, err := cert.Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: intermediates,
+		Roots:         certPoolWithout(cert, upstreamRoots),
+		Intermediates: certPoolWithout(cert, upstreamChain),
 		CurrentTime:   verificationTime,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 	})
 	if err != nil {
-		return time.Time{}, fmt.Errorf("unable to verify stored X509 CA chain: %w", err)
+		return nil, fmt.Errorf("unable to verify X509 CA chain: %w", err)
 	}
-	return ca.EffectiveX509ChainExpiry(verifiedChains), nil
+	return verifiedChains, nil
+}
+
+func certPoolWithout(excluded *x509.Certificate, certs []*x509.Certificate) *x509.CertPool {
+	pool := x509.NewCertPool()
+	for _, cert := range certs {
+		if !bytes.Equal(cert.Raw, excluded.Raw) {
+			pool.AddCert(cert)
+		}
+	}
+	return pool
+}
+
+// upstreamRootID returns the subject key ID of the root in the first verified chain.
+func upstreamRootID(verifiedChains [][]*x509.Certificate) string {
+	chain := verifiedChains[0]
+	return x509util.SubjectKeyIDToString(chain[len(chain)-1].SubjectKeyId)
 }
 
 func (s *SlotLoader) tryLoadJWTKeySlotFromEntry(ctx context.Context, entry *journal.JWTKeyEntry) (*jwtKeySlot, error) {

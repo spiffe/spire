@@ -695,6 +695,69 @@ func TestGetNextX509CASlotUpstreamSigned(t *testing.T) {
 	require.Equal(t, expectNotAfter, slot.notAfter)
 }
 
+func TestUpstreamAuthorityIDWithIntermediate(t *testing.T) {
+	type authority struct {
+		cert *x509.Certificate
+		key  crypto.Signer
+	}
+
+	ctx := context.Background()
+	test := setupTest(t)
+	now := test.clock.Now()
+	subjectKeyID := func(a authority) string {
+		return x509util.SubjectKeyIDToString(a.cert.SubjectKeyId)
+	}
+	newAuthority := func(parent authority) authority {
+		cert, key := testca.CreateCACertificate(t, parent.cert, parent.key,
+			testca.WithLifetime(now.Add(-time.Minute), now.Add(24*time.Hour)),
+			testca.WithKeyUsage(x509.KeyUsageCertSign|x509.KeyUsageCRLSign),
+		)
+		return authority{cert: cert, key: key}
+	}
+
+	oldRoot, newRoot := newAuthority(authority{}), newAuthority(authority{})
+	oldIntermediate, newIntermediate := newAuthority(oldRoot), newAuthority(newRoot)
+
+	root, intermediate := oldRoot, oldIntermediate
+	upstreamAuthority, _ := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
+		TrustDomain: testTrustDomain,
+		MutateMintX509CAResponse: func(resp *upstreamauthorityv1.MintX509CAResponse) {
+			minted := x509certificate.RequireFromPluginProtos(resp.X509CaChain)[0].Certificate
+			template := *minted
+			template.AuthorityKeyId = intermediate.cert.SubjectKeyId
+			x509CA := testca.CreateCertificate(t, &template, intermediate.cert, minted.PublicKey, intermediate.key)
+			resp.X509CaChain = x509certificate.RequireToPluginFromCertificates([]*x509.Certificate{x509CA, intermediate.cert})
+			resp.UpstreamX509Roots = x509certificate.RequireToPluginProtos([]*x509certificate.X509Authority{{Certificate: root.cert}})
+		},
+	})
+
+	test.initAndActivateUpstreamSignedManager(ctx, upstreamAuthority)
+	test.m.Close()
+	require.Equal(t, subjectKeyID(oldRoot), test.m.GetCurrentX509CASlot().UpstreamAuthorityID())
+
+	root, intermediate = newRoot, newIntermediate
+	test.initUpstreamSignedManager(upstreamAuthority)
+	defer test.m.Close()
+	require.Equal(t, subjectKeyID(oldRoot), test.m.GetCurrentX509CASlot().UpstreamAuthorityID())
+
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+	require.NoError(t, test.m.RotateX509CA(ctx))
+	require.Equal(t, subjectKeyID(newRoot), test.m.GetCurrentX509CASlot().UpstreamAuthorityID())
+
+	entries := test.m.journal.getEntries().X509CAs
+	require.Equal(t, subjectKeyID(newRoot), entries[len(entries)-1].UpstreamAuthorityId)
+
+	oldSlot := test.m.GetNextX509CASlot()
+	require.Equal(t, journal.Status_OLD, oldSlot.Status())
+	require.Equal(t, subjectKeyID(oldRoot), oldSlot.UpstreamAuthorityID())
+
+	trustDomainID := testTrustDomain.IDString()
+	require.NoError(t, test.ds.TaintX509CA(ctx, trustDomainID, oldSlot.UpstreamAuthorityID()))
+	require.NoError(t, test.m.NotifyTaintedX509Authority(ctx, oldSlot.UpstreamAuthorityID()))
+	require.NoError(t, test.ds.RevokeX509CA(ctx, trustDomainID, oldSlot.UpstreamAuthorityID()))
+	test.requireBundleRootCAs(ctx, t, &x509certificate.X509Authority{Certificate: newRoot.cert})
+}
+
 func TestPrepareX509CALifetimeWarning(t *testing.T) {
 	for _, tt := range []struct {
 		name           string
