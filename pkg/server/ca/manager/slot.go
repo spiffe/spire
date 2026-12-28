@@ -439,7 +439,7 @@ func (s *SlotLoader) loadX509CASlotFromEntry(ctx context.Context, entry *journal
 	if len(upstreamChain) > 0 {
 		notAfter = time.Unix(entry.NotAfter, 0).UTC()
 		verifiedChains, err := s.verifyStoredX509CA(ctx, entry, cert, upstreamChain)
-		if err == nil {
+		if err == nil && !hasRootID(verifiedChains, upstreamAuthorityID) {
 			// Older journal entries hold the ID of the issuer, which can be an intermediate.
 			upstreamAuthorityID = upstreamRootID(verifiedChains)
 		}
@@ -542,7 +542,16 @@ func certPoolWithout(excluded *x509.Certificate, certs []*x509.Certificate) *x50
 
 // upstreamRootID returns the subject key ID of the root in the first verified chain.
 func upstreamRootID(verifiedChains [][]*x509.Certificate) string {
-	chain := verifiedChains[0]
+	return rootID(verifiedChains[0])
+}
+
+func hasRootID(verifiedChains [][]*x509.Certificate, id string) bool {
+	return slices.ContainsFunc(verifiedChains, func(chain []*x509.Certificate) bool {
+		return rootID(chain) == id
+	})
+}
+
+func rootID(chain []*x509.Certificate) string {
 	return x509util.SubjectKeyIDToString(chain[len(chain)-1].SubjectKeyId)
 }
 
