@@ -236,8 +236,16 @@ func (m *Manager) ShouldActivateNextX509CA(now time.Time) bool {
 	m.x509CAMutex.RLock()
 	defer m.x509CAMutex.RUnlock()
 
-	return m.currentX509CA.ShouldActivateNext(now) ||
-		(m.c.CAActivationDelay > 0 && !m.nextX509CA.IsEmpty() && now.After(m.nextX509CA.issuedAt.Add(m.c.CAActivationDelay)))
+	if m.currentX509CA.ShouldActivateNext(now) {
+		return true
+	}
+	if m.c.CAActivationDelay <= 0 {
+		return false
+	}
+	if m.nextX509CA.IsEmpty() {
+		return false
+	}
+	return now.After(m.nextX509CA.issuedAt.Add(m.c.CAActivationDelay))
 }
 
 // ShouldActivateNextJWTKey evaluates the deadline and the currently prepared key.
@@ -245,8 +253,16 @@ func (m *Manager) ShouldActivateNextJWTKey(now time.Time) bool {
 	m.jwtKeyMutex.RLock()
 	defer m.jwtKeyMutex.RUnlock()
 
-	return m.currentJWTKey.ShouldActivateNext(now) ||
-		(m.c.CAActivationDelay > 0 && !m.nextJWTKey.IsEmpty() && now.After(m.nextJWTKey.issuedAt.Add(m.c.CAActivationDelay)))
+	if m.currentJWTKey.ShouldActivateNext(now) {
+		return true
+	}
+	if m.c.CAActivationDelay <= 0 {
+		return false
+	}
+	if m.nextJWTKey.IsEmpty() {
+		return false
+	}
+	return now.After(m.nextJWTKey.issuedAt.Add(m.c.CAActivationDelay))
 }
 
 // ShouldActivateNextWITKey evaluates the deadline and the currently prepared key.
@@ -254,8 +270,16 @@ func (m *Manager) ShouldActivateNextWITKey(now time.Time) bool {
 	m.witKeyMutex.RLock()
 	defer m.witKeyMutex.RUnlock()
 
-	return m.currentWITKey.ShouldActivateNext(now) ||
-		(m.c.CAActivationDelay > 0 && !m.nextWITKey.IsEmpty() && now.After(m.nextWITKey.issuedAt.Add(m.c.CAActivationDelay)))
+	if m.currentWITKey.ShouldActivateNext(now) {
+		return true
+	}
+	if m.c.CAActivationDelay <= 0 {
+		return false
+	}
+	if m.nextWITKey.IsEmpty() {
+		return false
+	}
+	return now.After(m.nextWITKey.issuedAt.Add(m.c.CAActivationDelay))
 }
 
 func (m *Manager) NotifyTaintedX509Authority(ctx context.Context, authorityID string) error {

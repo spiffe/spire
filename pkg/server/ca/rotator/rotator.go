@@ -61,10 +61,9 @@ type Config struct {
 }
 
 type Rotator struct {
-	c                       Config
-	x509CARenewalFor        time.Time
-	x509CARenewalRetryDelay time.Duration
-	x509CARenewalRetryAt    time.Time
+	c                    Config
+	x509CARenewalFor     time.Time
+	x509CARenewalRetryAt time.Time
 
 	// For keeping track of number of failed rotations since the last fully
 	// successful rotation cycle.
@@ -240,7 +239,6 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 	}
 	if !r.x509CARenewalFor.Equal(currentX509CA.NotAfter()) {
 		r.x509CARenewalFor = currentX509CA.NotAfter()
-		r.x509CARenewalRetryDelay = 0
 		r.x509CARenewalRetryAt = time.Time{}
 	}
 
@@ -256,9 +254,12 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 		nextX509CA := r.c.Manager.GetNextX509CASlot()
 		if nextX509CA.NotAfter().After(currentX509CA.NotAfter()) {
 			r.x509CARenewalFor = nextX509CA.NotAfter()
-			r.x509CARenewalRetryDelay = 0
 			r.x509CARenewalRetryAt = time.Time{}
 			return r.c.Manager.RotateX509CA(ctx)
+		}
+
+		if !currentX509CA.ShouldActivateNext(now) {
+			return nil
 		}
 
 		if now.Before(r.x509CARenewalRetryAt) {
@@ -269,20 +270,13 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 			return err
 		}
 		nextX509CA = r.c.Manager.GetNextX509CASlot()
-		if !r.c.Manager.ShouldActivateNextX509CA(r.c.Clock.Now()) {
-			return nil
-		}
 		if nextX509CA.NotAfter().After(currentX509CA.NotAfter()) {
 			r.x509CARenewalFor = nextX509CA.NotAfter()
-			r.x509CARenewalRetryDelay = 0
 			r.x509CARenewalRetryAt = time.Time{}
 			return r.c.Manager.RotateX509CA(ctx)
 		}
 
-		if r.x509CARenewalRetryDelay == 0 {
-			r.x509CARenewalRetryDelay = x509CARenewalRetryDelay(now, currentX509CA.NotAfter())
-		}
-		r.x509CARenewalRetryAt = now.Add(r.x509CARenewalRetryDelay)
+		r.x509CARenewalRetryAt = now.Add(x509CARenewalRetryDelay(now, currentX509CA.NotAfter()))
 	}
 
 	return nil

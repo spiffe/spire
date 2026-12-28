@@ -3,7 +3,6 @@ package rotator
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -389,13 +388,24 @@ func TestRotateX509CARenewalFloor(t *testing.T) {
 	require.Equal(t, 2, test.fakeCAManager.prepareX509CACount)
 	require.Equal(t, 0, test.fakeCAManager.rotateX509CACount)
 
-	test.clock.Add(15 * time.Second)
+	// Remaining lifetime is 29s, so next retry is scheduled after 14.5s (at t=45.5s).
+	test.clock.Add(14 * time.Second)
 	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
 	require.Equal(t, 2, test.fakeCAManager.prepareX509CACount)
 
-	test.clock.Add(16 * time.Second)
+	test.clock.Add(time.Second)
 	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
 	require.Equal(t, 3, test.fakeCAManager.prepareX509CACount)
+	require.Equal(t, 0, test.fakeCAManager.rotateX509CACount)
+
+	// Remaining lifetime is 14s, so half (7s) is clamped to rotateInterval (10s).
+	test.clock.Add(9 * time.Second)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Equal(t, 3, test.fakeCAManager.prepareX509CACount)
+
+	test.clock.Add(time.Second)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Equal(t, 4, test.fakeCAManager.prepareX509CACount)
 	require.Equal(t, 0, test.fakeCAManager.rotateX509CACount)
 }
 
@@ -417,37 +427,36 @@ func TestRotateX509CAActivatesExtendingRenewal(t *testing.T) {
 	require.Equal(t, now.Add(time.Hour), current.notAfter)
 }
 
-func TestRotateX509CAWaitsAfterRepreparation(t *testing.T) {
-	for _, deadlinePassed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("deadline passed %t", deadlinePassed), func(t *testing.T) {
-			test := setupTest(t)
-			now := test.clock.Now()
-			current := test.fakeCAManager.currentX509CASlot
-			next := test.fakeCAManager.nextX509CASlot
-			current.activationTime = now.Add(2 * time.Hour)
-			if deadlinePassed {
-				current.activationTime = now.Add(-time.Second)
-			}
-			current.notAfter = now.Add(3 * time.Hour)
-			next.hasValue = true
-			next.issuedAt = now.Add(-2 * time.Hour)
-			next.notAfter = current.notAfter
-			test.fakeCAManager.caActivationDelay = time.Hour
-			test.fakeCAManager.prepareX509CANotAfter = now.Add(6 * time.Hour)
+func TestRotateX509CANonExtendingDefersUntilActivationDeadline(t *testing.T) {
+	test := setupTest(t)
+	now := test.clock.Now()
+	current := test.fakeCAManager.currentX509CASlot
+	next := test.fakeCAManager.nextX509CASlot
+	current.activationTime = now.Add(3 * time.Hour)
+	current.notAfter = now.Add(6 * time.Hour)
+	next.hasValue = true
+	next.issuedAt = now.Add(-2 * time.Hour)
+	next.notAfter = now.Add(4 * time.Hour)
+	test.fakeCAManager.caActivationDelay = time.Hour
+	test.fakeCAManager.prepareX509CANotAfter = now.Add(10 * time.Hour)
 
-			require.NoError(t, test.rotator.rotateX509CA(context.Background()))
-			require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
-			if deadlinePassed {
-				require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
-				return
-			}
-			require.Zero(t, test.fakeCAManager.rotateX509CACount)
-			test.clock.Add(time.Hour + time.Second)
-			require.NoError(t, test.rotator.rotateX509CA(context.Background()))
-			require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
-			require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
-		})
-	}
+	// Even though ca_activation_delay has elapsed, the prepared CA does not extend
+	// currentX509CA, so we should not repeatedly re-prepare before the deadline.
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Zero(t, test.fakeCAManager.prepareX509CACount)
+	require.Zero(t, test.fakeCAManager.rotateX509CACount)
+
+	test.clock.Add(2 * time.Hour)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Zero(t, test.fakeCAManager.prepareX509CACount)
+	require.Zero(t, test.fakeCAManager.rotateX509CACount)
+
+	// Once the original activation deadline passes, fall back to re-preparing and rotating.
+	test.clock.Add(time.Hour + time.Second)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
+	require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
+	require.Equal(t, now.Add(10*time.Hour), current.notAfter)
 }
 
 func TestRunWITKeyRotation(t *testing.T) {
