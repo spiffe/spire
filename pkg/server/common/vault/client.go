@@ -326,7 +326,7 @@ func (c *ClientConfig) configureTLS(vc *vapi.Config) error {
 	}
 
 	if c.ClientParams.TLSSkipVerify {
-		clientTLSConfig.InsecureSkipVerify = true
+		clientTLSConfig.InsecureSkipVerify = true //nolint: gosec // G402: honour the explicit TLSSkipVerify setting.
 	}
 
 	if foundClientCert {

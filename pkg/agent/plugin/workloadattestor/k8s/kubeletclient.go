@@ -64,7 +64,7 @@ func newKubeletClient(config kubeletTransportConfig, token string) (*kubeletClie
 	switch {
 	case config.skipKubeletVerification:
 	case config.nodeName == "":
-		tlsConfig.InsecureSkipVerify = true
+		tlsConfig.InsecureSkipVerify = true //nolint: gosec // G402: verify the certificate chain in VerifyPeerCertificate when no node name is configured.
 		tlsConfig.SessionTicketsDisabled = true
 		tlsConfig.VerifyPeerCertificate = verifyKubeletCertificate(rootCAs)
 	default:

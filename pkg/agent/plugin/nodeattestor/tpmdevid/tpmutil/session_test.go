@@ -709,7 +709,7 @@ func TestAutoDetectTPMPath(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create devices
 			for _, fileName := range tt.deviceNames {
-				_ = os.WriteFile(path.Join(tt.baseTPMDir, fileName), []byte("content"), os.ModeDevice)
+				_ = os.WriteFile(path.Join(tt.baseTPMDir, fileName), []byte("content"), 0o600)
 			}
 
 			expectedPath := path.Join(tt.baseTPMDir, tt.targetDeviceName)
