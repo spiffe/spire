@@ -1182,9 +1182,11 @@ func (p *Plugin) retireCryptoKey(ctx context.Context, entry keyEntry) {
 
 // reactivateCryptoKey makes an existing CryptoKey of this server active again
 // and adds a new CryptoKeyVersion to it. It refuses a CryptoKey that does not
-// carry this server's trust domain and server ID labels, that is still active,
-// or that is at another protection level, and leaves it unchanged. Labels set
-// on the CryptoKey by operators are kept.
+// carry this server's trust domain and server ID labels, or that is at another
+// protection level, and leaves it unchanged. Labels set on the CryptoKey by
+// operators are kept. The CryptoKey's last update is set to now, so that the
+// stale CryptoKeys cleanup of this or another server does not dispose of it,
+// and the IAM policy is set again, as for a new CryptoKey.
 func (p *Plugin) reactivateCryptoKey(ctx context.Context, cryptoKeyName string, algorithm kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm, protectionLevel kmspb.ProtectionLevel, spireKeyID string, keyType keymanagerv1.KeyType) (*keymanagerv1.PublicKey, error) {
 	existing, err := p.kmsClient.GetCryptoKey(ctx, &kmspb.GetCryptoKeyRequest{Name: cryptoKeyName})
 	if err != nil {
@@ -1198,8 +1200,6 @@ func (p *Plugin) reactivateCryptoKey(ctx context.Context, cryptoKeyName string, 
 	switch {
 	case existing.Labels[labelNameServerTD] != pd.tdHash || existing.Labels[labelNameServerID] != pd.serverID:
 		return nil, status.Errorf(codes.FailedPrecondition, "CryptoKey %q already exists and does not belong to this server", cryptoKeyName)
-	case existing.Labels[labelNameActive] == "true":
-		return nil, status.Errorf(codes.FailedPrecondition, "CryptoKey %q already exists and is active", cryptoKeyName)
 	case cryptoKeyProtectionLevel(existing) != protectionLevel:
 		return nil, status.Errorf(codes.FailedPrecondition, "CryptoKey %q exists at protection level %s, expected %s", cryptoKeyName, cryptoKeyProtectionLevel(existing), protectionLevel)
 	}
@@ -1211,6 +1211,7 @@ func (p *Plugin) reactivateCryptoKey(ctx context.Context, cryptoKeyName string, 
 	labels := make(map[string]string, len(existing.Labels)+len(cryptoKeyLabels))
 	maps.Copy(labels, existing.Labels)
 	maps.Copy(labels, cryptoKeyLabels)
+	labels[labelNameLastUpdate] = fmt.Sprint(p.hooks.clk.Now().Unix())
 	existing.Labels = labels
 	if existing.VersionTemplate == nil {
 		existing.VersionTemplate = &kmspb.CryptoKeyVersionTemplate{}
@@ -1227,6 +1228,11 @@ func (p *Plugin) reactivateCryptoKey(ctx context.Context, cryptoKeyName string, 
 		return nil, status.Errorf(codes.Internal, "failed to reactivate CryptoKey: %v", err)
 	}
 	p.log.Debug("CryptoKey reactivated", cryptoKeyNameTag, updated.Name)
+
+	if err := p.setIamPolicy(ctx, updated.Name); err != nil {
+		p.log.Debug("Failed to set IAM policy", cryptoKeyNameTag, updated.Name)
+		return nil, status.Errorf(codes.Internal, "failed to set IAM policy: %v", err)
+	}
 
 	cryptoKeyVersion, err := p.kmsClient.CreateCryptoKeyVersion(ctx, &kmspb.CreateCryptoKeyVersionRequest{
 		Parent: updated.Name,

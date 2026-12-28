@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -2078,11 +2079,10 @@ func TestReactivateCryptoKey(t *testing.T) {
 			expectedErr: "does not belong to this server",
 		},
 		{
-			name: "still active",
+			name: "still active, reactivated too",
 			mutate: func(ck *kmspb.CryptoKey) {
 				ck.Labels[labelNameActive] = "true"
 			},
-			expectedErr: "already exists and is active",
 		},
 		{
 			name: "other protection level",
@@ -2126,16 +2126,54 @@ func TestReactivateCryptoKey(t *testing.T) {
 			require.True(t, ok)
 			if tt.expectedErr != "" {
 				spiretest.RequireGRPCStatusContains(t, err, codes.FailedPrecondition, tt.expectedErr)
+				fck.mu.RLock()
 				spiretest.AssertProtoEqual(t, before, fck.CryptoKey)
-				require.Len(t, fck.fakeCryptoKeyVersions, 1)
+				fck.mu.RUnlock()
+				require.Len(t, fck.fetchFakeCryptoKeyVersions(), 1)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, "true", fck.Labels[labelNameActive])
-			require.Equal(t, "platform-team", fck.Labels["owner"])
-			require.Len(t, fck.fakeCryptoKeyVersions, 2)
+			fck.mu.RLock()
+			labels := maps.Clone(fck.Labels)
+			fck.mu.RUnlock()
+			require.Equal(t, "true", labels[labelNameActive])
+			require.Equal(t, "platform-team", labels["owner"])
+			require.Equal(t, fmt.Sprint(ts.clockHook.Now().Unix()), labels[labelNameLastUpdate])
+			require.Len(t, fck.fetchFakeCryptoKeyVersions(), 2)
 		})
 	}
+}
+
+func TestReactivateCryptoKeySetsIAMPolicy(t *testing.T) {
+	softwareName := path.Join(validKeyRing, "cryptoKeys", fmt.Sprintf("spire-key-%s-%s", validServerID, spireKeyID1))
+	ts := setupTest(t)
+	ts.fakeKMSClient.setDestroyTime(fakeTime)
+	keyIdentifierFile := createKeyIdentifierFile(t, validServerID)
+	_, err := ts.plugin.Configure(ctx, configureRequestFromConfig(&Config{
+		KeyIdentifierFile: keyIdentifierFile,
+		KeyRing:           validKeyRing,
+	}))
+	require.NoError(t, err)
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID1,
+		KeyType: keymanagerv1.KeyType_EC_P384,
+	})
+	require.NoError(t, err)
+
+	// The IAM policy is set again on reactivation, as for a new CryptoKey:
+	// a failure to set it fails the reactivation before a new version is added.
+	ts.fakeKMSClient.fakeIAMHandle.setSetPolicyErr(errors.New("error setting policy"))
+	_, err = ts.plugin.reactivateCryptoKey(ctx, softwareName, kmspb.CryptoKeyVersion_EC_SIGN_P384_SHA384, kmspb.ProtectionLevel_SOFTWARE, spireKeyID1, keymanagerv1.KeyType_EC_P384)
+	spiretest.RequireGRPCStatusContains(t, err, codes.Internal, "failed to set IAM policy: failed to set default IAM policy: error setting policy")
+	fck, ok := ts.fakeKMSClient.store.fetchFakeCryptoKey(softwareName)
+	require.True(t, ok)
+	require.Len(t, fck.fetchFakeCryptoKeyVersions(), 1)
+
+	ts.fakeKMSClient.fakeIAMHandle.setSetPolicyErr(nil)
+	ts.fakeKMSClient.fakeIAMHandle.setExpectedPolicy(ts.fakeKMSClient.getDefaultPolicy())
+	_, err = ts.plugin.reactivateCryptoKey(ctx, softwareName, kmspb.CryptoKeyVersion_EC_SIGN_P384_SHA384, kmspb.ProtectionLevel_SOFTWARE, spireKeyID1, keymanagerv1.KeyType_EC_P384)
+	require.NoError(t, err)
+	require.Len(t, fck.fetchFakeCryptoKeyVersions(), 2)
 }
 
 func TestConfigureUsesMostRecentCryptoKey(t *testing.T) {
