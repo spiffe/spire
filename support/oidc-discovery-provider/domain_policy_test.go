@@ -44,6 +44,15 @@ func TestDomainAllowlist(t *testing.T) {
 		assert.NoError(t, policy("XN--N38H.TEST"))
 	})
 
+	t.Run("non-ascii case folding rejected", func(t *testing.T) {
+		policy, err := DomainAllowlist("kubernetes.test", "i.test")
+		require.NoError(t, err)
+		assert.EqualError(t, policy("\u212aubernetes.test"), `domain "Kubernetes.test" must already be punycode encoded`)
+		assert.EqualError(t, policy("\u0130.test"), `domain "İ.test" must already be punycode encoded`)
+		_, err = DomainAllowlist("\u212aubernetes.test")
+		assert.EqualError(t, err, `domain "Kubernetes.test" must already be punycode encoded`)
+	})
+
 	t.Run("invalid domain in config", func(t *testing.T) {
 		_, err := DomainAllowlist("invalid/domain.test")
 		assert.EqualError(t, err, `domain "invalid/domain.test" is not a valid domain name: idna: disallowed rune U+002F`)

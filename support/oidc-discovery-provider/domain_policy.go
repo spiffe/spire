@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/idna"
 )
@@ -40,6 +41,11 @@ func AllowAnyDomain() DomainPolicy {
 }
 
 func toDomainKey(domain string) (string, error) {
+	for i := range len(domain) {
+		if domain[i] >= utf8.RuneSelf {
+			return "", fmt.Errorf("domain %q must already be punycode encoded", domain)
+		}
+	}
 	lowered := strings.ToLower(domain)
 	punycode, err := idna.Lookup.ToASCII(lowered)
 	if err != nil {
