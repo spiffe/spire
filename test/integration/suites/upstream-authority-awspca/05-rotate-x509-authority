@@ -1,0 +1,24 @@
+#!/bin/bash
+
+source ./awspca-helpers
+
+SUBMITTED_CSRS=$(count-submitted-csrs)
+
+# Preparing a new X509 authority makes the server request another intermediate
+# CA from AWS Private CA.
+log-info "preparing a new X509 authority..."
+PREPARED=$(docker compose exec -T "${SERVER}" \
+    /opt/spire/bin/spire-server localauthority x509 prepare -output json \
+    | jq -r .prepared_authority.authority_id) || fail-now "failed to prepare an X509 authority"
+assert-equal "$((SUBMITTED_CSRS + 1))" "$(count-submitted-csrs)" "CSRs submitted to AWS Private CA"
+
+docker compose exec -T "${SERVER}" \
+    /opt/spire/bin/spire-server localauthority x509 activate \
+    -authorityID "${PREPARED}" || fail-now "failed to activate X509 authority ${PREPARED}"
+
+check-x509-svid svid-rotated
+
+log-info "checking that the X509-SVID is signed by the new intermediate CA..."
+if [ "$(cert-field serial svid-intermediate.pem)" = "$(cert-field serial svid-rotated-intermediate.pem)" ]; then
+    fail-now "the intermediate CA did not change after the rotation"
+fi

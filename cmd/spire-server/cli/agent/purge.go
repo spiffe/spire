@@ -41,6 +41,11 @@ func (*purgeCommand) Synopsis() string {
 }
 
 func (c *purgeCommand) Run(ctx context.Context, _ *commoncli.Env, serverClient util.ServerClient) (err error) {
+	// A negative value would purge agents whose SVIDs have not expired yet.
+	if c.expiredFor < 0 {
+		return fmt.Errorf("expiredFor (%s) must not be negative", c.expiredFor)
+	}
+
 	agentClient := serverClient.NewAgentClient()
 	resp, err := agentClient.ListAgents(ctx, &agentv1.ListAgentsRequest{
 		Filter:     &agentv1.ListAgentsRequest_Filter{ByCanReattest: wrapperspb.Bool(true)},

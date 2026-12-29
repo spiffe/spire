@@ -21,6 +21,7 @@ import (
 	"github.com/spiffe/spire/test/testca"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -48,7 +49,7 @@ func TestLRUCacheFetchWorkloadUpdate(t *testing.T) {
 	cache.UpdateEntries(updateEntries, nil)
 
 	workloadUpdate := cache.FetchWorkloadUpdate(makeSelectors("A", "B"))
-	assert.Len(t, workloadUpdate.Identities, 0, "identities should not be returned that don't have SVIDs")
+	assert.Empty(t, workloadUpdate.Identities, "identities should not be returned that don't have SVIDs")
 
 	cache.UpdateSVIDs(makeX509SVIDs(foo, bar))
 
@@ -865,6 +866,134 @@ func TestLRUCacheGetStaleEntriesDisablePrefetch(t *testing.T) {
 	assert.ElementsMatch(t, expectedEntries, cache.GetStaleEntries())
 }
 
+func TestLRUCacheDisablePrefetchDropsSVIDsWithoutSubscribers(t *testing.T) {
+	disablePrefetch := &common.RegistrationEntry_AdditionalAttributes{
+		DisableX509SvidPrefetch: true,
+	}
+
+	for _, tt := range []struct {
+		name string
+		// update applies an update to the cache that requires the cached SVIDs
+		// to be renewed.
+		update func(cache *X509SVIDLRUCache, entries ...*common.RegistrationEntry)
+	}{
+		{
+			name: "svid needs rotation",
+			update: func(cache *X509SVIDLRUCache, entries ...*common.RegistrationEntry) {
+				cache.UpdateEntries(&UpdateEntries{
+					Bundles:             makeBundles(bundleV1),
+					RegistrationEntries: makeRegistrationEntries(entries...),
+				}, func(existingEntry, newEntry *common.RegistrationEntry, svid *X509SVID) bool {
+					return true
+				})
+			},
+		},
+		{
+			name: "entry revision changed",
+			update: func(cache *X509SVIDLRUCache, entries ...*common.RegistrationEntry) {
+				updated := make([]*common.RegistrationEntry, 0, len(entries))
+				for _, entry := range entries {
+					entry = proto.Clone(entry).(*common.RegistrationEntry)
+					entry.RevisionNumber++
+					updated = append(updated, entry)
+				}
+				cache.UpdateEntries(&UpdateEntries{
+					Bundles:             makeBundles(bundleV1),
+					RegistrationEntries: makeRegistrationEntries(updated...),
+				}, nil)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := newTestLRUCache(t)
+
+			// FOO does not have prefetch enabled and has no subscribers
+			foo := makeRegistrationEntry("FOO", "F")
+			foo.AdditionalAttributes = disablePrefetch
+			// BAR does not have prefetch enabled but has a subscriber
+			bar := makeRegistrationEntry("BAR", "B")
+			bar.AdditionalAttributes = disablePrefetch
+			// BAZ has prefetch enabled and has no subscribers
+			baz := makeRegistrationEntry("BAZ", "Z")
+
+			cache.UpdateEntries(&UpdateEntries{
+				Bundles:             makeBundles(bundleV1),
+				RegistrationEntries: makeRegistrationEntries(foo, bar, baz),
+			}, nil)
+			subBar := cache.NewSubscriber(makeSelectors("B"))
+			defer subBar.Finish()
+
+			// SVIDs were cached for all of them, e.g. before prefetch was
+			// disabled or because a workload previously subscribed
+			cache.UpdateSVIDs(makeX509SVIDs(foo, bar, baz))
+			require.Empty(t, cache.GetStaleEntries())
+
+			tt.update(cache, foo, bar, baz)
+
+			// The SVID for FOO is removed instead of being renewed
+			assert.NotContains(t, cache.svids, foo.EntryId)
+			assert.Contains(t, cache.svids, bar.EntryId)
+			assert.Contains(t, cache.svids, baz.EntryId)
+			assert.ElementsMatch(t, []string{bar.EntryId, baz.EntryId}, staleEntryIDs(cache.GetStaleEntries()))
+
+			// Once a workload subscribes to FOO, the SVID is minted on demand
+			subFoo := cache.NewSubscriber(makeSelectors("F"))
+			defer subFoo.Finish()
+			cache.SyncSVIDsWithSubscribers()
+			assert.ElementsMatch(t, []string{foo.EntryId, bar.EntryId, baz.EntryId}, staleEntryIDs(cache.GetStaleEntries()))
+		})
+	}
+}
+
+func TestLRUCacheDisablePrefetchDropsSVIDWithPendingRenewal(t *testing.T) {
+	cache := newTestLRUCache(t)
+	fakeMetrics := fakemetrics.New()
+	cache.metrics = fakeMetrics
+
+	foo := makeRegistrationEntry("FOO", "F")
+	foo.AdditionalAttributes = &common.RegistrationEntry_AdditionalAttributes{
+		DisableX509SvidPrefetch: true,
+	}
+	updateEntries := &UpdateEntries{
+		Bundles:             makeBundles(bundleV1),
+		RegistrationEntries: makeRegistrationEntries(foo),
+	}
+	svidNeedsRotation := func(_, _ *common.RegistrationEntry, _ *X509SVID) bool {
+		return true
+	}
+
+	cache.UpdateEntries(updateEntries, nil)
+	sub := cache.NewSubscriber(makeSelectors("F"))
+	cache.UpdateSVIDs(makeX509SVIDs(foo))
+
+	// The SVID is scheduled for renewal while FOO has a subscriber
+	cache.UpdateEntries(updateEntries, svidNeedsRotation)
+	assert.Equal(t, []string{foo.EntryId}, staleEntryIDs(cache.GetStaleEntries()))
+
+	// The subscriber goes away before the SVID is renewed. The SVID is
+	// removed and the pending renewal is dropped with it.
+	sub.Finish()
+	fakeMetrics.Reset()
+	cache.UpdateEntries(updateEntries, svidNeedsRotation)
+	assert.NotContains(t, cache.svids, foo.EntryId)
+	assert.Empty(t, cache.GetStaleEntries())
+	assert.Equal(t, []fakemetrics.MetricItem{
+		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryRemoved}, Val: 0},
+		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 0},
+		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+	}, fakeMetrics.AllMetrics())
+}
+
+func staleEntryIDs(staleEntries []*StaleEntry) []string {
+	ids := make([]string, 0, len(staleEntries))
+	for _, staleEntry := range staleEntries {
+		ids = append(ids, staleEntry.Entry.EntryId)
+	}
+	return ids
+}
+
 func TestLRUCacheGetStaleEntries(t *testing.T) {
 	cache := newTestLRUCache(t)
 	bar := makeRegistrationEntryWithTTL("BAR", 130, 140, "B")
@@ -1049,7 +1178,7 @@ func TestLRUCacheMaxSVIDCacheSize(t *testing.T) {
 	require.Len(t, cache.GetStaleEntries(), svidCacheMaxSize)
 
 	cache.UpdateSVIDs(makeX509SVIDsFromStaleEntries(cache.GetStaleEntries()))
-	require.Len(t, cache.GetStaleEntries(), 0)
+	require.Empty(t, cache.GetStaleEntries())
 	assert.Equal(t, svidCacheMaxSize, cache.CountSVIDs())
 
 	// Validate that active subscriber will still get SVID even if SVID count is at maxSvidCacheSize
@@ -1065,7 +1194,7 @@ func TestLRUCacheMaxSVIDCacheSize(t *testing.T) {
 
 	cache.UpdateSVIDs(makeX509SVIDs(foo))
 	assert.Equal(t, svidCacheMaxSize+1, cache.CountSVIDs())
-	require.Len(t, cache.GetStaleEntries(), 0)
+	require.Empty(t, cache.GetStaleEntries())
 }
 
 func TestSyncSVIDsWithSubscribers(t *testing.T) {
@@ -1087,7 +1216,7 @@ func TestSyncSVIDsWithSubscribers(t *testing.T) {
 	// Create a subscriber for foo
 	subA := cache.NewSubscriber(foo.Selectors)
 	defer subA.Finish()
-	require.Len(t, cache.GetStaleEntries(), 0)
+	require.Empty(t, cache.GetStaleEntries())
 
 	// After SyncSVIDsWithSubscribers foo should be marked as stale, requiring signing
 	cache.SyncSVIDsWithSubscribers()
@@ -1273,7 +1402,7 @@ func TestSubscribeToX509WorkloadUpdatesLRUNoSelectors(t *testing.T) {
 
 	select {
 	case err := <-subErrCh:
-		assert.NoError(t, err, "subscriber failed")
+		require.NoError(t, err, "subscriber failed")
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "timed out waiting for notification")
 	}
@@ -1343,14 +1472,14 @@ func TestSubscribeToLRUCacheChanges(t *testing.T) {
 
 	select {
 	case sub1Err := <-sub1ErrCh:
-		assert.NoError(t, sub1Err, "subscriber 1 error")
+		require.NoError(t, sub1Err, "subscriber 1 error")
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "timed out waiting for SVID")
 	}
 
 	select {
 	case sub2Err := <-sub2ErrCh:
-		assert.NoError(t, sub2Err, "subscriber 2 error")
+		require.NoError(t, sub2Err, "subscriber 2 error")
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "timed out waiting for SVID")
 	}
@@ -1565,6 +1694,7 @@ func TestMetrics(t *testing.T) {
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 2},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 	}, fakeMetrics.AllMetrics())
 
 	// add SVIDs to cache
@@ -1574,6 +1704,7 @@ func TestMetrics(t *testing.T) {
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 2},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 	}, fakeMetrics.AllMetrics())
 
@@ -1589,15 +1720,18 @@ func TestMetrics(t *testing.T) {
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 2},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 0},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 0, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryRemoved}, Val: 1},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 0},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 1},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryRemoved}, Val: 0},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryAdded}, Val: 1},
 		{Type: fakemetrics.IncrCounterType, Key: []string{telemetry.EntryUpdated}, Val: 1},
 		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.RecordMapSize}, Val: 2, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
+		{Type: fakemetrics.SetGaugeWithLabelsType, Key: []string{telemetry.SVIDMapSize}, Val: 1, Labels: []telemetry.Label{{Name: telemetry.SVIDType, Value: "X509"}}},
 	}, fakeMetrics.AllMetrics())
 }
 

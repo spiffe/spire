@@ -383,7 +383,7 @@ func TestSubscribeToX509SVIDs(t *testing.T) {
 				ManagerErr:   tt.managerErr,
 				Metrics:      metrics,
 			}
-			runTest(t, params, func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient) {
+			runTest(t, params, func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient, manager *FakeManager) {
 				req := &delegatedidentityv1.SubscribeToX509SVIDsRequest{
 					Selectors: []*types.Selector{{Type: "sa", Value: "foo"}},
 				}
@@ -419,6 +419,10 @@ func TestSubscribeToX509Bundles(t *testing.T) {
 		attestErr    error
 		expectResp   []*delegatedidentityv1.SubscribeToX509BundlesResponse
 		cacheUpdates map[spiffeid.TrustDomain]*cache.Bundle
+		// cacheUpdatesAfter is applied to the bundle cache after the first
+		// response is received, to exercise follow-up updates (e.g. removal
+		// of a federated trust domain) on the live subscription.
+		cacheUpdatesAfter map[spiffeid.TrustDomain]*cache.Bundle
 	}{
 		{
 			testName:   "Attest error",
@@ -471,28 +475,64 @@ func TestSubscribeToX509Bundles(t *testing.T) {
 				},
 			},
 		},
+		{
+			testName:     "cache bundle update - bundle removed",
+			authSpiffeID: []string{"spiffe://example.org/one"},
+			identities: []cache.X509Identity{
+				identityFromX509SVID(x509SVID1),
+			},
+			cacheUpdates: map[spiffeid.TrustDomain]*cache.Bundle{
+				spiffeid.RequireTrustDomainFromString(bundle1.TrustDomain().IDString()): bundle1,
+				spiffeid.RequireTrustDomainFromString(bundle2.TrustDomain().IDString()): bundle2,
+			},
+			cacheUpdatesAfter: map[spiffeid.TrustDomain]*cache.Bundle{
+				spiffeid.RequireTrustDomainFromString(bundle1.TrustDomain().IDString()): bundle1,
+			},
+			expectResp: []*delegatedidentityv1.SubscribeToX509BundlesResponse{
+				{
+					CaCertificates: map[string][]byte{
+						bundle1.TrustDomain().IDString(): marshalBundle(bundle1.X509Authorities()),
+						bundle2.TrustDomain().IDString(): marshalBundle(bundle2.X509Authorities()),
+					},
+				},
+				{
+					// The trust domain removed from the cache must no longer
+					// be reported to the subscriber.
+					CaCertificates: map[string][]byte{
+						bundle1.TrustDomain().IDString(): marshalBundle(bundle1.X509Authorities()),
+					},
+				},
+			},
+		},
 	} {
 		t.Run(tt.testName, func(t *testing.T) {
 			params := testParams{
-				CA:           ca,
-				Identities:   tt.identities,
-				AuthSpiffeID: tt.authSpiffeID,
-				AttestErr:    tt.attestErr,
-				CacheUpdates: tt.cacheUpdates,
+				CA:                ca,
+				Identities:        tt.identities,
+				AuthSpiffeID:      tt.authSpiffeID,
+				AttestErr:         tt.attestErr,
+				CacheUpdates:      tt.cacheUpdates,
+				CacheUpdatesAfter: tt.cacheUpdatesAfter,
 			}
 			runTest(t, params,
-				func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient) {
+				func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient, manager *FakeManager) {
 					req := &delegatedidentityv1.SubscribeToX509BundlesRequest{}
 
 					stream, err := client.SubscribeToX509Bundles(ctx, req)
 
 					require.NoError(t, err)
 
-					for _, multiResp := range tt.expectResp {
+					for i, multiResp := range tt.expectResp {
 						resp, err := stream.Recv()
 
 						spiretest.RequireGRPCStatus(t, err, tt.expectCode, tt.expectMsg)
 						spiretest.RequireProtoEqual(t, multiResp, resp)
+
+						// After the first response is received, apply the
+						// follow-up bundle update to the live cache.
+						if i == 0 && tt.cacheUpdatesAfter != nil {
+							manager.UpdateBundles(tt.cacheUpdatesAfter)
+						}
 					}
 				})
 		})
@@ -805,7 +845,7 @@ func TestFetchJWTSVIDs(t *testing.T) {
 				JwtSVIDS:     tt.jwtSVIDsResp,
 			}
 			runTest(t, params,
-				func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient) {
+				func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient, manager *FakeManager) {
 					resp, err := client.FetchJWTSVIDs(ctx, &delegatedidentityv1.FetchJWTSVIDsRequest{
 						Audience:  tt.audience,
 						Selectors: tt.selectors,
@@ -841,6 +881,10 @@ func TestSubscribeToJWTBundles(t *testing.T) {
 		attestErr    error
 		expectResp   []*delegatedidentityv1.SubscribeToJWTBundlesResponse
 		cacheUpdates map[spiffeid.TrustDomain]*cache.Bundle
+		// cacheUpdatesAfter is applied to the bundle cache after the first
+		// response is received, to exercise follow-up updates (e.g. removal
+		// of a federated trust domain) on the live subscription.
+		cacheUpdatesAfter map[spiffeid.TrustDomain]*cache.Bundle
 	}{
 		{
 			testName:   "Attest error",
@@ -893,28 +937,64 @@ func TestSubscribeToJWTBundles(t *testing.T) {
 				},
 			},
 		},
+		{
+			testName:     "cache bundle update - bundle removed",
+			authSpiffeID: []string{"spiffe://example.org/one"},
+			identities: []cache.X509Identity{
+				identityFromX509SVID(x509SVID1),
+			},
+			cacheUpdates: map[spiffeid.TrustDomain]*cache.Bundle{
+				spiffeid.RequireTrustDomainFromString(bundle1.TrustDomain().IDString()): bundle1,
+				spiffeid.RequireTrustDomainFromString(bundle2.TrustDomain().IDString()): bundle2,
+			},
+			cacheUpdatesAfter: map[spiffeid.TrustDomain]*cache.Bundle{
+				spiffeid.RequireTrustDomainFromString(bundle1.TrustDomain().IDString()): bundle1,
+			},
+			expectResp: []*delegatedidentityv1.SubscribeToJWTBundlesResponse{
+				{
+					Bundles: map[string][]byte{
+						bundle1.TrustDomain().IDString(): jwksBundle1,
+						bundle2.TrustDomain().IDString(): jwksBundle2,
+					},
+				},
+				{
+					// The trust domain removed from the cache must no longer
+					// be reported to the subscriber.
+					Bundles: map[string][]byte{
+						bundle1.TrustDomain().IDString(): jwksBundle1,
+					},
+				},
+			},
+		},
 	} {
 		t.Run(tt.testName, func(t *testing.T) {
 			params := testParams{
-				CA:           ca,
-				Identities:   tt.identities,
-				AuthSpiffeID: tt.authSpiffeID,
-				AttestErr:    tt.attestErr,
-				CacheUpdates: tt.cacheUpdates,
+				CA:                ca,
+				Identities:        tt.identities,
+				AuthSpiffeID:      tt.authSpiffeID,
+				AttestErr:         tt.attestErr,
+				CacheUpdates:      tt.cacheUpdates,
+				CacheUpdatesAfter: tt.cacheUpdatesAfter,
 			}
 			runTest(t, params,
-				func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient) {
+				func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient, manager *FakeManager) {
 					req := &delegatedidentityv1.SubscribeToJWTBundlesRequest{}
 
 					stream, err := client.SubscribeToJWTBundles(ctx, req)
 
 					require.NoError(t, err)
 
-					for _, multiResp := range tt.expectResp {
+					for i, multiResp := range tt.expectResp {
 						resp, err := stream.Recv()
 
 						spiretest.RequireGRPCStatus(t, err, tt.expectCode, tt.expectMsg)
 						spiretest.RequireProtoEqual(t, multiResp, resp)
+
+						// After the first response is received, apply the
+						// follow-up bundle update to the live cache.
+						if i == 0 && tt.cacheUpdatesAfter != nil {
+							manager.UpdateBundles(tt.cacheUpdatesAfter)
+						}
 					}
 				})
 		})
@@ -926,27 +1006,36 @@ type testParams struct {
 	Identities   []cache.X509Identity
 	Updates      []*cache.X509WorkloadUpdate
 	CacheUpdates map[spiffeid.TrustDomain]*cache.Bundle
-	JwtSVIDS     map[spiffeid.ID]*client.JWTSVID
-	AuthSpiffeID []string
-	AttestErr    error
-	DelegateErr  error
-	ManagerErr   error
-	Metrics      *fakemetrics.FakeMetrics
+	// CacheUpdatesAfter, if set, is applied to the bundle cache after the
+	// first bundle response has been received by the test, to exercise
+	// follow-up updates (e.g. removal of a federated trust domain) on a live
+	// subscription.
+	CacheUpdatesAfter map[spiffeid.TrustDomain]*cache.Bundle
+	JwtSVIDS          map[spiffeid.ID]*client.JWTSVID
+	AuthSpiffeID      []string
+	AttestErr         error
+	DelegateErr       error
+	ManagerErr        error
+	Metrics           *fakemetrics.FakeMetrics
 }
 
-func runTest(t *testing.T, params testParams, fn func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient)) {
+func runTest(t *testing.T, params testParams, fn func(ctx context.Context, client delegatedidentityv1.DelegatedIdentityClient, manager *FakeManager)) {
 	log, _ := test.NewNullLogger()
 	log.Level = logrus.DebugLevel
 
 	manager := &FakeManager{
-		Manager:     nil,
-		ca:          params.CA,
-		identities:  params.Identities,
-		updates:     params.Updates,
-		cacheUpdate: params.CacheUpdates,
-		jwtSVIDs:    params.JwtSVIDS,
-		err:         params.ManagerErr,
+		Manager:    nil,
+		ca:         params.CA,
+		identities: params.Identities,
+		updates:    params.Updates,
+		jwtSVIDs:   params.JwtSVIDS,
+		err:        params.ManagerErr,
 	}
+
+	// Build the bundle cache here, before the service starts, so the handler
+	// goroutine only reads from it.
+	manager.bundleCache = cache.NewBundleCache(trustDomain1, bundle1)
+	manager.bundleCache.Update(params.CacheUpdates)
 
 	service := New(Config{
 		Log:                 log,
@@ -977,7 +1066,7 @@ func runTest(t *testing.T, params testParams, fn func(ctx context.Context, clien
 	conn, _ := grpc.NewClient("unix:"+addr.String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	t.Cleanup(func() { conn.Close() })
 
-	fn(ctx, delegatedidentityv1.NewDelegatedIdentityClient(conn))
+	fn(ctx, delegatedidentityv1.NewDelegatedIdentityClient(conn), manager)
 	cancel()
 	server.GracefulStop()
 }
@@ -1007,11 +1096,16 @@ func (fa FakeWorkloadPIDAttestor) AttestReference(_ context.Context, _ *anypb.An
 type FakeManager struct {
 	manager.Manager
 
-	ca          *testca.CA
-	identities  []cache.X509Identity
-	jwtSVIDs    map[spiffeid.ID]*client.JWTSVID
-	updates     []*cache.X509WorkloadUpdate
-	cacheUpdate map[spiffeid.TrustDomain]*cache.Bundle
+	ca         *testca.CA
+	identities []cache.X509Identity
+	jwtSVIDs   map[spiffeid.ID]*client.JWTSVID
+	updates    []*cache.X509WorkloadUpdate
+
+	// bundleCache backs the stream returned by SubscribeToBundleChanges. It
+	// is built by runTest before the service starts and retained so tests can
+	// push additional bundle updates (e.g. removal of a federated trust
+	// domain) after a subscription has been established.
+	bundleCache *cache.BundleCache
 
 	subscribers atomic.Int32
 	err         error
@@ -1122,10 +1216,13 @@ func utilIDProtoFromString(t *testing.T, id string) *types.SPIFFEID {
 }
 
 func (m *FakeManager) SubscribeToBundleChanges() *cache.BundleStream {
-	bundleCache := cache.NewBundleCache(trustDomain1, bundle1)
-	bundleCache.Update(m.cacheUpdate)
+	return m.bundleCache.SubscribeToBundleChanges()
+}
 
-	return bundleCache.SubscribeToBundleChanges()
+// UpdateBundles applies an additional update to the bundle cache backing the
+// stream returned by SubscribeToBundleChanges.
+func (m *FakeManager) UpdateBundles(bundles map[spiffeid.TrustDomain]*cache.Bundle) {
+	m.bundleCache.Update(bundles)
 }
 
 func generateSubscribeToX509SVIDMetrics() []fakemetrics.MetricItem {

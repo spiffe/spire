@@ -49,4 +49,14 @@ done
 log-info "running tests against ${services[*]}..."
 run-concurrently "${runs[@]}"
 
+# The gorm v2 tests wipe the database too, so they run once the tests above
+# have finished with each instance.
+v2_runs=()
+for version in "${VERSIONS[@]}"; do
+    v2_runs+=("postgres-v2-${version}=SQLSTORE_TEST_CONN_STRING='$(conn-string "${version}")' SQLSTORE_TEST_RO_CONN_STRING='$(ro-conn-string "${version}")' ./postgres.replication-v2.test")
+done
+
+log-info "running gorm v2 tests against ${services[*]}..."
+run-concurrently "${v2_runs[@]}"
+
 docker-stop "${services[@]}"

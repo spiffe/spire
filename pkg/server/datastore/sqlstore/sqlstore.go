@@ -29,6 +29,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/x509util"
 	"github.com/spiffe/spire/pkg/server/datastore"
+	"github.com/spiffe/spire/pkg/server/datastore/changefeed"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"github.com/spiffe/spire/proto/private/server/journal"
 	"github.com/spiffe/spire/proto/spire/common"
@@ -105,14 +106,25 @@ type Plugin struct {
 	roDb                *sqlDB
 	log                 logrus.FieldLogger
 	useServerTimestamps bool
+	now                 func() time.Time
+
+	// changes tracks the consumers of the event tables.
+	changes *changefeed.Feed
+
+	pruneEventsOlderThan time.Duration
+	stopPruner           func()
 }
 
 // New creates a new sql plugin struct. Configure must be called
 // in order to start the db.
 func New(log logrus.FieldLogger) *Plugin {
-	return &Plugin{
+	ds := &Plugin{
 		log: log,
+		now: time.Now,
 	}
+	// Read the clock through ds.now so tests can replace it.
+	ds.changes = changefeed.New(log, func() time.Time { return ds.now() })
+	return ds
 }
 
 // RawScan runs a raw query and scans a single result into dest.
@@ -392,23 +404,7 @@ func (ds *Plugin) PruneAttestedExpiredNodes(ctx context.Context, expiredBefore t
 	})
 }
 
-// ListAttestedNodeEvents lists all attested node events
-func (ds *Plugin) ListAttestedNodeEvents(ctx context.Context, req *datastore.ListAttestedNodeEventsRequest) (resp *datastore.ListAttestedNodeEventsResponse, err error) {
-	if req.DataConsistency == datastore.TolerateStale && ds.roDb != nil {
-		return listAttestedNodeEvents(ds.roDb, req)
-	}
-	return listAttestedNodeEvents(ds.db, req)
-}
-
-// PruneAttestedNodeEvents deletes all attested node events older than a specified duration (i.e. more than 24 hours old)
-func (ds *Plugin) PruneAttestedNodeEvents(ctx context.Context, olderThan time.Duration) (err error) {
-	return ds.withWriteTx(ctx, func(tx *gorm.DB) (err error) {
-		err = pruneAttestedNodeEvents(tx, olderThan)
-		return err
-	})
-}
-
-// CreateRegistrationEntryEventForTestingForTesting creates an attested node event. Used for unit testing.
+// CreateAttestedNodeEventForTesting creates an attested node event. Used for unit testing.
 func (ds *Plugin) CreateAttestedNodeEventForTesting(ctx context.Context, event *datastore.AttestedNodeEvent) error {
 	return ds.withWriteTx(ctx, func(tx *gorm.DB) error {
 		return createAttestedNodeEvent(tx, event)
@@ -420,18 +416,6 @@ func (ds *Plugin) DeleteAttestedNodeEventForTesting(ctx context.Context, eventID
 	return ds.withWriteTx(ctx, func(tx *gorm.DB) (err error) {
 		return deleteAttestedNodeEvent(tx, eventID)
 	})
-}
-
-// FetchAttestedNodeEvent fetches an existing attested node event by event ID
-func (ds *Plugin) FetchAttestedNodeEvent(ctx context.Context, eventID uint) (event *datastore.AttestedNodeEvent, err error) {
-	if err = ds.withReadTx(ctx, func(tx *gorm.DB) (err error) {
-		event, err = fetchAttestedNodeEvent(ds.db, eventID)
-		return err
-	}); err != nil {
-		return nil, err
-	}
-
-	return event, nil
 }
 
 // SetNodeSelectors sets node (agent) selectors by SPIFFE ID, deleting old selectors first
@@ -586,22 +570,6 @@ func (ds *Plugin) PruneRegistrationEntries(ctx context.Context, expiresBefore ti
 	})
 }
 
-// ListRegistrationEntryEvents lists all registration entry events
-func (ds *Plugin) ListRegistrationEntryEvents(ctx context.Context, req *datastore.ListRegistrationEntryEventsRequest) (resp *datastore.ListRegistrationEntryEventsResponse, err error) {
-	if req.DataConsistency == datastore.TolerateStale && ds.roDb != nil {
-		return listRegistrationEntryEvents(ds.roDb, req)
-	}
-	return listRegistrationEntryEvents(ds.db, req)
-}
-
-// PruneRegistrationEntryEvents deletes all registration entry events older than a specified duration (i.e. more than 24 hours old)
-func (ds *Plugin) PruneRegistrationEntryEvents(ctx context.Context, olderThan time.Duration) (err error) {
-	return ds.withWriteTx(ctx, func(tx *gorm.DB) (err error) {
-		err = pruneRegistrationEntryEvents(tx, olderThan)
-		return err
-	})
-}
-
 // CreateRegistrationEntryEventForTesting creates a registration entry event. Used for unit testing.
 func (ds *Plugin) CreateRegistrationEntryEventForTesting(ctx context.Context, event *datastore.RegistrationEntryEvent) error {
 	return ds.withWriteTx(ctx, func(tx *gorm.DB) (err error) {
@@ -614,18 +582,6 @@ func (ds *Plugin) DeleteRegistrationEntryEventForTesting(ctx context.Context, ev
 	return ds.withWriteTx(ctx, func(tx *gorm.DB) (err error) {
 		return deleteRegistrationEntryEvent(tx, eventID)
 	})
-}
-
-// FetchRegistrationEntryEvent fetches an existing registration entry event by event ID
-func (ds *Plugin) FetchRegistrationEntryEvent(ctx context.Context, eventID uint) (event *datastore.RegistrationEntryEvent, err error) {
-	if err = ds.withReadTx(ctx, func(tx *gorm.DB) (err error) {
-		event, err = fetchRegistrationEntryEvent(ds.db, eventID)
-		return err
-	}); err != nil {
-		return nil, err
-	}
-
-	return event, nil
 }
 
 // CreateJoinToken takes a Token message and stores it
@@ -747,6 +703,18 @@ func (ds *Plugin) SetUseServerTimestamps(useServerTimestamps bool) {
 	ds.useServerTimestamps = useServerTimestamps
 }
 
+// SetEventTimeout sets how long to wait for skipped event IDs to appear.
+// Must be called before Configure.
+func (ds *Plugin) SetEventTimeout(eventTimeout time.Duration) {
+	ds.changes.SetEventTimeout(eventTimeout)
+}
+
+// SetPruneEventsOlderThan enables background pruning of events older than
+// the given age. Must be called before Configure.
+func (ds *Plugin) SetPruneEventsOlderThan(olderThan time.Duration) {
+	ds.pruneEventsOlderThan = olderThan
+}
+
 // FetchCAJournal fetches the CA journal that has the given active X509
 // authority domain. If the CA journal is not found, nil is returned.
 func (ds *Plugin) FetchCAJournal(ctx context.Context, activeX509AuthorityID string) (caJournal *datastore.CAJournal, err error) {
@@ -784,7 +752,7 @@ func (ds *Plugin) SetCAJournal(ctx context.Context, caJournal *datastore.CAJourn
 	}
 
 	if err = ds.withReadModifyWriteTx(ctx, func(tx *gorm.DB) (err error) {
-		if caJournal.ID == 0 {
+		if caJournal.JournalID == "" {
 			caj, err = createCAJournal(tx, caJournal)
 			return err
 		}
@@ -830,11 +798,11 @@ checkAuthorities:
 				continue checkAuthorities
 			}
 		}
-		if err := deleteCAJournal(tx, model.ID); err != nil {
+		if err := deleteCAJournal(tx, model); err != nil {
 			return status.Errorf(codes.Internal, "failed to delete CA journal: %v", err)
 		}
 		ds.log.WithFields(logrus.Fields{
-			telemetry.CAJournalID: model.ID,
+			telemetry.CAJournalID: journalIDFromModel(model),
 		}).Info("Pruned stale CA journal record")
 	}
 
@@ -844,7 +812,12 @@ checkAuthorities:
 // Configure parses HCL config payload into config struct, opens new DB based on the result, and
 // prunes all orphaned records
 func (ds *Plugin) Configure(ctx context.Context, hclConfiguration string) error {
-	config, err := sqlcommon.BuildConfig(hclConfiguration)
+	return ds.ConfigureFormat(ctx, hclConfiguration, catalog.ConfigFormatHCL)
+}
+
+// ConfigureFormat is Configure for a configuration in the given format.
+func (ds *Plugin) ConfigureFormat(ctx context.Context, configuration string, format catalog.ConfigFormat) error {
+	config, err := sqlcommon.BuildConfig(configuration, format)
 	if err != nil {
 		return err
 	}
@@ -853,11 +826,15 @@ func (ds *Plugin) Configure(ctx context.Context, hclConfiguration string) error 
 		return err
 	}
 
-	return ds.openConnections(ctx, config)
+	if err := ds.openConnections(ctx, config); err != nil {
+		return err
+	}
+	ds.startEventPruner()
+	return nil
 }
 
-func (ds *Plugin) Validate(ctx context.Context, coreConfig catalog.CoreConfig, configuration string) (*configv1.ValidateResponse, error) {
-	config, err := sqlcommon.BuildConfig(configuration)
+func (ds *Plugin) Validate(ctx context.Context, coreConfig catalog.CoreConfig, configuration string, format catalog.ConfigFormat) (*configv1.ValidateResponse, error) {
+	config, err := sqlcommon.BuildConfig(configuration, format)
 	if err != nil {
 		return &configv1.ValidateResponse{
 			Notes: []string{err.Error()},
@@ -883,11 +860,14 @@ func (ds *Plugin) openConnections(ctx context.Context, config *sqlcommon.Configu
 		return err
 	}
 
-	if config.RoConnectionString == "" {
-		return nil
+	if config.RoConnectionString != "" {
+		if err := ds.openConnection(ctx, config, true); err != nil {
+			return err
+		}
 	}
 
-	return ds.openConnection(ctx, config, true)
+	ds.changes.Reset()
+	return nil
 }
 
 func (ds *Plugin) openConnection(ctx context.Context, config *sqlcommon.Configuration, isReadOnly bool) error {
@@ -940,6 +920,8 @@ func (ds *Plugin) openConnection(ctx context.Context, config *sqlcommon.Configur
 }
 
 func (ds *Plugin) Close() error {
+	ds.stopEventPruner()
+
 	var errs error
 	if ds.db != nil {
 		errs = errors.Join(errs, ds.db.Close())
@@ -1735,37 +1717,8 @@ func createAttestedNodeEvent(tx *gorm.DB, event *datastore.AttestedNodeEvent) er
 	return nil
 }
 
-func listAttestedNodeEvents(db *sqlDB, req *datastore.ListAttestedNodeEventsRequest) (*datastore.ListAttestedNodeEventsResponse, error) {
-	var events []AttestedNodeEvent
-
-	if req.GreaterThanEventID != 0 || req.LessThanEventID != 0 {
-		query, id, err := buildListEventsQueryString(req.GreaterThanEventID, req.LessThanEventID)
-		if err != nil {
-			return nil, sqlcommon.NewWrappedSQLError(err)
-		}
-
-		if err := db.Order("id asc").Find(&events, query.String(), id).Error; err != nil {
-			return nil, sqlcommon.NewWrappedSQLError(err)
-		}
-	} else {
-		if err := db.Order("id asc").Find(&events).Error; err != nil {
-			return nil, sqlcommon.NewWrappedSQLError(err)
-		}
-	}
-
-	resp := &datastore.ListAttestedNodeEventsResponse{
-		Events: make([]datastore.AttestedNodeEvent, len(events)),
-	}
-	for i, event := range events {
-		resp.Events[i].EventID = event.ID
-		resp.Events[i].SpiffeID = event.SpiffeID
-	}
-
-	return resp, nil
-}
-
-func pruneAttestedNodeEvents(tx *gorm.DB, olderThan time.Duration) error {
-	if err := tx.Where("created_at < ?", time.Now().Add(-olderThan)).Delete(&AttestedNodeEvent{}).Error; err != nil {
+func pruneAttestedNodeEvents(tx *gorm.DB, cutoff time.Time) error {
+	if err := tx.Where("created_at < ?", cutoff).Delete(&AttestedNodeEvent{}).Error; err != nil {
 		return sqlcommon.NewWrappedSQLError(err)
 	}
 
@@ -1820,18 +1773,6 @@ func pruneAttestedExpiredNodes(tx *gorm.DB, expiredBefore time.Time, include boo
 	}
 
 	return nil
-}
-
-func fetchAttestedNodeEvent(db *sqlDB, eventID uint) (*datastore.AttestedNodeEvent, error) {
-	event := AttestedNodeEvent{}
-	if err := db.Find(&event, "id = ?", eventID).Error; err != nil {
-		return nil, sqlcommon.NewWrappedSQLError(err)
-	}
-
-	return &datastore.AttestedNodeEvent{
-		EventID:  event.ID,
-		SpiffeID: event.SpiffeID,
-	}, nil
 }
 
 func deleteAttestedNodeEvent(tx *gorm.DB, eventID uint) error {
@@ -2608,12 +2549,12 @@ func createRegistrationEntry(tx *gorm.DB, entry *common.RegistrationEntry) (*com
 		Expiry:               entry.EntryExpiry,
 		StoreSvid:            entry.StoreSvid,
 		JWTSvidTTL:           entry.JwtSvidTtl,
+		WITSvidTTL:           entry.WitSvidTtl,
 		Hint:                 entry.Hint,
 		AdditionalAttributes: AdditionalAttributes,
 	}
 
-	// Omit wit_svid_ttl field until SPIRE 1.17.0
-	if err := tx.Omit("wit_svid_ttl").Create(&newRegisteredEntry).Error; err != nil {
+	if err := tx.Create(&newRegisteredEntry).Error; err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
@@ -2728,7 +2669,7 @@ SELECT
 	NULL AS dns_name,
 	revision_number,
 	jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	wit_svid_ttl AS reg_wit_svid_ttl,
 	additional_attributes
 FROM
 	registered_entries
@@ -2794,7 +2735,7 @@ SELECT
 	NULL AS dns_name,
 	revision_number,
 	jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	wit_svid_ttl AS reg_wit_svid_ttl,
 	additional_attributes
 FROM
 	registered_entries
@@ -2856,7 +2797,7 @@ SELECT
 	D.value AS dns_name,
 	E.revision_number,
 	E.jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	E.wit_svid_ttl AS reg_wit_svid_ttl,
 	E.additional_attributes AS additional_attributes
 FROM
 	registered_entries E
@@ -2900,7 +2841,7 @@ SELECT
 	NULL AS dns_name,
 	revision_number,
 	jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	wit_svid_ttl AS reg_wit_svid_ttl,
 	additional_attributes
 FROM
 	registered_entries
@@ -3113,7 +3054,7 @@ SELECT
 	NULL AS dns_name,
 	revision_number,
 	jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	wit_svid_ttl AS reg_wit_svid_ttl,
 	additional_attributes
 FROM
 	registered_entries
@@ -3210,7 +3151,7 @@ SELECT
 	NULL AS dns_name,
 	revision_number,
 	jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	wit_svid_ttl AS reg_wit_svid_ttl,
 	additional_attributes
 FROM
 	registered_entries
@@ -3305,7 +3246,7 @@ SELECT
 	D.value AS dns_name,
 	E.revision_number,
 	E.jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	E.wit_svid_ttl AS reg_wit_svid_ttl,
 	E.additional_attributes AS additional_attributes
 FROM
 	registered_entries E
@@ -3381,7 +3322,7 @@ SELECT
 	NULL AS dns_name,
 	revision_number,
 	jwt_svid_ttl AS reg_jwt_svid_ttl,
-	NULL AS reg_wit_svid_ttl,
+	wit_svid_ttl AS reg_wit_svid_ttl,
 	additional_attributes
 FROM
 	registered_entries
@@ -4141,6 +4082,9 @@ func updateRegistrationEntry(tx *gorm.DB, e *common.RegistrationEntry, mask *com
 	if mask == nil || mask.JwtSvidTtl {
 		entry.JWTSvidTTL = e.JwtSvidTtl
 	}
+	if mask == nil || mask.WitSvidTtl {
+		entry.WITSvidTTL = e.WitSvidTtl
+	}
 	if mask == nil || mask.Hint {
 		entry.Hint = e.Hint
 	}
@@ -4155,7 +4099,7 @@ func updateRegistrationEntry(tx *gorm.DB, e *common.RegistrationEntry, mask *com
 	// Revision number is increased by 1 on every update call
 	entry.RevisionNumber++
 
-	if err := tx.Omit("wit_svid_ttl").Save(&entry).Error; err != nil {
+	if err := tx.Save(&entry).Error; err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
@@ -4256,18 +4200,6 @@ func createRegistrationEntryEvent(tx *gorm.DB, event *datastore.RegistrationEntr
 	return nil
 }
 
-func fetchRegistrationEntryEvent(db *sqlDB, eventID uint) (*datastore.RegistrationEntryEvent, error) {
-	event := RegisteredEntryEvent{}
-	if err := db.Find(&event, "id = ?", eventID).Error; err != nil {
-		return nil, sqlcommon.NewWrappedSQLError(err)
-	}
-
-	return &datastore.RegistrationEntryEvent{
-		EventID: event.ID,
-		EntryID: event.EntryID,
-	}, nil
-}
-
 func deleteRegistrationEntryEvent(tx *gorm.DB, eventID uint) error {
 	if err := tx.Delete(&RegisteredEntryEvent{
 		ID: eventID,
@@ -4278,61 +4210,12 @@ func deleteRegistrationEntryEvent(tx *gorm.DB, eventID uint) error {
 	return nil
 }
 
-func listRegistrationEntryEvents(db *sqlDB, req *datastore.ListRegistrationEntryEventsRequest) (*datastore.ListRegistrationEntryEventsResponse, error) {
-	var events []RegisteredEntryEvent
-
-	if req.GreaterThanEventID != 0 || req.LessThanEventID != 0 {
-		query, id, err := buildListEventsQueryString(req.GreaterThanEventID, req.LessThanEventID)
-		if err != nil {
-			return nil, sqlcommon.NewWrappedSQLError(err)
-		}
-
-		if err := db.Order("id asc").Find(&events, query.String(), id).Error; err != nil {
-			return nil, sqlcommon.NewWrappedSQLError(err)
-		}
-	} else {
-		if err := db.Order("id asc").Find(&events).Error; err != nil {
-			return nil, sqlcommon.NewWrappedSQLError(err)
-		}
-	}
-
-	resp := &datastore.ListRegistrationEntryEventsResponse{
-		Events: make([]datastore.RegistrationEntryEvent, len(events)),
-	}
-	for i, event := range events {
-		resp.Events[i].EventID = event.ID
-		resp.Events[i].EntryID = event.EntryID
-	}
-
-	return resp, nil
-}
-
-func pruneRegistrationEntryEvents(tx *gorm.DB, olderThan time.Duration) error {
-	if err := tx.Where("created_at < ?", time.Now().Add(-olderThan)).Delete(&RegisteredEntryEvent{}).Error; err != nil {
+func pruneRegistrationEntryEvents(tx *gorm.DB, cutoff time.Time) error {
+	if err := tx.Where("created_at < ?", cutoff).Delete(&RegisteredEntryEvent{}).Error; err != nil {
 		return sqlcommon.NewWrappedSQLError(err)
 	}
 
 	return nil
-}
-
-func buildListEventsQueryString(greaterThanEventID, lessThanEventID uint) (*strings.Builder, uint, error) {
-	if greaterThanEventID != 0 && lessThanEventID != 0 {
-		return nil, 0, errors.New("can't set both greater and less than event id")
-	}
-
-	var id uint
-	query := new(strings.Builder)
-	query.WriteString("id ")
-	if greaterThanEventID != 0 {
-		query.WriteString("> ?")
-		id = greaterThanEventID
-	}
-	if lessThanEventID != 0 {
-		query.WriteString("< ?")
-		id = lessThanEventID
-	}
-
-	return query, id, nil
 }
 
 func createJoinToken(tx *gorm.DB, token *datastore.JoinToken) error {
@@ -4787,6 +4670,7 @@ func modelToEntryWithFederatesWith(tx *gorm.DB, model RegisteredEntry, federates
 		RevisionNumber:       model.RevisionNumber,
 		StoreSvid:            model.StoreSvid,
 		JwtSvidTtl:           model.JWTSvidTTL,
+		WitSvidTtl:           model.WITSvidTTL,
 		Hint:                 model.Hint,
 		AdditionalAttributes: AdditionalAttributes,
 		CreatedAt:            roundedInSecondsUnix(model.CreatedAt),
@@ -4831,7 +4715,7 @@ func modelToJoinToken(model JoinToken) *datastore.JoinToken {
 
 func modelToCAJournal(model CAJournal) *datastore.CAJournal {
 	return &datastore.CAJournal{
-		ID:                    model.ID,
+		JournalID:             journalIDFromModel(model),
 		Data:                  model.Data,
 		ActiveX509AuthorityID: model.ActiveX509AuthorityID,
 	}
@@ -4999,16 +4883,73 @@ func roundedInSecondsUnix(t time.Time) int64 {
 }
 
 func createCAJournal(tx *gorm.DB, caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+	// A server running a previous release can create a record without a journal
+	// ID. Adopt that record instead of creating a duplicate for the same X509
+	// authority during a rolling upgrade.
+	if caJournal.ActiveX509AuthorityID != "" {
+		var model CAJournal
+		err := tx.Find(&model, "active_x509_authority_id = ?", caJournal.ActiveX509AuthorityID).Error
+		switch {
+		case err == nil:
+			return adoptCAJournal(tx, model, caJournal)
+		case !errors.Is(err, gorm.ErrRecordNotFound):
+			return nil, sqlcommon.NewWrappedSQLError(err)
+		}
+	}
+
+	journalID, err := newCAJournalID()
+	if err != nil {
+		return nil, err
+	}
+
 	model := CAJournal{
+		JournalID:             journalID,
 		Data:                  caJournal.Data,
 		ActiveX509AuthorityID: caJournal.ActiveX509AuthorityID,
 	}
 
-	if err := tx.Omit("journal_id").Create(&model).Error; err != nil {
+	if err := tx.Create(&model).Error; err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
 	return modelToCAJournal(model), nil
+}
+
+// adoptCAJournal updates an existing record, assigning the string form of its
+// SQL primary key when it predates journal IDs.
+func adoptCAJournal(tx *gorm.DB, model CAJournal, caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
+	if model.JournalID == "" {
+		model.JournalID = legacyCAJournalID(model.ID)
+	}
+	model.Data = caJournal.Data
+
+	if err := tx.Save(&model).Error; err != nil {
+		return nil, sqlcommon.NewWrappedSQLError(err)
+	}
+
+	return modelToCAJournal(model), nil
+}
+
+func newCAJournalID() (string, error) {
+	u, err := uuid.NewV4()
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "failed to generate CA journal ID: %v", err)
+	}
+	return u.String(), nil
+}
+
+// journalIDFromModel returns the journal ID of the record. Records created by
+// servers older than v1.17.0 have no journal ID; theirs is the string form of
+// the SQL primary key.
+func journalIDFromModel(model CAJournal) string {
+	if model.JournalID != "" {
+		return model.JournalID
+	}
+	return legacyCAJournalID(model.ID)
+}
+
+func legacyCAJournalID(id uint) string {
+	return strconv.FormatUint(uint64(id), 10)
 }
 
 func fetchCAJournal(tx *gorm.DB, activeX509AuthorityID string) (*datastore.CAJournal, error) {
@@ -5037,19 +4978,41 @@ func listCAJournalsForTesting(tx *gorm.DB) (caJournals []*datastore.CAJournal, e
 }
 
 func updateCAJournal(tx *gorm.DB, caJournal *datastore.CAJournal) (*datastore.CAJournal, error) {
-	var model CAJournal
-	if err := tx.Find(&model, "id = ?", caJournal.ID).Error; err != nil {
+	model, err := findCAJournalByJournalID(tx, caJournal.JournalID)
+	if err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
+	// Persist the fallback identifier if this record was created by an older
+	// server.
+	model.JournalID = caJournal.JournalID
 	model.ActiveX509AuthorityID = caJournal.ActiveX509AuthorityID
 	model.Data = caJournal.Data
 
-	if err := tx.Omit("journal_id").Save(&model).Error; err != nil {
+	if err := tx.Save(&model).Error; err != nil {
 		return nil, sqlcommon.NewWrappedSQLError(err)
 	}
 
 	return modelToCAJournal(model), nil
+}
+
+func findCAJournalByJournalID(tx *gorm.DB, journalID string) (CAJournal, error) {
+	var model CAJournal
+	err := tx.Find(&model, "journal_id = ?", journalID).Error
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return model, err
+	}
+
+	// Records created by older servers have no journal ID. Their journal ID is
+	// the string form of the SQL primary key.
+	legacyID, parseErr := strconv.ParseUint(journalID, 10, strconv.IntSize)
+	if parseErr != nil {
+		return CAJournal{}, err
+	}
+
+	model = CAJournal{}
+	err = tx.Find(&model, "id = ? AND (journal_id IS NULL OR journal_id = '')", uint(legacyID)).Error
+	return model, err
 }
 
 func validateCAJournal(caJournal *datastore.CAJournal) error {
@@ -5060,12 +5023,8 @@ func validateCAJournal(caJournal *datastore.CAJournal) error {
 	return nil
 }
 
-func deleteCAJournal(tx *gorm.DB, caJournalID uint) error {
-	model := new(CAJournal)
-	if err := tx.Find(model, "id = ?", caJournalID).Error; err != nil {
-		return sqlcommon.NewWrappedSQLError(err)
-	}
-	if err := tx.Delete(model).Error; err != nil {
+func deleteCAJournal(tx *gorm.DB, model CAJournal) error {
+	if err := tx.Delete(&model).Error; err != nil {
 		return sqlcommon.NewWrappedSQLError(err)
 	}
 	return nil

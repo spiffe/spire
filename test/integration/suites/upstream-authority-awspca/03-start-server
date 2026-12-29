@@ -1,0 +1,6 @@
+#!/bin/bash
+
+source ./awspca-helpers
+
+docker-spire-server-up "${SERVER}"
+check-log-line "${SERVER}" "Certificate and chain received"

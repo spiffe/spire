@@ -1,6 +1,7 @@
 package trustbundlesources
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload"
@@ -166,7 +168,7 @@ func TestGetBundle(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, insecureBootstrap, testCase.insecureBootstrap)
 				if testCase.trustBundlePath != "" {
-					require.Equal(t, len(trustBundle), 1)
+					require.Len(t, trustBundle, 1)
 				}
 			}
 		})
@@ -191,85 +193,94 @@ func TestDownloadTrustBundle(t *testing.T) {
 }`
 
 	cases := []struct {
-		msg                 string
-		status              int
-		fileContents        string
-		format              string
-		expectDownloadError bool
-		expectParseError    bool
-		unixSocket          bool
+		msg               string
+		status            int
+		fileContents      string
+		format            string
+		expectDownloadErr string
+		expectParseError  bool
+		unixSocket        bool
 	}{
 		{
-			msg:                 "if URL is not found, should be an error",
-			status:              http.StatusNotFound,
-			fileContents:        "",
-			format:              BundleFormatPEM,
-			expectDownloadError: true,
-			expectParseError:    false,
-			unixSocket:          false,
+			msg:               "if URL is not found, should be an error",
+			status:            http.StatusNotFound,
+			fileContents:      "",
+			format:            BundleFormatPEM,
+			expectDownloadErr: "error downloading trust bundle: 404 Not Found",
+			expectParseError:  false,
+			unixSocket:        false,
 		},
 		{
-			msg:                 "if URL returns error 500, should be an error",
-			status:              http.StatusInternalServerError,
-			fileContents:        "",
-			format:              BundleFormatPEM,
-			expectDownloadError: true,
-			expectParseError:    false,
-			unixSocket:          false,
+			msg:               "if URL returns error 500, should be an error",
+			status:            http.StatusInternalServerError,
+			fileContents:      "",
+			format:            BundleFormatPEM,
+			expectDownloadErr: "error downloading trust bundle: 500 Internal Server Error",
+			expectParseError:  false,
+			unixSocket:        false,
 		},
 		{
-			msg:                 "if file is not parseable, should be an error",
-			status:              http.StatusOK,
-			fileContents:        "NON PEM PARSEABLE TEXT HERE",
-			format:              BundleFormatPEM,
-			expectDownloadError: false,
-			expectParseError:    true,
-			unixSocket:          false,
+			msg:               "if file is not parseable, should be an error",
+			status:            http.StatusOK,
+			fileContents:      "NON PEM PARSEABLE TEXT HERE",
+			format:            BundleFormatPEM,
+			expectDownloadErr: "",
+			expectParseError:  true,
+			unixSocket:        false,
 		},
 		{
-			msg:                 "if file is empty, should be an error",
-			status:              http.StatusOK,
-			fileContents:        "",
-			format:              BundleFormatPEM,
-			expectDownloadError: false,
-			expectParseError:    true,
-			unixSocket:          false,
+			msg:               "if file is empty, should be an error",
+			status:            http.StatusOK,
+			fileContents:      "",
+			format:            BundleFormatPEM,
+			expectDownloadErr: "",
+			expectParseError:  true,
+			unixSocket:        false,
 		},
 		{
-			msg:                 "if file is valid, should not be an error",
-			status:              http.StatusOK,
-			fileContents:        string(testTB),
-			format:              BundleFormatPEM,
-			expectDownloadError: false,
-			expectParseError:    false,
-			unixSocket:          false,
+			msg:               "if file is valid, should not be an error",
+			status:            http.StatusOK,
+			fileContents:      string(testTB),
+			format:            BundleFormatPEM,
+			expectDownloadErr: "",
+			expectParseError:  false,
+			unixSocket:        false,
 		},
 		{
-			msg:                 "if file is not parseable, format is SPIFFE, should not be an error",
-			status:              http.StatusOK,
-			fileContents:        "[}",
-			format:              BundleFormatSPIFFE,
-			expectDownloadError: false,
-			expectParseError:    true,
-			unixSocket:          false,
+			msg:               "if file is not parseable, format is SPIFFE, should not be an error",
+			status:            http.StatusOK,
+			fileContents:      "[}",
+			format:            BundleFormatSPIFFE,
+			expectDownloadErr: "",
+			expectParseError:  true,
+			unixSocket:        false,
 		},
 		{
-			msg:                 "if file is valid, format is SPIFFE, should not be an error",
-			status:              http.StatusOK,
-			fileContents:        testTBSPIFFE,
-			format:              BundleFormatSPIFFE,
-			expectDownloadError: false,
-			expectParseError:    false,
-			unixSocket:          false,
+			msg:               "if file is valid, format is SPIFFE, should not be an error",
+			status:            http.StatusOK,
+			fileContents:      testTBSPIFFE,
+			format:            BundleFormatSPIFFE,
+			expectDownloadErr: "",
+			expectParseError:  false,
+			unixSocket:        false,
 		},
 		{
-			msg:                 "if file is valid, format is SPIFFE, unix socket true, should not be an error",
-			status:              http.StatusOK,
-			fileContents:        testTBSPIFFE,
-			format:              BundleFormatSPIFFE,
-			expectDownloadError: false,
-			expectParseError:    false,
-			unixSocket:          true,
+			msg:               "if file is too large, should be an error",
+			status:            http.StatusOK,
+			fileContents:      string(testTB) + strings.Repeat("A", maxTrustBundleSize),
+			format:            BundleFormatPEM,
+			expectDownloadErr: fmt.Sprintf("exceeds %d bytes", maxTrustBundleSize),
+			expectParseError:  false,
+			unixSocket:        false,
+		},
+		{
+			msg:               "if file is valid, format is SPIFFE, unix socket true, should not be an error",
+			status:            http.StatusOK,
+			fileContents:      testTBSPIFFE,
+			format:            BundleFormatSPIFFE,
+			expectDownloadErr: "",
+			expectParseError:  false,
+			unixSocket:        true,
 		},
 	}
 
@@ -301,8 +312,8 @@ func TestDownloadTrustBundle(t *testing.T) {
 				testServer.Start()
 				bundleBytes, err = downloadTrustBundle(testServer.URL, "")
 			}
-			if testCase.expectDownloadError {
-				require.Error(t, err)
+			if testCase.expectDownloadErr != "" {
+				require.ErrorContains(t, err, testCase.expectDownloadErr)
 			} else {
 				require.NoError(t, err)
 
@@ -328,4 +339,59 @@ func openStorage(t *testing.T, dir string) storage.Storage {
 	sto, err := storage.Open(dir)
 	require.NoError(t, err)
 	return sto
+}
+
+// TestSetSuccessKeepsCachedBundle covers marking success when no trust
+// bundle was fetched in this process, so the cached bundle must be kept
+// (see issue #7399).
+func TestSetSuccessKeepsCachedBundle(t *testing.T) {
+	certs, err := pemutil.LoadCertificates(path.Join(util.ProjectRoot(), "conf/agent/dummy_root_ca.crt"))
+	require.NoError(t, err)
+	require.NotEmpty(t, certs)
+
+	setup := func(t *testing.T) (*Bundle, storage.Storage, *test.Hook) {
+		sto := openStorage(t, spiretest.TempDir(t))
+		// State left behind by a previous successful bootstrap: a cached
+		// bundle, UseRebootstrap, and an unset start time.
+		require.NoError(t, sto.StoreBundle(certs))
+		require.NoError(t, sto.StoreBootstrapState(UseRebootstrap, time.Time{}, 0))
+
+		log, hook := test.NewNullLogger()
+		tbs := New(&Config{}, log)
+		tbs.SetMetrics(&telemetry.Blackhole{})
+		require.NoError(t, tbs.SetStorage(sto))
+		return &tbs, sto, hook
+	}
+
+	requireCached := func(t *testing.T, sto storage.Storage) {
+		cached, err := sto.LoadBundle()
+		require.NoError(t, err)
+		require.Len(t, cached, len(certs))
+	}
+
+	t.Run("no bootstrap in progress", func(t *testing.T) {
+		tbs, sto, hook := setup(t)
+
+		require.NoError(t, tbs.SetSuccessIfRunning())
+
+		requireCached(t, sto)
+		for _, entry := range hook.AllEntries() {
+			require.NotContains(t, entry.Message, "Success after")
+		}
+	})
+
+	t.Run("start time set but nothing fetched", func(t *testing.T) {
+		tbs, sto, _ := setup(t)
+
+		startTime, err := tbs.GetStartTime()
+		require.NoError(t, err)
+		require.False(t, startTime.IsZero())
+
+		require.NoError(t, tbs.SetSuccessIfRunning())
+
+		requireCached(t, sto)
+		_, startTime, _, err = sto.LoadBootstrapState()
+		require.NoError(t, err)
+		require.True(t, startTime.IsZero())
+	})
 }

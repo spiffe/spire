@@ -188,8 +188,9 @@ func (FederatedTrustDomain) TableName() string {
 type CAJournal struct {
 	Model
 
-	// JournalID is reserved for a future externally exposed journal identifier.
-	// It is not used by the current datastore implementation.
+	// JournalID is the identifier of the journal exposed to callers. Records
+	// created by servers older than v1.17.0 have no journal ID, in which case
+	// the string form of the primary key is used instead.
 	JournalID string `gorm:"unique_index"`
 
 	// Information about X509 and JWT authorities of a single server.

@@ -1,0 +1,26 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      - POSTGRES_PASSWORD=password
+    tmpfs:
+      - /var/lib/postgresql/data
+  mysql:
+    image: mysql:8.4
+    environment:
+      - MYSQL_PASSWORD=test
+      - MYSQL_DATABASE=spire
+      - MYSQL_USER=spire
+      - MYSQL_RANDOM_ROOT_PASSWORD=yes
+    tmpfs:
+      - /var/lib/mysql
+  spire-server:
+    image: spire-server:latest-local
+    volumes:
+      - ./conf/server:/opt/spire/conf/server
+    command: ["-config", "/opt/spire/conf/server/server.conf"]
+  spire-agent:
+    image: spire-agent:latest-local
+    volumes:
+      - ./conf/agent:/opt/spire/conf/agent
+    command: ["-config", "/opt/spire/conf/agent/agent.conf"]

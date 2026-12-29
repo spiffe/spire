@@ -136,7 +136,7 @@ func run(configPath string, expandEnv bool) error {
 	}
 
 	var handler http.Handler
-	handler, err = NewHandler(log, domainPolicy, source, config.AllowInsecureScheme, config.SetKeyUse, jwtIssuer, jwksURI, config.ServerPathPrefix)
+	handler, err = NewHandler(log, domainPolicy, source, config.AllowInsecureScheme, config.SetKeyUse, jwtIssuer, jwksURI, config.ServerPathPrefix, config.EnableSPIFFEBundleEndpoint)
 	if err != nil {
 		return err
 	}
@@ -247,6 +247,7 @@ func newSource(log logrus.FieldLogger, config *Config) (JWKSSource, error) {
 			Log:          log,
 			GRPCTarget:   config.getServerAPITargetName(),
 			PollInterval: config.ServerAPI.PollInterval,
+			FetchBundle:  config.EnableSPIFFEBundleEndpoint,
 		})
 	case config.WorkloadAPI != nil:
 		workloadAPIAddr, err := config.getWorkloadAPIAddr()
@@ -258,6 +259,7 @@ func newSource(log logrus.FieldLogger, config *Config) (JWKSSource, error) {
 			Addr:         workloadAPIAddr,
 			PollInterval: config.WorkloadAPI.PollInterval,
 			TrustDomain:  config.WorkloadAPI.TrustDomain,
+			FetchBundle:  config.EnableSPIFFEBundleEndpoint,
 		})
 	case config.File != nil:
 		return NewFileSource(FileSourceConfig{

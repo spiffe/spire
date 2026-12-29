@@ -40,17 +40,21 @@ The following table outlines the configuration options for SPIRE agent. These ma
 
 SPIRE configuration files may be represented in either HCL or JSON. Please see the [sample configuration file](#sample-configuration-file) section for a complete example.
 
+YAML configuration files are also supported as an experimental feature. Please see [YAML Configuration](yaml_configuration.md) for details, including the requirements for external plugins.
+
 If the -expandEnv flag is passed to SPIRE, `$VARIABLE` or `${VARIABLE}` style environment variables are expanded before parsing.
 This may be useful for templating configuration files, for example across different trust domains, or for inserting secrets like join tokens.
 
 | Configuration                     | Description                                                                                                                                                                                                                                       | Default                          |
 |-----------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------|
 | `admin_socket_path`               | Location to bind the admin API socket (disabled as default)                                                                                                                                                                                       |                                  |
+| `agent_svid_key_type`             | The agent X509 SVID key type &lt;rsa-2048&vert;rsa-4096&vert;ec-p256&vert;ec-p384&vert;ml-dsa-44&vert;ml-dsa-65&vert;ml-dsa-87&gt;                                                                                                                | ec-p384                          |
 | `allow_unauthenticated_verifiers` | Allow agent to release trust bundles to unauthenticated verifiers                                                                                                                                                                                 | false                            |
 | `allowed_foreign_jwt_claims`      | List of trusted claims to be returned when validating foreign JWTSVIDs                                                                                                                                                                            |                                  |
 | `authorized_delegates`            | A SPIFFE ID list of the authorized delegates. See [Delegated Identity API](#delegated-identity-api) for more information                                                                                                                          |                                  |
 | `data_dir`                        | A directory the agent can use for its runtime data                                                                                                                                                                                                | $PWD                             |
 | `disable_sds_api`                 | Disable the Envoy SDS API. The public socket or named pipe remains exposed if the Workload API is enabled.                                                                                                                                        | false                            |
+| `allow_pidfd_uid_gid_mismatch`    | Skip the proc directory owner check for workload connections tracked by a Linux socket peer pidfd. See [Workload peer UID/GID checks](#workload-peer-uidgid-checks).                                                                              | false                            |
 | `disable_workload_api`            | Disable the SPIFFE Workload API. The public socket or named pipe remains exposed if SDS is enabled.                                                                                                                                               | false                            |
 | `experimental`                    | The experimental options that are subject to change or removal (see below)                                                                                                                                                                        |                                  |
 | `insecure_bootstrap`              | If true, the agent bootstraps without verifying the server's identity                                                                                                                                                                             | false                            |
@@ -78,7 +82,7 @@ This may be useful for templating configuration files, for example across differ
 | `trust_bundle_spiffe_workload_api`| SPIFFE Workload API endpoint (e.g. `unix:///run/spire/agent.sock`) to fetch the SPIRE server trust bundle from. Useful for nested agents. `trust_bundle_format` does not apply to this source.                                                    |                                  |
 | `trust_bundle_format`             | Format of the initial trust bundle, pem or spiffe                                                                                                                                                                                                 | pem                              |
 | `trust_domain`                    | The trust domain that this agent belongs to (should be no more than 255 characters)                                                                                                                                                               |                                  |
-| `workload_x509_svid_key_type`     | The workload X509 SVID key type &lt;rsa-2048&vert;ec-p256&vert;ec-p384&gt;                                                                                                                                                                        | ec-p256                          |
+| `workload_x509_svid_key_type`     | The workload X509 SVID key type &lt;rsa-2048&vert;rsa-4096&vert;ec-p256&vert;ec-p384&vert;ml-dsa-44&vert;ml-dsa-65&vert;ml-dsa-87&gt;                                                                                                             | ec-p384                          |
 | `availability_target`             | The minimum amount of time desired to gracefully handle SPIRE Server or Agent downtime. This configurable influences how aggressively X509 SVIDs should be rotated. If set, must be at least 24h. See [Availability Target](#availability-target) |                                  |
 | `x509_svid_cache_max_size`        | Soft limit of max number of X509-SVIDs that would be stored in LRU cache                                                                                                                                                                          | 1000                             |
 | `jwt_svid_cache_max_size`         | Hard limit of max number of JWT-SVIDs that would be stored in LRU cache                                                                                                                                                                           | 1000                             |
@@ -115,6 +119,7 @@ When `experimental.require_pq_kem` is enabled, it overrides `min_tls_version` an
 | `sync_interval`                | Sync interval with SPIRE server with exponential backoff                                                                                                                            | 5 sec                   |
 | `require_pq_kem`               | Require post-quantum-safe KEM on outbound gRPC and terminating listeners.                                                                                                           | false                   |
 | `enable_wit_svids`             | Mint WIT-SVIDs and serve them over the Workload API                                                                                                                                 | false                   |
+| `enable_yaml_config`           | Must be set to true to use a YAML configuration file; only available in YAML. See [YAML Configuration](yaml_configuration.md).                                                      | false                   |
 | `wit_svid_cache_max_size`      | Soft limit of max number of WIT-SVIDs that would be stored in LRU cache. Only used when WIT-SVIDs are enabled                                                                       | 1000                    |
 | `jwt_svid_cache_hit_timeout`   | Custom gRPC timeout (between 5 and 30s) when retrieving a NewJWTSVID when a valid JWT-SVID in cache                                                                                 | 30s                     |
 | `ratelimit`                    | Optional per-caller rate limiting for Workload API and SDS methods, enforced after workload attestation. See [Workload API Rate Limiting](#workload-api-rate-limiting) for details. |                         |
@@ -212,6 +217,14 @@ With a bootstrap file pointed to by `GRPC_XDS_BOOTSTRAP`:
 }
 ```
 
+### Workload peer UID/GID checks
+
+On Linux, the agent checks that the owner UID and GID of `/proc/<pid>` match the peer credentials recorded when a workload connected to the public Workload API or SDS socket. A mismatch fails attestation. When the kernel supports `SO_PEERPIDFD`, the agent also uses the socket peer pidfd to verify that the connecting process is still alive.
+
+Set `allow_pidfd_uid_gid_mismatch = true` to skip the owner check on connections tracked by pidfd. For example, a gVisor gofer can connect on a workload's behalf with credentials that differ from the owner of the gofer's proc directory (see [Workload attestation for gVisor workloads](gvisor.md)). The setting applies to every workload using that agent's public socket. On kernels without `SO_PEERPIDFD`, the agent always performs the owner check.
+
+Enabling this option is unsafe with the `unix` workload attestor or any external attestor that derives user or group selectors from live process credentials. These attestors can report IDs different from those recorded at connection time.
+
 ### Workload API Rate Limiting
 
 The `ratelimit` configuration block enforces per-caller rate limits on Workload API and Envoy SDS methods to protect the agent from noisy-neighbor workloads and reconnection storms.
@@ -263,7 +276,7 @@ There are two cases where this can not happen and Server Attestation must be per
 
 The first case is when bootstrapping a new agent. It's never securely talked to a SPIRE Server, so it can not download up to date trust bundles.
 
-The second case is when trust is lost and must be reestablished, known as Reboostrapping. This can happen if an agent was unable to contact a server for too long that its trust bundle is too far out of date, or the server needed to be reinstalled in a way that couldn't allow continuity in the trust bundle.
+The second case is when trust is lost and must be reestablished, known as Rebootstrapping. This can happen if an agent was unable to contact a server for too long that its trust bundle is too far out of date, or the server needed to be reinstalled in a way that couldn't allow continuity in the trust bundle.
 
 ### Configuring the source for Server Attestation
 
@@ -432,6 +445,7 @@ the following flags are available:
 | `-config`                        | Path to a SPIRE config file                                                                   | conf/agent/agent.conf |
 | `-dataDir`                       | A directory the agent can use for its runtime data                                            |                       |
 | `-disableSDSAPI`                 | Disable the Envoy SDS API                                                                     | false                 |
+| `-allowPIDFDUIDGIDMismatch`      | Skip [workload peer UID/GID checks](#workload-peer-uidgid-checks) on Linux with a pidfd       | false                 |
 | `-disableWorkloadAPI`            | Disable the SPIFFE Workload API                                                               | false                 |
 | `-expandEnv`                     | Expand environment $VARIABLES in the config file                                              |                       |
 | `-joinToken`                     | An optional token which has been generated by the SPIRE server                                |                       |

@@ -1,0 +1,6 @@
+#!/bin/bash
+
+source ./switch-lib
+
+run-switch sqlite3 /opt/spire/data/server/datastore.sqlite3 sql sql_v2 sql
+run-switch sqlite3 /opt/spire/data/server/datastore.sqlite3 sql_v2 sql sql_v2

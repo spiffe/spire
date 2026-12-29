@@ -1,0 +1,5 @@
+#!/bin/bash
+
+source ./awspca-helpers
+
+check-x509-svid svid

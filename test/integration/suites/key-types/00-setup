@@ -1,0 +1,3 @@
+#!/bin/bash
+
+"${ROOTDIR}/setup/keytype/build.sh" "${RUNDIR}/keytype"

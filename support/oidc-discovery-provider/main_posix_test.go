@@ -80,7 +80,7 @@ func TestNewWorkloadAPIListener(t *testing.T) {
 	require.Equal(t, uint16(tls.VersionTLS13), conf.MinVersion)
 	handshakeErr := acceptAndHandshake()
 	tls12Config := clientConfig()
-	tls12Config.MaxVersion = tls.VersionTLS12
+	tls12Config.MaxVersion = tls.VersionTLS12 //nolint: gosec // G402: exercise rejection of TLS 1.2 clients.
 	_, err = (&tls.Dialer{Config: tls12Config}).DialContext(ctx, "tcp", listener.Addr().String())
 	require.Error(t, err)
 	require.Error(t, <-handshakeErr)

@@ -3,7 +3,7 @@
 ## Description
 
 Test that SPIRE Server is able to run a query in a readonly database that is replicated from a primary server, keeping it updated.
-The suite runs the following MySQL versions against the SQL datastore unit tests:
+The suite runs the following MySQL versions against the unit tests of both SQL datastores (`sql` and `sql_v2`):
 
 - 5.7
 - 8.0

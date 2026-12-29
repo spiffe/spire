@@ -1,0 +1,55 @@
+#!/bin/bash
+
+source "${ROOTDIR}/setup/aws-emulator/helpers"
+
+SERVER=spire-server
+TRUST_DOMAIN=domain.test
+
+# The certificate of the root CA that the suite creates in AWS Private CA.
+UPSTREAM_ROOT=upstream-root.pem
+
+cert-field() {
+    local field=$1
+    local file=$2
+    openssl x509 -in "${file}" -noout "-${field}" -nameopt RFC2253
+}
+
+# Prints how many CSRs the plugin has submitted to AWS Private CA.
+count-submitted-csrs() {
+    # errexit is off inside a command substitution, so a failure to get the
+    # logs is returned explicitly instead of being counted as zero CSRs.
+    local logs
+    logs=$(docker compose logs "${SERVER}") || return 1
+    echo "${logs}" | grep -c "Submitting CSR to ACM" || true
+}
+
+# Mints an X509-SVID and checks that it chains up to the upstream root through
+# an intermediate CA that AWS Private CA issued. The intermediate CA is left
+# in <name>-intermediate.pem.
+check-x509-svid() {
+    local name=$1
+
+    log-info "minting an X509-SVID..."
+    docker compose exec -T "${SERVER}" \
+        /opt/spire/bin/spire-server x509 mint \
+        -spiffeID "spiffe://${TRUST_DOMAIN}/workload" -output json > "${name}.json" \
+        || fail-now "failed to mint an X509-SVID"
+
+    assert-equal "2" "$(jq '.x509_svid | length' "${name}.json")" "certificates in the X509-SVID chain"
+    assert-equal "1" "$(jq '.root_cas | length' "${name}.json")" "root CAs in the trust bundle"
+
+    der-certs-to-pem '.x509_svid[]' "${name}.json" > "${name}-chain.pem"
+    der-certs-to-pem '.x509_svid[1]' "${name}.json" > "${name}-intermediate.pem"
+    der-certs-to-pem '.root_cas[]' "${name}.json" > "${name}-bundle.pem"
+
+    log-info "checking that the trust bundle is the upstream root..."
+    assert-equal "$(fingerprint "${UPSTREAM_ROOT}")" "$(fingerprint "${name}-bundle.pem")" "fingerprint of the trust bundle"
+
+    log-info "checking that the X509-SVID chains up to the upstream root..."
+    openssl verify -CAfile "${UPSTREAM_ROOT}" -untrusted "${name}-chain.pem" "${name}-chain.pem" \
+        || fail-now "the X509-SVID does not verify against the upstream root"
+
+    log-info "checking that the upstream root issued the intermediate CA..."
+    assert-equal "issuer=$(cert-field subject "${UPSTREAM_ROOT}" | sed 's/^subject=//')" \
+        "$(cert-field issuer "${name}-intermediate.pem")" "issuer of the intermediate CA"
+}

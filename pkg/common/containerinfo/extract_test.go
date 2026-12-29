@@ -38,7 +38,7 @@ func TestExtractPodUIDAndContainerID(t *testing.T) {
 	assertErrorContains := func(t *testing.T, rootDir string, wantErr string) {
 		extractor := Extractor{RootDir: rootDir}
 		gotPodUID, gotContainerID, err := extractor.GetPodUIDAndContainerID(123, log)
-		assert.ErrorContains(t, err, wantErr)
+		require.ErrorContains(t, err, wantErr)
 		assert.Empty(t, gotPodUID)
 		assert.Empty(t, gotContainerID)
 	}
@@ -69,6 +69,10 @@ func TestExtractPodUIDAndContainerID(t *testing.T) {
 
 	t.Run("entry without a pod UID does not override one that has it", func(t *testing.T) {
 		assertFound(t, "testdata/cgroup/pod-uid-override", testPodUID, testContainerID)
+	})
+
+	t.Run("entries without a container ID are ignored", func(t *testing.T) {
+		assertFound(t, "testdata/cgroup/container-with-unrelated-entries", "", testContainerID)
 	})
 
 	t.Run("mountinfo is ignored", func(t *testing.T) {
@@ -106,6 +110,10 @@ func TestExtractContainerID(t *testing.T) {
 
 	t.Run("no cgroup file", func(t *testing.T) {
 		assertNotFound(t, "testdata/does-not-exist")
+	})
+
+	t.Run("entries without a container ID are ignored", func(t *testing.T) {
+		assertFound(t, "testdata/cgroup/container-with-unrelated-entries", testContainerID)
 	})
 
 	t.Run("mountinfo is ignored", func(t *testing.T) {

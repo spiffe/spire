@@ -66,6 +66,7 @@ type Config struct {
 	TrustBundleSources   trustbundlesources.Bundle
 	RebootstrapMode      string
 	RebootstrapDelay     time.Duration
+	SVIDKeyType          keymanager.KeyType
 	WorkloadKeyType      workloadkey.KeyType
 	SyncInterval         time.Duration
 	SyncRetryBackoff     *SyncRetryBackoffConfig
@@ -133,7 +134,7 @@ func newManager(c *Config) *manager {
 	bundleCache := managerCache.NewBundleCache(c.TrustDomain, c.Bundle)
 
 	rotCfg := &svid.RotatorConfig{
-		SVIDKeyManager:   keymanager.ForSVID(c.Catalog.GetKeyManager()),
+		SVIDKeyManager:   keymanager.ForSVID(c.Catalog.GetKeyManager(), c.SVIDKeyType),
 		Log:              c.Log,
 		Metrics:          c.Metrics,
 		SVID:             c.SVID,

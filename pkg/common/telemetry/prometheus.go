@@ -6,7 +6,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,7 +73,8 @@ func newPrometheusRunner(c *MetricsConfig) (sinkRunner, error) {
 	}).Info("Starting prometheus exporter")
 
 	runner.server = &http.Server{
-		Addr:              fmt.Sprintf("%s:%d", runner.c.Host, runner.c.Port),
+		// The host may be an IPv6 address, with or without brackets.
+		Addr:              net.JoinHostPort(strings.Trim(runner.c.Host, "[]"), strconv.Itoa(runner.c.Port)),
 		Handler:           handler,
 		ReadHeaderTimeout: time.Second * 10,
 	}
