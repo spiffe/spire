@@ -1534,6 +1534,48 @@ func TestNewAgentConfig(t *testing.T) {
 			},
 		},
 		{
+			msg:                "sync_interval returns an error if negative",
+			expectError:        true,
+			requireErrorPrefix: "sync_interval (-5s) must be greater than 0",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncInterval = "-5s"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "sync_interval returns an error if zero",
+			expectError:        true,
+			requireErrorPrefix: "sync_interval (0s) must be greater than 0",
+			input: func(c *Config) {
+				c.Agent.Experimental.SyncInterval = "0s"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:                "rebootstrap_delay returns an error if negative",
+			expectError:        true,
+			requireErrorPrefix: "rebootstrap_delay (-1m0s) must not be negative",
+			input: func(c *Config) {
+				c.Agent.RebootstrapDelay = "-1m"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "rebootstrap_delay of zero is accepted",
+			input: func(c *Config) {
+				c.Agent.RebootstrapDelay = "0s"
+			},
+			test: func(t *testing.T, c *agent.Config) {
+				require.Equal(t, time.Duration(0), c.RebootstrapDelay)
+			},
+		},
+		{
 			msg: "x509_svid_cache_max_size is set",
 			input: func(c *Config) {
 				c.Agent.X509SVIDCacheMaxSize = 100

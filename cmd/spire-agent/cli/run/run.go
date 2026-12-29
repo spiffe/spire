@@ -753,6 +753,9 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 	if err != nil {
 		return nil, fmt.Errorf("error parsing rebootstrap delay duration: %w", err)
 	}
+	if delay < 0 {
+		return nil, fmt.Errorf("rebootstrap_delay (%s) must not be negative", delay)
+	}
 	ac.RebootstrapDelay = delay
 
 	if c.Agent.Experimental.SyncInterval != "" {
@@ -760,6 +763,9 @@ func newAgentConfig(c *Config, logOptions []log.Option, allowUnknownConfig, skip
 		ac.SyncInterval, err = time.ParseDuration(c.Agent.Experimental.SyncInterval)
 		if err != nil {
 			return nil, fmt.Errorf("could not parse synchronization interval: %w", err)
+		}
+		if ac.SyncInterval <= 0 {
+			return nil, fmt.Errorf("sync_interval (%s) must be greater than 0", ac.SyncInterval)
 		}
 	}
 
