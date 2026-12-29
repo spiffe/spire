@@ -981,7 +981,7 @@ func (p *Plugin) setInactive(ctx context.Context, cryptoKey *kmspb.CryptoKey) {
 		CryptoKey: cryptoKey,
 	})
 	if err != nil {
-		log.Error("Could not update CryptoKey as incactive", reasonTag, err)
+		log.Error("Could not update CryptoKey as inactive", reasonTag, err)
 	}
 
 	log.Debug("CryptoKey updated as inactive", cryptoKeyNameTag, cryptoKey.Name)
