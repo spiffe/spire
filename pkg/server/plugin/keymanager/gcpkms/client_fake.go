@@ -692,12 +692,14 @@ func (k *fakeKMSClient) ListCryptoKeyVersions(_ context.Context, req *kmspb.List
 	}
 
 	var cryptoKeyVersions []*kmspb.CryptoKeyVersion
-	fck, ok := k.store.fakeCryptoKeys[req.Parent]
+	fck, ok := k.store.fetchFakeCryptoKey(req.Parent)
 	if !ok {
 		return &fakeCryptoKeyVersionIterator{nextErr: errors.New("parent CryptoKey not found")}
 	}
 
-	for _, fckv := range fck.fakeCryptoKeyVersions {
+	// A copy taken under the CryptoKey's lock: the destroy task may add a
+	// version concurrently (it stores a new value, it never mutates one).
+	for _, fckv := range fck.fetchFakeCryptoKeyVersions() {
 		// We Have a simplified filtering logic in this fake implementation,
 		// where we only support filtering by enabled status.
 		if req.Filter != "" {
