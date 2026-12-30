@@ -2,18 +2,28 @@ package rotator
 
 import (
 	"context"
+	"crypto/x509/pkix"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/health"
 	"github.com/spiffe/spire/pkg/common/telemetry"
+	"github.com/spiffe/spire/pkg/server/ca"
 	"github.com/spiffe/spire/pkg/server/ca/manager"
+	"github.com/spiffe/spire/pkg/server/credtemplate"
+	"github.com/spiffe/spire/pkg/server/credvalidator"
+	"github.com/spiffe/spire/pkg/server/plugin/keymanager"
 	"github.com/spiffe/spire/proto/private/server/journal"
 	"github.com/spiffe/spire/test/clock"
+	"github.com/spiffe/spire/test/fakes/fakedatastore"
 	"github.com/spiffe/spire/test/fakes/fakehealthchecker"
+	"github.com/spiffe/spire/test/fakes/fakemetrics"
+	"github.com/spiffe/spire/test/fakes/fakeservercatalog"
+	"github.com/spiffe/spire/test/fakes/fakeserverkeymanager"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -462,13 +472,24 @@ func TestRotateX509CARenewalFloor(t *testing.T) {
 	require.Equal(t, 2, test.fakeCAManager.prepareX509CACount)
 	require.Equal(t, 0, test.fakeCAManager.rotateX509CACount)
 
-	test.clock.Add(15 * time.Second)
+	// Remaining lifetime is 29s, so next retry is scheduled after 14.5s (at t=45.5s).
+	test.clock.Add(14 * time.Second)
 	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
 	require.Equal(t, 2, test.fakeCAManager.prepareX509CACount)
 
-	test.clock.Add(16 * time.Second)
+	test.clock.Add(time.Second)
 	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
 	require.Equal(t, 3, test.fakeCAManager.prepareX509CACount)
+	require.Equal(t, 0, test.fakeCAManager.rotateX509CACount)
+
+	// Remaining lifetime is 14s, so half (7s) is clamped to rotateInterval (10s).
+	test.clock.Add(9 * time.Second)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Equal(t, 3, test.fakeCAManager.prepareX509CACount)
+
+	test.clock.Add(time.Second)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Equal(t, 4, test.fakeCAManager.prepareX509CACount)
 	require.Equal(t, 0, test.fakeCAManager.rotateX509CACount)
 }
 
@@ -488,6 +509,157 @@ func TestRotateX509CAActivatesExtendingRenewal(t *testing.T) {
 	require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
 	require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
 	require.Equal(t, now.Add(time.Hour), current.notAfter)
+}
+
+func TestRotateX509CANonExtendingDefersUntilActivationDeadline(t *testing.T) {
+	test := setupTest(t)
+	now := test.clock.Now()
+	current := test.fakeCAManager.currentX509CASlot
+	next := test.fakeCAManager.nextX509CASlot
+	current.activationTime = now.Add(3 * time.Hour)
+	current.notAfter = now.Add(6 * time.Hour)
+	next.hasValue = true
+	next.issuedAt = now.Add(-2 * time.Hour)
+	next.notAfter = now.Add(4 * time.Hour)
+	test.fakeCAManager.caActivationDelay = time.Hour
+	test.fakeCAManager.prepareX509CANotAfter = now.Add(10 * time.Hour)
+
+	// Even though ca_activation_delay has elapsed, the prepared CA does not extend
+	// currentX509CA, so we should not repeatedly re-prepare before the deadline.
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Zero(t, test.fakeCAManager.prepareX509CACount)
+	require.Zero(t, test.fakeCAManager.rotateX509CACount)
+
+	test.clock.Add(2 * time.Hour)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Zero(t, test.fakeCAManager.prepareX509CACount)
+	require.Zero(t, test.fakeCAManager.rotateX509CACount)
+
+	// Once the original activation deadline passes, fall back to re-preparing and rotating.
+	test.clock.Add(time.Hour + time.Second)
+	require.NoError(t, test.rotator.rotateX509CA(context.Background()))
+	require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
+	require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
+	require.Equal(t, now.Add(10*time.Hour), current.notAfter)
+}
+
+func TestRotateWithCAActivationDelay(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewMock(t)
+	log, _ := test.NewNullLogger()
+	metrics := fakemetrics.New()
+	healthChecker := fakehealthchecker.New()
+	td := spiffeid.RequireTrustDomainFromString("example.org")
+
+	cat := fakeservercatalog.New()
+	cat.SetDataStore(fakedatastore.New(t))
+	cat.SetKeyManager(fakeserverkeymanager.New(t))
+
+	credBuilder, err := credtemplate.NewBuilder(credtemplate.Config{
+		TrustDomain:   td,
+		X509CASubject: pkix.Name{CommonName: "SPIRE"},
+		Clock:         clk,
+		X509CATTL:     6 * time.Hour,
+	})
+	require.NoError(t, err)
+
+	credValidator, err := credvalidator.New(credvalidator.Config{
+		TrustDomain: td,
+		Clock:       clk,
+	})
+	require.NoError(t, err)
+
+	serverCA := ca.NewCA(ca.Config{
+		Log:           log,
+		Clock:         clk,
+		Metrics:       metrics,
+		TrustDomain:   td,
+		CredBuilder:   credBuilder,
+		CredValidator: credValidator,
+		HealthChecker: healthChecker,
+	})
+
+	caManager, err := manager.NewManager(ctx, manager.Config{
+		CA:                serverCA,
+		Catalog:           cat,
+		TrustDomain:       td,
+		X509CAKeyType:     keymanager.ECP256,
+		JWTKeyType:        keymanager.ECP256,
+		WITKeyType:        keymanager.ECP256,
+		CredBuilder:       credBuilder,
+		CredValidator:     credValidator,
+		Log:               log,
+		Metrics:           metrics,
+		Clock:             clk,
+		CAActivationDelay: time.Hour,
+	})
+	require.NoError(t, err)
+	defer caManager.Close()
+
+	rotator := NewRotator(Config{
+		Manager:       caManager,
+		Log:           log,
+		Clock:         clk,
+		HealthChecker: healthChecker,
+	})
+
+	// Initial startup prepares and activates authorities immediately.
+	require.NoError(t, rotator.Initialize(ctx))
+	initialX509ID := caManager.GetCurrentX509CASlot().AuthorityID()
+	initialJWTID := caManager.GetCurrentJWTKeySlot().AuthorityID()
+	initialWITID := caManager.GetCurrentWITKeySlot().AuthorityID()
+	require.NotEmpty(t, initialX509ID)
+	require.NotEmpty(t, initialJWTID)
+	require.NotEmpty(t, initialWITID)
+	require.True(t, caManager.GetNextX509CASlot().IsEmpty())
+	require.True(t, caManager.GetNextJWTKeySlot().IsEmpty())
+	require.True(t, caManager.GetNextWITKeySlot().IsEmpty())
+
+	// Advance past the preparation threshold (3h of a 6h TTL); the normal
+	// lifetime-based activation deadline is at 5h.
+	clk.Add(3*time.Hour + time.Second)
+	require.NoError(t, rotator.rotate(ctx))
+
+	preparedX509ID := caManager.GetNextX509CASlot().AuthorityID()
+	preparedJWTID := caManager.GetNextJWTKeySlot().AuthorityID()
+	preparedWITID := caManager.GetNextWITKeySlot().AuthorityID()
+	require.NotEmpty(t, preparedX509ID)
+	require.NotEmpty(t, preparedJWTID)
+	require.NotEmpty(t, preparedWITID)
+	require.Equal(t, initialX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, initialJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, initialWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+
+	// Advance to just before ca_activation_delay (1h); rotation must not trigger.
+	clk.Add(time.Hour - time.Second)
+	require.NoError(t, rotator.rotate(ctx))
+	require.Equal(t, initialX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, initialJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, initialWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+	require.False(t, caManager.GetNextX509CASlot().IsEmpty())
+	require.False(t, caManager.GetNextJWTKeySlot().IsEmpty())
+	require.False(t, caManager.GetNextWITKeySlot().IsEmpty())
+
+	// At the exact delay boundary, rotation still must not trigger.
+	clk.Add(time.Second)
+	require.NoError(t, rotator.rotate(ctx))
+	require.Equal(t, initialX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, initialJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, initialWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+
+	// Advance just past ca_activation_delay (still well before the 5h expiry
+	// deadline); rotation must trigger because of the delay.
+	clk.Add(time.Second)
+	require.False(t, caManager.GetCurrentX509CASlot().ShouldActivateNext(clk.Now()))
+	require.False(t, caManager.GetCurrentJWTKeySlot().ShouldActivateNext(clk.Now()))
+	require.False(t, caManager.GetCurrentWITKeySlot().ShouldActivateNext(clk.Now()))
+	require.NoError(t, rotator.rotate(ctx))
+	require.Equal(t, preparedX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, preparedJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, preparedWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+	require.True(t, caManager.GetNextX509CASlot().IsEmpty())
+	require.True(t, caManager.GetNextJWTKeySlot().IsEmpty())
+	require.True(t, caManager.GetNextWITKeySlot().IsEmpty())
 }
 
 func TestRunWITKeyRotation(t *testing.T) {
@@ -659,6 +831,7 @@ type fakeCAManager struct {
 	prepareX509CANotAfter time.Time
 	prepareX509CACount    int
 	rotateX509CACount     int
+	caActivationDelay     time.Duration
 
 	disableJWTSVIDs   bool
 	currentJWTKeySlot *fakeSlot
@@ -697,6 +870,11 @@ func (f *fakeCAManager) GetNextX509CASlot() manager.Slot {
 	return f.nextX509CASlot
 }
 
+func (f *fakeCAManager) ShouldActivateNextX509CA(now time.Time) bool {
+	return f.currentX509CASlot.ShouldActivateNext(now) ||
+		(f.caActivationDelay > 0 && !f.nextX509CASlot.IsEmpty() && now.After(f.nextX509CASlot.issuedAt.Add(f.caActivationDelay)))
+}
+
 func (f *fakeCAManager) PrepareX509CA(context.Context) error {
 	f.cleanX509CACh()
 	f.prepareX509CACount++
@@ -711,6 +889,7 @@ func (f *fakeCAManager) PrepareX509CA(context.Context) error {
 	}
 
 	slot.hasValue = true
+	slot.issuedAt = f.clk.Now()
 	slot.preparationTime = f.clk.Now().Add(time.Minute)
 	slot.activationTime = f.clk.Now().Add(2 * time.Minute)
 	if f.prepareX509CANotAfter.IsZero() {
@@ -755,6 +934,10 @@ func (f *fakeCAManager) GetNextJWTKeySlot() manager.Slot {
 	return f.nextJWTKeySlot
 }
 
+func (f *fakeCAManager) ShouldActivateNextJWTKey(now time.Time) bool {
+	return f.currentJWTKeySlot.ShouldActivateNext(now)
+}
+
 func (f *fakeCAManager) PrepareJWTKey(context.Context) error {
 	f.cleanJWTKeyCh()
 	if f.prepareJWTKeyErr != nil {
@@ -796,6 +979,10 @@ func (f *fakeCAManager) GetCurrentWITKeySlot() manager.Slot {
 
 func (f *fakeCAManager) GetNextWITKeySlot() manager.Slot {
 	return f.nextWITKeySlot
+}
+
+func (f *fakeCAManager) ShouldActivateNextWITKey(now time.Time) bool {
+	return f.currentWITKeySlot.ShouldActivateNext(now)
 }
 
 func (f *fakeCAManager) PrepareWITKey(context.Context) error {
@@ -926,6 +1113,7 @@ type fakeSlot struct {
 	keyID           string
 	preparationTime time.Time
 	activationTime  time.Time
+	issuedAt        time.Time
 	hasValue        bool
 	isActive        bool
 	status          journal.Status

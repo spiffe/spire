@@ -80,6 +80,7 @@ type serverConfig struct {
 	CAKeyType                    string               `hcl:"ca_key_type" yaml:"ca_key_type"`
 	CASubject                    *caSubjectConfig     `hcl:"ca_subject" yaml:"ca_subject"`
 	CATTL                        string               `hcl:"ca_ttl" yaml:"ca_ttl"`
+	CAActivationDelay            string               `hcl:"ca_activation_delay" yaml:"ca_activation_delay"`
 	DataDir                      string               `hcl:"data_dir" yaml:"data_dir"`
 	DefaultX509SVIDTTL           string               `hcl:"default_x509_svid_ttl" yaml:"default_x509_svid_ttl"`
 	DefaultJWTSVIDTTL            string               `hcl:"default_jwt_svid_ttl" yaml:"default_jwt_svid_ttl"`
@@ -640,6 +641,19 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 			return nil, fmt.Errorf("could not parse default CA ttl %q: %w", c.Server.CATTL, err)
 		}
 		sc.CATTL = ttl
+	}
+	if c.Server.CAActivationDelay != "" {
+		delay, err := time.ParseDuration(c.Server.CAActivationDelay)
+		if err != nil {
+			return nil, fmt.Errorf("could not parse ca_activation_delay %q: %w", c.Server.CAActivationDelay, err)
+		}
+		if delay < time.Hour {
+			return nil, errors.New("ca_activation_delay must be at least 1h")
+		}
+		if endpoint := sc.Federation.BundleEndpoint; endpoint != nil && delay <= endpoint.RefreshHint {
+			return nil, errors.New("ca_activation_delay must be greater than the bundle endpoint refresh_hint")
+		}
+		sc.CAActivationDelay = delay
 	}
 
 	sc.Experimental.AgentSpiffeIdAsSelector = c.Server.Experimental.AgentSpiffeIdAsSelector

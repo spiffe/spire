@@ -73,6 +73,7 @@ This may be useful for templating configuration files, for example across differ
 | `ca_key_type`                           | The key type used for the server CA (both X509 and JWT), &lt;rsa-2048&vert;rsa-4096&vert;ec-p256&vert;ec-p384&vert;ml-dsa-44&vert;ml-dsa-65&vert;ml-dsa-87&gt; See [ML-DSA keys](#ml-dsa-keys).                                                                                                                                                                                        | ec-p384 (the JWT key type can be overridden by `jwt_key_type`) |
 | `ca_subject`                            | The Subject that CA certificates should use (see below)                                                                                                                                                                                                                                                                                                                                |                                                                |
 | `ca_ttl`                                | The default CA/signing key TTL. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).                                                                                                                                                                                                                                                                                                   | 24h                                                            |
+| `ca_activation_delay`                   | Optional propagation delay before automatically activating a prepared CA or signing key. Must be at least 1h and greater than the bundle endpoint refresh_hint. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).                                                                                                                                                                   | Unset                                                          |
 | `data_dir`                              | A directory the server can use for its runtime                                                                                                                                                                                                                                                                                                                                         |                                                                |
 | `default_x509_svid_ttl`                 | The default X509-SVID TTL. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).                                                                                                                                                                                                                                                                                                        | 1h                                                             |
 | `default_jwt_svid_ttl`                  | The default JWT-SVID TTL. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).                                                                                                                                                                                                                                                                                                         | 5m                                                             |
@@ -173,6 +174,12 @@ SVID TTL <= min(authority lifetime / 6, 7 days)
 ```
 
 For a CA or signing key that receives the full configured `ca_ttl`, this means setting `ca_ttl` to at least six times the longest requested SVID TTL, and keeping that SVID TTL at or below seven days. Allow some margin for clock skew and rotation scheduling delays.
+
+Set `ca_activation_delay` to automatically activate a prepared replacement after a fixed propagation delay instead. It applies to X.509 CAs, JWT signing keys, and WIT signing keys. The delay must be at least one hour and, when a bundle endpoint is configured, strictly greater than its `refresh_hint` (five minutes by default). Choose a delay that allows trust bundles to propagate throughout your deployment, including nested servers and federated trust domains.
+
+Automatic activation becomes due at the earlier of the prepared replacement's issuance time plus `ca_activation_delay` and the normal lifetime-based activation deadline. The expiry deadline takes precedence, so the actual propagation time can be shorter than the configured delay, including the one-hour minimum. Initial startup and explicit manual activation are not delayed. When this setting is omitted, the existing lifetime-based schedule is unchanged. TTL compatibility warnings continue to use that conservative lifetime-based guarantee.
+
+Authorities prepared through the LocalAuthority API (including `spire-server localauthority ... prepare`) are also eligible for automatic activation after `ca_activation_delay`; preparing an authority does not reserve it for manual activation. Re-preparing replaces the pending authority and restarts its delay, subject to the same expiry deadline. Restarting the server does not restart the delay because issuance times are persisted in the authority journal.
 
 Consider all sources of requested SVID lifetimes:
 
@@ -813,6 +820,8 @@ Activates a prepared JWT authority for use, which will cause it to be used for a
 
 Prepares a new JWT authority for use by generating a new key and injecting it into the bundle.
 
+The prepared authority remains subject to automatic rotation, including `ca_activation_delay` when configured. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).
+
 | Command        | Action                                              | Default                            |
 |:---------------|:----------------------------------------------------|:-----------------------------------|
 | `-output`      | Desired output format (`pretty`, `json`)            | `pretty`                           |
@@ -860,6 +869,8 @@ Activates a prepared X.509 authority for use, which will cause it to be used for
 ### `spire-server localauthority x509 prepare`
 
 Prepares a new X.509 authority for use by generating a new key and injecting the resulting CA certificate into the bundle.
+
+The prepared authority remains subject to automatic rotation, including `ca_activation_delay` when configured. See [CA and SVID lifetimes](#ca-and-svid-lifetimes).
 
 | Command        | Action                                              | Default                            |
 |:---------------|:----------------------------------------------------|:-----------------------------------|

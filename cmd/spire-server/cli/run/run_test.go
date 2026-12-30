@@ -1578,6 +1578,25 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
+			msg: "ca_activation_delay is correctly parsed",
+			input: func(c *Config) {
+				c.Server.CAActivationDelay = "4h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, 4*time.Hour, c.CAActivationDelay)
+			},
+		},
+		{
+			msg:         "non-positive ca_activation_delay returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.CAActivationDelay = "0s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg:         "invalid ca_ttl returns an error",
 			expectError: true,
 			input: func(c *Config) {
@@ -1987,6 +2006,50 @@ func TestNewServerConfig(t *testing.T) {
 			}
 
 			testCase.test(t, sc)
+		})
+	}
+}
+
+func TestCAActivationDelayConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		delay       string
+		endpoint    bool
+		refreshHint string
+		want        time.Duration
+		wantErr     string
+	}{
+		{name: "unset"},
+		{name: "invalid duration", delay: "invalid", wantErr: "could not parse ca_activation_delay"},
+		{name: "negative", delay: "-1h", wantErr: "ca_activation_delay must be at least 1h"},
+		{name: "zero", delay: "0s", wantErr: "ca_activation_delay must be at least 1h"},
+		{name: "below minimum", delay: "59m59s", wantErr: "ca_activation_delay must be at least 1h"},
+		{name: "minimum without endpoint", delay: "1h", want: time.Hour},
+		{name: "minimum with default hint", delay: "1h", endpoint: true, want: time.Hour},
+		{name: "below hint", delay: "1h", endpoint: true, refreshHint: "2h", wantErr: "ca_activation_delay must be greater than the bundle endpoint refresh_hint"},
+		{name: "equal to hint", delay: "2h", endpoint: true, refreshHint: "2h", wantErr: "ca_activation_delay must be greater than the bundle endpoint refresh_hint"},
+		{name: "above hint", delay: "2h1s", endpoint: true, refreshHint: "2h", want: 2*time.Hour + time.Second},
+		{name: "unset with long hint", endpoint: true, refreshHint: "2h"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := defaultValidConfig()
+			require.NoError(t, hcl.Decode(c, `server { ca_activation_delay = "`+tt.delay+`" }`))
+			if tt.endpoint {
+				c.Server.Federation = &federationConfig{
+					BundleEndpoint: &bundleEndpointConfig{
+						Address:     "127.0.0.1",
+						Port:        8443,
+						RefreshHint: tt.refreshHint,
+					},
+				}
+			}
+			sc, err := NewServerConfig(c, nil, false)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, sc.CAActivationDelay)
 		})
 	}
 }

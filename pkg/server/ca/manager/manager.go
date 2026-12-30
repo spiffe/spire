@@ -91,6 +91,9 @@ type Config struct {
 	Log             logrus.FieldLogger
 	Metrics         telemetry.Metrics
 	Clock           clock.Clock
+	// CAActivationDelay applies to automatic rotation, including authorities
+	// prepared through the LocalAuthority API. Zero keeps the default schedule.
+	CAActivationDelay time.Duration
 }
 
 type Manager struct {
@@ -128,6 +131,9 @@ type Manager struct {
 func NewManager(ctx context.Context, c Config) (*Manager, error) {
 	if c.Clock == nil {
 		c.Clock = clock.New()
+	}
+	if c.CAActivationDelay != 0 && c.CAActivationDelay < time.Hour {
+		return nil, errors.New("CA activation delay must be at least 1h")
 	}
 
 	m := &Manager{
@@ -223,6 +229,57 @@ func (m *Manager) Close() {
 	if m.upstreamClient != nil {
 		_ = m.upstreamClient.Close()
 	}
+}
+
+// ShouldActivateNextX509CA evaluates the deadline and the currently prepared CA.
+func (m *Manager) ShouldActivateNextX509CA(now time.Time) bool {
+	m.x509CAMutex.RLock()
+	defer m.x509CAMutex.RUnlock()
+
+	if m.currentX509CA.ShouldActivateNext(now) {
+		return true
+	}
+	if m.c.CAActivationDelay <= 0 {
+		return false
+	}
+	if m.nextX509CA.IsEmpty() {
+		return false
+	}
+	return now.After(m.nextX509CA.issuedAt.Add(m.c.CAActivationDelay))
+}
+
+// ShouldActivateNextJWTKey evaluates the deadline and the currently prepared key.
+func (m *Manager) ShouldActivateNextJWTKey(now time.Time) bool {
+	m.jwtKeyMutex.RLock()
+	defer m.jwtKeyMutex.RUnlock()
+
+	if m.currentJWTKey.ShouldActivateNext(now) {
+		return true
+	}
+	if m.c.CAActivationDelay <= 0 {
+		return false
+	}
+	if m.nextJWTKey.IsEmpty() {
+		return false
+	}
+	return now.After(m.nextJWTKey.issuedAt.Add(m.c.CAActivationDelay))
+}
+
+// ShouldActivateNextWITKey evaluates the deadline and the currently prepared key.
+func (m *Manager) ShouldActivateNextWITKey(now time.Time) bool {
+	m.witKeyMutex.RLock()
+	defer m.witKeyMutex.RUnlock()
+
+	if m.currentWITKey.ShouldActivateNext(now) {
+		return true
+	}
+	if m.c.CAActivationDelay <= 0 {
+		return false
+	}
+	if m.nextWITKey.IsEmpty() {
+		return false
+	}
+	return now.After(m.nextWITKey.issuedAt.Add(m.c.CAActivationDelay))
 }
 
 func (m *Manager) NotifyTaintedX509Authority(ctx context.Context, authorityID string) error {

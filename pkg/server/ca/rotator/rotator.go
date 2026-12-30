@@ -26,6 +26,7 @@ type CAManager interface {
 
 	GetCurrentX509CASlot() manager.Slot
 	GetNextX509CASlot() manager.Slot
+	ShouldActivateNextX509CA(now time.Time) bool
 
 	PrepareX509CA(ctx context.Context) error
 	ActivateX509CA(ctx context.Context)
@@ -33,6 +34,7 @@ type CAManager interface {
 
 	GetCurrentJWTKeySlot() manager.Slot
 	GetNextJWTKeySlot() manager.Slot
+	ShouldActivateNextJWTKey(now time.Time) bool
 
 	PrepareJWTKey(ctx context.Context) error
 	ActivateJWTKey(ctx context.Context)
@@ -40,6 +42,7 @@ type CAManager interface {
 
 	GetCurrentWITKeySlot() manager.Slot
 	GetNextWITKeySlot() manager.Slot
+	ShouldActivateNextWITKey(now time.Time) bool
 
 	PrepareWITKey(ctx context.Context) error
 	ActivateWITKey(ctx context.Context)
@@ -59,10 +62,9 @@ type Config struct {
 }
 
 type Rotator struct {
-	c                       Config
-	x509CARenewalFor        time.Time
-	x509CARenewalRetryDelay time.Duration
-	x509CARenewalRetryAt    time.Time
+	c                    Config
+	x509CARenewalFor     time.Time
+	x509CARenewalRetryAt time.Time
 
 	// For keeping track of number of failed rotations since the last fully
 	// successful rotation cycle.
@@ -188,7 +190,7 @@ func (r *Rotator) rotateJWTKey(ctx context.Context) error {
 		}
 	}
 
-	if currentJWTKey.ShouldActivateNext(now) {
+	if r.c.Manager.ShouldActivateNextJWTKey(now) {
 		r.c.Manager.RotateJWTKey(ctx)
 	}
 
@@ -215,7 +217,7 @@ func (r *Rotator) rotateWITKey(ctx context.Context) error {
 		}
 	}
 
-	if currentWITKey.ShouldActivateNext(now) {
+	if r.c.Manager.ShouldActivateNextWITKey(now) {
 		r.c.Manager.RotateWITKey(ctx)
 	}
 
@@ -235,7 +237,6 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 	}
 	if !r.x509CARenewalFor.Equal(currentX509CA.NotAfter()) {
 		r.x509CARenewalFor = currentX509CA.NotAfter()
-		r.x509CARenewalRetryDelay = 0
 		r.x509CARenewalRetryAt = time.Time{}
 	}
 
@@ -247,13 +248,16 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 		}
 	}
 
-	if currentX509CA.ShouldActivateNext(now) {
+	if r.c.Manager.ShouldActivateNextX509CA(now) {
 		nextX509CA := r.c.Manager.GetNextX509CASlot()
 		if nextX509CA.NotAfter().After(currentX509CA.NotAfter()) {
 			r.x509CARenewalFor = nextX509CA.NotAfter()
-			r.x509CARenewalRetryDelay = 0
 			r.x509CARenewalRetryAt = time.Time{}
 			return r.c.Manager.RotateX509CA(ctx)
+		}
+
+		if !currentX509CA.ShouldActivateNext(now) {
+			return nil
 		}
 
 		if now.Before(r.x509CARenewalRetryAt) {
@@ -266,15 +270,11 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 		nextX509CA = r.c.Manager.GetNextX509CASlot()
 		if nextX509CA.NotAfter().After(currentX509CA.NotAfter()) {
 			r.x509CARenewalFor = nextX509CA.NotAfter()
-			r.x509CARenewalRetryDelay = 0
 			r.x509CARenewalRetryAt = time.Time{}
 			return r.c.Manager.RotateX509CA(ctx)
 		}
 
-		if r.x509CARenewalRetryDelay == 0 {
-			r.x509CARenewalRetryDelay = x509CARenewalRetryDelay(now, currentX509CA.NotAfter())
-		}
-		r.x509CARenewalRetryAt = now.Add(r.x509CARenewalRetryDelay)
+		r.x509CARenewalRetryAt = now.Add(x509CARenewalRetryDelay(now, currentX509CA.NotAfter()))
 	}
 
 	return nil
