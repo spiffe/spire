@@ -33,9 +33,6 @@ A sample configuration:
 
             # Optional: when true, require the connecting peer IP to match a DNS address for the attested hostname
             # verify_client_ip = true
-
-            # Change the agent's SPIFFE ID format
-            # agent_path_template = "/spire/agent/http_challenge/{{ .Hostname }}"
         }
     }
 ```
