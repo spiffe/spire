@@ -14,8 +14,14 @@ required:
 - `devid_ca_path`: the CA certificate(s) that signed the agents' DevID (LDevID)
   certificates. These are the same CA certificates used during the out-of-band
   node provisioning process.
-- `endorsement_ca_path`: the TPM manufacturer CA certificate(s) that signed the
-  endorsement certificates.
+- `endorsement_ca_path`: the CA certificate(s) that signed the endorsement
+  certificates presented by the agents. These are normally the TPM manufacturer
+  CA certificates. For TPMs that cannot present a manufacturer certificate the
+  server can verify, such as some virtual TPMs, the agent can be configured to
+  present a certificate issued by a CA of your own, which must then be part of
+  this bundle. See
+  [Endorsement certificate from a file](plugin_agent_nodeattestor_tpm_devid.md#endorsement-certificate-from-a-file)
+  for what that implies.
 
 See the [TPM Deployment Walkthrough](tpm_deployment_walkthrough.md) for an
 end-to-end overview including how nodes are provisioned.
@@ -32,7 +38,12 @@ a trusted set of CAs.
 2. A proof-of-residency challenge: This is required to prove that the DevID
 key pair was generated and resides in a TPM. Additionally, the server verifies
 that the TPM is authentic by verifying that the endorsement certificate is
-rooted to a trusted set of manufacturer CAs.
+rooted to the trusted set of CAs in `endorsement_ca_path`, normally the TPM
+manufacturer CAs.
+
+Every CA in `endorsement_ca_path` is trusted to vouch for the endorsement key of
+any agent, so the proof of residency is only as strong as the least strict CA in
+that bundle.
 
 The SPIFFE ID produced by the plugin is based on the certificate fingerprint,
 where the fingerprint is defined as the SHA1 hash of the ASN.1 DER encoding of
@@ -47,7 +58,7 @@ spiffe://<trust_domain>/spire/agent/tpm_devid/<fingerprint>
 | Configuration           | Description                                                                                                                                                                                       | Default |
 |-------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|
 | `devid_ca_path`         | The path to the trusted CA certificate(s) on disk to use for DevID validation. The file must contain one or more PEM blocks forming the set of trusted root CA's for chain-of-trust verification. |         |
-| `endorsement_ca_path`   | The path to the trusted manufacturer CA certificate(s) on disk. The file must contain one or more PEM blocks forming the set of trusted manufacturer CA's for chain-of-trust verification.        |         |
+| `endorsement_ca_path`   | The path to the trusted endorsement CA certificate(s) on disk. The file must contain one or more PEM blocks forming the set of trusted endorsement CA's for chain-of-trust verification.          |         |
 
 A sample configuration:
 

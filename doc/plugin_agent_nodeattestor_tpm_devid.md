@@ -54,6 +54,7 @@ spiffe://<trust_domain>/spire/agent/tpm_devid/<fingerprint>
 | `endorsement_hierarchy_password` | TPM endorsement hierarchy password.                                                  |   ""                                                      |
 | `owner_hierarchy_password`       | TPM owner hierarchy password.                                                        |   ""                                                      |
 | `devid_password`                 | DevID keys password (must be the same than the one used in the provisioning process) |   ""                                                      |
+| `endorsement_cert_path`          | The path to an endorsement certificate in PEM format, sent instead of the TPM's own. | If unset, the certificate is read from the TPM            |
 
 A sample configuration:
 
@@ -66,6 +67,77 @@ A sample configuration:
         }
     }
 ```
+
+## Endorsement certificate from a file
+
+The server verifies the endorsement certificate against its `endorsement_ca_path`
+bundle and checks that it was issued for the TPM's endorsement key. By default the
+agent reads that certificate from the TPM's RSA EK certificate NV index
+(`0x01c00002`), where the TPM manufacturer stores it.
+
+Some TPMs cannot provide a certificate there that the server can verify:
+
++ Some virtual TPMs populate the index with a certificate whose issuer is not
+available to the server. Hyper-V Generation 2 virtual machines, for example, carry
+a certificate from a per-host CA that cannot be exported, in a platform-created
+index the guest cannot replace.
++ Some TPMs, such as certain firmware TPMs, have no endorsement certificate.
+
+For those TPMs, issue a certificate for the TPM's endorsement key from a CA of
+your own, add that CA to the server's `endorsement_ca_path`, and set
+`endorsement_cert_path` so the agent sends that certificate instead of reading
+the NV index:
+
+```hcl
+    NodeAttestor "tpm_devid" {
+        plugin_data {
+            devid_cert_path = "/opt/spire/conf/agent/devid.crt.pem"
+            devid_priv_path = "/opt/spire/conf/agent/devid.priv.blob"
+            devid_pub_path = "/opt/spire/conf/agent/devid.pub.blob"
+            endorsement_cert_path = "/opt/spire/conf/agent/ek.crt.pem"
+        }
+    }
+```
+
+The file must hold a single PEM encoded certificate for the RSA endorsement key
+that the agent regenerates from the default TCG template. Before sending it, the
+agent checks that the certificate's public key matches that key, so a certificate
+for another TPM is reported locally. The
+[TPM Deployment Walkthrough](tpm_deployment_walkthrough.md#nodes-without-a-verifiable-endorsement-certificate)
+shows how to issue it.
+
+### What the proof of residency means with an issued certificate
+
+The server runs the same checks wherever the certificate comes from: it must
+chain to `endorsement_ca_path`, it must be for the endorsement key, and the agent
+must solve the credential activation challenge for that key. What changes is who
+vouches for the endorsement key:
+
++ A manufacturer's certificate states that the endorsement key belongs to a TPM
+that the manufacturer made.
++ A certificate that you issue states that the endorsement key belongs to a TPM
+that you enrolled. The proof of residency then shows that the DevID key resides
+in that enrolled TPM. It does not show that the TPM comes from a trusted vendor,
+and it is only as strong as the way the endorsement public key was obtained when
+the certificate was issued.
+
+Keep the following in mind when using this option:
+
++ Read the endorsement public key while provisioning the node, over the same
+trusted channel used to provision the DevID. A certificate issued for a key that
+was read from a node that was already compromised is worthless.
++ Issue these certificates from a dedicated CA. Every CA in the server's
+`endorsement_ca_path` is trusted for every agent that attests with `tpm_devid`,
+including agents with a hardware TPM. Do not reuse the DevID CA: the proof of
+possession and the proof of residency would then depend on the same CA.
++ The endorsement key and the DevID key of a virtual TPM are part of the virtual
+machine's TPM state, which the virtualization host protects. Whoever controls the
+host, or can copy the virtual machine together with that state, controls the TPM,
+and a copy of the virtual machine has the same identity.
++ The selectors produced by the server come from the DevID certificate only, and
+do not tell which CA issued the endorsement certificate. To tell these nodes apart
+in registration entries, issue their DevID certificates from a distinct CA or with
+a distinguishing subject attribute.
 
 ## Compatibility considerations
 
