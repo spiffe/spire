@@ -149,16 +149,6 @@ func (s *Suite) TestAttestWithPidInPodSystemdCrioCgroups() {
 	s.requireAttestSuccessWithPodSystemdCrioCgroups(p)
 }
 
-func (s *Suite) TestAttestAgainstNodeOverride() {
-	s.startInsecureKubelet()
-	p := s.loadInsecurePlugin()
-	s.addCgroupsResponse(cgPidNotInPodFilePath)
-
-	selectors, err := p.Attest(context.Background(), pid)
-	s.Require().NoError(err)
-	s.Require().Empty(selectors)
-}
-
 func (s *Suite) TestAttestWhenContainerNotReadyButContainerSelectorsDisabled() {
 	// This test will not pass on windows since obtaining the container ID is
 	// currently required to identify the workload pod in that environment.

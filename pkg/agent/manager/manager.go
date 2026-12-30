@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -167,6 +168,10 @@ type manager struct {
 	// Saves last success sync
 	lastSync time.Time
 
+	// Time of the first failed synchronization of the current streak, zero
+	// when the last synchronization succeeded. Only used by the synchronizer.
+	firstSyncFailure time.Time
+
 	// Cache for 'storable' SVIDs
 	svidStoreCache *storecache.Cache
 
@@ -231,11 +236,11 @@ func (m *manager) Initialize(ctx context.Context) error {
 		}
 	}
 	if nodeutil.ShouldAgentReattest(err) {
-		m.c.Log.WithError(err).Error("Agent needs to re-attest: removing SVID and shutting down")
+		m.alertLog(telemetry.ReattestationRequiredAlertCondition).WithError(err).Error("Agent needs to re-attest: removing SVID and shutting down")
 		m.deleteSVID()
 	}
 	if nodeutil.ShouldAgentShutdown(err) {
-		m.c.Log.WithError(err).Error("Agent is banned: removing SVID and shutting down")
+		m.alertLog(telemetry.AgentBannedAlertCondition).WithError(err).Error("Agent is banned: removing SVID and shutting down")
 		m.deleteSVID()
 	}
 	return err
@@ -265,12 +270,12 @@ func (m *manager) Run(ctx context.Context) error {
 			m.c.Log.WithError(err).Warn("Agent needs to re-attest; will attempt to re-attest")
 			reattestError := m.svid.Reattest(ctx)
 			if reattestError != nil {
-				m.c.Log.WithError(reattestError).Error("Agent failed re-attestation; removing SVID and shutting down")
+				m.alertLog(telemetry.ReattestationFailedAlertCondition).WithError(reattestError).Error("Agent failed re-attestation; removing SVID and shutting down")
 				m.deleteSVID()
 				return err
 			}
 		case nodeutil.ShouldAgentShutdown(err):
-			m.c.Log.WithError(err).Warn("Agent is banned: removing SVID and shutting down")
+			m.alertLog(telemetry.AgentBannedAlertCondition).WithError(err).Warn("Agent is banned: removing SVID and shutting down")
 			m.deleteSVID()
 			return err
 		default:
@@ -366,6 +371,15 @@ func (m *manager) FetchJWTSVID(ctx context.Context, entry *common.RegistrationEn
 	isCacheHit := ok && !rotationutil.JWTSVIDExpired(cachedSVID, now)
 
 	newSVID, svidSPIFFEID, err := m.client.NewJWTSVID(ctx, entry.EntryId, audience, isCacheHit)
+	// The server that issued the SVID may have a different view of the
+	// registration entry than the server the entry was synced from (e.g. when
+	// an entry update has not propagated to all servers yet). In that case the
+	// server can sign a JWT-SVID for a SPIFFE ID other than the one the
+	// workload is authorized for, so validate it before returning or caching
+	// it. See the equivalent X.509-SVID validation in fetchX509SVIDs.
+	if err == nil {
+		err = validateJWTSVIDForEntry(svidSPIFFEID, spiffeID)
+	}
 	switch {
 	case err == nil:
 	case cachedSVID == nil:
@@ -378,9 +392,18 @@ func (m *manager) FetchJWTSVID(ctx context.Context, entry *common.RegistrationEn
 	}
 
 	if !bypassCache {
-		m.jwtCache.SetJWTSVID(svidSPIFFEID, audience, newSVID)
+		m.jwtCache.SetJWTSVID(spiffeID, audience, newSVID)
 	}
 	return newSVID, nil
+}
+
+// validateJWTSVIDForEntry ensures that a JWT-SVID returned by the server was
+// issued for the expected SPIFFE ID, as reported in the NewJWTSVID response.
+func validateJWTSVIDForEntry(reportedID, expectedID spiffeid.ID) error {
+	if reportedID.String() != expectedID.String() {
+		return fmt.Errorf("JWT-SVID issued for unexpected SPIFFE ID %q; expected %q", reportedID, expectedID)
+	}
+	return nil
 }
 
 func (m *manager) runSynchronizer(ctx context.Context) error {
@@ -413,7 +436,7 @@ func (m *manager) runSynchronizer(ctx context.Context) error {
 			if seconds < m.c.RebootstrapDelay {
 				m.c.Log.WithField("time_left", m.c.RebootstrapDelay-seconds).Info("Trust Bundle and Server don't agree, ignoring for now")
 			} else {
-				m.c.Log.Warn("Trust Bundle and Server don't agree, rebootstrapping")
+				m.alertLog(telemetry.RebootstrapAlertCondition).Warn("Trust Bundle and Server don't agree, rebootstrapping")
 				err = m.c.TrustBundleSources.SetForceRebootstrap()
 				if err != nil {
 					return err
@@ -430,10 +453,11 @@ func (m *manager) runSynchronizer(ctx context.Context) error {
 			m.c.Log.WithError(err).Error("Synchronize failed")
 			return err
 		case err != nil:
-			m.c.Log.WithError(err).Error("Synchronize failed")
+			m.syncFailureLog().WithError(err).Error("Synchronize failed")
 			// Increase sync interval and wait for next synchronization
 			syncInterval = m.synchronizeBackoff.NextBackOff()
 		default:
+			m.firstSyncFailure = time.Time{}
 			m.synchronizeBackoff.Reset()
 			syncInterval = m.synchronizeBackoff.NextBackOff()
 
@@ -556,4 +580,37 @@ func (m *manager) deleteSVID() {
 	if err := m.storage.DeleteSVID(); err != nil {
 		m.c.Log.WithError(err).Error("Failed to remove SVID")
 	}
+}
+
+// alertLog returns a logger that marks the record as an agent identity alert
+// for the given condition.
+func (m *manager) alertLog(condition string) logrus.FieldLogger {
+	return m.c.Log.WithFields(logrus.Fields{
+		telemetry.Alert:          true,
+		telemetry.AlertType:      telemetry.AgentIdentityAlertType,
+		telemetry.AlertCondition: condition,
+	})
+}
+
+// syncFailureLog returns the logger for a failed synchronization. Once
+// synchronizations have been failing for the maximum sync retry interval,
+// counted from the first failure of the current streak, the failure is marked
+// as an alert, so that a single failed sync during a server restart or network
+// blip stays a plain error.
+func (m *manager) syncFailureLog() logrus.FieldLogger {
+	now := m.clk.Now()
+	if m.firstSyncFailure.IsZero() {
+		m.firstSyncFailure = now
+	}
+	if now.Sub(m.firstSyncFailure) < EffectiveSyncRetryMaxInterval(m.c.SyncInterval, m.c.SyncRetryBackoff) {
+		return m.c.Log
+	}
+	fields := logrus.Fields{
+		telemetry.Alert:     true,
+		telemetry.AlertType: telemetry.SynchronizeAlertType,
+	}
+	if lastSync := m.GetLastSync(); !lastSync.IsZero() {
+		fields[telemetry.LastSync] = lastSync.UTC().Format(time.RFC3339)
+	}
+	return m.c.Log.WithFields(fields)
 }

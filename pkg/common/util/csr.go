@@ -25,7 +25,6 @@ func MakeCSRWithoutURISAN(privateKey any) ([]byte, error) {
 			Country:      []string{"US"},
 			Organization: []string{"SPIRE"},
 		},
-		SignatureAlgorithm: x509.ECDSAWithSHA256,
 	})
 }
 

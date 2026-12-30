@@ -167,7 +167,7 @@ func TestWindowsTracker(t *testing.T) {
 			tracker.sc = testCase.sc
 
 			// Exercise NewWatcher
-			w, err := tracker.NewWatcher(CallerInfo{PID: testCase.pid})
+			w, err := tracker.NewWatcher(nil, CallerInfo{PID: testCase.pid})
 			if testCase.expectNewWatcherErr != "" {
 				require.Nil(t, w)
 				require.EqualError(t, err, testCase.expectNewWatcherErr)

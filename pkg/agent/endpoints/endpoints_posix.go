@@ -14,8 +14,10 @@ func (e *Endpoints) createUDSListener() (net.Listener, error) {
 	// Remove uds if already exists
 	os.Remove(e.addr.String())
 
+	trackerConfig := peertracker.Config{AllowPIDFDUIDGIDMismatch: e.allowPIDFDUIDGIDMismatch}
 	unixListener := &peertracker.ListenerFactory{
-		Log: e.log,
+		Log:        e.log,
+		NewTracker: trackerConfig.NewTracker,
 	}
 
 	unixAddr, ok := e.addr.(*net.UnixAddr)

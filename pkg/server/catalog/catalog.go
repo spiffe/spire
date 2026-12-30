@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"time"
 
 	"github.com/andres-erbsen/clock"
 	"github.com/sirupsen/logrus"
@@ -24,6 +25,7 @@ import (
 	"github.com/spiffe/spire/pkg/server/cache/dscache"
 	"github.com/spiffe/spire/pkg/server/datastore"
 	ds_sql "github.com/spiffe/spire/pkg/server/datastore/sqlstore"
+	ds_sql_v2 "github.com/spiffe/spire/pkg/server/datastore/sqlstorev2"
 	"github.com/spiffe/spire/pkg/server/hostservice/agentstore"
 	"github.com/spiffe/spire/pkg/server/hostservice/identityprovider"
 	"github.com/spiffe/spire/pkg/server/plugin/bundlepublisher"
@@ -45,7 +47,12 @@ const (
 	upstreamAuthorityType  = "UpstreamAuthority"
 )
 
+// Default amount of time events live before they are pruned
+const defaultPruneEventsOlderThan = 12 * time.Hour
+
 var ReconfigureTask = catalog.ReconfigureTask
+
+var errDataStorePluggability = fmt.Errorf("pluggability for the DataStore is deprecated; only the built-in %q and %q plugins are supported", ds_sql.PluginName, ds_sql_v2.PluginName)
 
 type Catalog interface {
 	GetBundlePublishers() []bundlepublisher.BundlePublisher
@@ -68,6 +75,12 @@ type Config struct {
 	IdentityProvider *identityprovider.IdentityProvider
 	AgentStore       *agentstore.AgentStore
 	HealthChecker    health.Checker
+
+	// PruneEventsOlderThan controls how long events can live before they are pruned
+	PruneEventsOlderThan time.Duration
+
+	// EventTimeout controls how long to wait for an event before giving up
+	EventTimeout time.Duration
 }
 
 type datastoreRepository struct{ datastore.Repository }
@@ -86,16 +99,26 @@ type Repository struct {
 	catalog  *catalog.Catalog
 }
 
+// sqlDataStorePlugin is a built-in SQL datastore: "sql" or "sql_v2".
+type sqlDataStorePlugin interface {
+	datastore.DataStore
+	io.Closer
+	ConfigureFormat(ctx context.Context, configuration string, format catalog.ConfigFormat) error
+	Validate(ctx context.Context, coreConfig catalog.CoreConfig, configuration string, format catalog.ConfigFormat) (*configv1.ValidateResponse, error)
+	SetPruneEventsOlderThan(olderThan time.Duration)
+	SetEventTimeout(eventTimeout time.Duration)
+}
+
 type dsConfigurer struct {
-	ds *ds_sql.Plugin
+	ds sqlDataStorePlugin
 }
 
-func (c *dsConfigurer) Configure(ctx context.Context, _ catalog.CoreConfig, configuration string) error {
-	return c.ds.Configure(ctx, configuration)
+func (c *dsConfigurer) Configure(ctx context.Context, _ catalog.CoreConfig, configuration string, format catalog.ConfigFormat) error {
+	return c.ds.ConfigureFormat(ctx, configuration, format)
 }
 
-func (c *dsConfigurer) Validate(ctx context.Context, coreConfig catalog.CoreConfig, configuration string) (*configv1.ValidateResponse, error) {
-	return c.ds.Validate(ctx, coreConfig, configuration)
+func (c *dsConfigurer) Validate(ctx context.Context, coreConfig catalog.CoreConfig, configuration string, format catalog.ConfigFormat) (*configv1.ValidateResponse, error) {
+	return c.ds.Validate(ctx, coreConfig, configuration, format)
 }
 
 func (repo *Repository) Plugins() map[string]catalog.PluginRepo {
@@ -194,9 +217,9 @@ func Load(ctx context.Context, config Config) (_ *Repository, err error) {
 	return repo, nil
 }
 
-func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string][]string, err error) {
+func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string][]string, valid bool, err error) {
 	if c, ok := config.PluginConfigs.Find(nodeAttestorType, jointoken.PluginName); ok && c.IsEnabled() && c.IsExternal() {
-		return nil, errors.New("the built-in join_token node attestor cannot be overridden by an external plugin")
+		return nil, false, errors.New("the built-in join_token node attestor cannot be overridden by an external plugin")
 	}
 
 	repo := &Repository{
@@ -212,28 +235,17 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 
 	pluginNotes = make(map[string][]string)
 	dataStoreConfigs, pluginConfigs := config.PluginConfigs.FilterByType(dataStoreType)
-	datastorePluginId := fmt.Sprintf("%s \"%s\"", dataStoreType, "sql")
-	if len(dataStoreConfigs) == 0 {
-		pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], "'datastore' must be configured")
-	} else {
-		dsConfigString, err := catalog.GetPluginConfigString(dataStoreConfigs[0])
-		if err != nil {
-			return nil, fmt.Errorf("failed to get DataStore configuration: %w", err)
-		}
-
-		ds := ds_sql.New(config.Log)
-		resp, err := ds.Validate(ctx, coreConfig, dsConfigString)
-		if err != nil {
-			pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], err.Error())
-		}
-		if resp != nil && len(resp.Notes) != 0 {
-			pluginNotes[datastorePluginId] = append(pluginNotes[datastorePluginId], resp.Notes...)
-		}
-
-		repo.dsCloser = ds
+	dsName := ds_sql.PluginName
+	if len(dataStoreConfigs) != 0 {
+		dsName = dataStoreConfigs[0].Name
+	}
+	datastorePluginId := fmt.Sprintf("%s \"%s\"", dataStoreType, dsName)
+	dsNotes, dsValid := validateDataStore(ctx, config, coreConfig, dataStoreConfigs, repo)
+	if len(dsNotes) != 0 {
+		pluginNotes[datastorePluginId] = dsNotes
 	}
 
-	validateResp, err := catalog.ValidatePluginConfigs(ctx, catalog.Config{
+	validateResp, pluginsValid, err := catalog.ValidatePluginConfigs(ctx, catalog.Config{
 		Log:           config.Log,
 		CoreConfig:    coreConfig,
 		PluginConfigs: pluginConfigs,
@@ -248,10 +260,46 @@ func ValidateConfig(ctx context.Context, config Config) (pluginNotes map[string]
 		maps.Copy(pluginNotes, validateResp)
 	}
 
-	return pluginNotes, err
+	return pluginNotes, dsValid && pluginsValid, err
 }
 
-func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, datastoreConfigs catalog.PluginConfigs) (*ds_sql.Plugin, error) {
+// validateDataStore returns the notes for the DataStore configuration and
+// whether the configuration is valid. Notes can be informational, so they do
+// not by themselves make the configuration invalid.
+func validateDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, dataStoreConfigs catalog.PluginConfigs, repo *Repository) ([]string, bool) {
+	switch {
+	case len(dataStoreConfigs) == 0:
+		return []string{"'datastore' must be configured"}, false
+	case len(dataStoreConfigs) > 1:
+		return []string{"only one DataStore plugin is allowed"}, false
+	}
+	dsConfig := dataStoreConfigs[0]
+	if dsConfig.IsExternal() {
+		return []string{errDataStorePluggability.Error()}, false
+	}
+	ds, err := newSQLDataStore(dsConfig.Name, config.Log)
+	if err != nil {
+		return []string{err.Error()}, false
+	}
+	repo.dsCloser = ds
+
+	dsConfigString, dsConfigFormat, err := catalog.GetPluginConfigString(dsConfig)
+	if err != nil {
+		return []string{fmt.Sprintf("failed to read plugin configuration: %s", err)}, false
+	}
+	resp, err := ds.Validate(ctx, coreConfig, dsConfigString, dsConfigFormat)
+	switch {
+	case resp != nil && len(resp.Notes) != 0:
+		return resp.Notes, err == nil && resp.Valid
+	case err != nil:
+		return []string{err.Error()}, false
+	case resp != nil:
+		return nil, resp.Valid
+	}
+	return nil, true
+}
+
+func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.CoreConfig, datastoreConfigs catalog.PluginConfigs) (sqlDataStorePlugin, error) {
 	switch {
 	case len(datastoreConfigs) == 0:
 		return nil, errors.New("expecting a DataStore plugin")
@@ -261,18 +309,29 @@ func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.Cor
 
 	sqlConfig := datastoreConfigs[0]
 
-	if sqlConfig.Name != ds_sql.PluginName {
-		return nil, fmt.Errorf("pluggability for the DataStore is deprecated; only the built-in %q plugin is supported", ds_sql.PluginName)
-	}
 	if sqlConfig.IsExternal() {
-		return nil, fmt.Errorf("pluggability for the DataStore is deprecated; only the built-in %q plugin is supported", ds_sql.PluginName)
+		return nil, errDataStorePluggability
 	}
 	if sqlConfig.DataSource == nil {
-		sqlConfig.DataSource = catalog.FixedData("")
+		sqlConfig.DataSource = catalog.FixedData{Data: "", Format: catalog.ConfigFormatHCL}
 	}
 
 	dsLog := config.Log.WithField(telemetry.SubsystemName, sqlConfig.Name)
-	ds := ds_sql.New(dsLog)
+	ds, err := newSQLDataStore(sqlConfig.Name, dsLog)
+	if err != nil {
+		return nil, err
+	}
+	if sqlConfig.Name == ds_sql_v2.PluginName {
+		config.Log.Warn(`DataStore "sql_v2" is experimental. Please see doc/upgrading.md for upgrade and compatibility considerations for experimental features.`)
+	}
+	pruneEventsOlderThan := config.PruneEventsOlderThan
+	if pruneEventsOlderThan == 0 {
+		pruneEventsOlderThan = defaultPruneEventsOlderThan
+	}
+	ds.SetPruneEventsOlderThan(pruneEventsOlderThan)
+	if config.EventTimeout != 0 {
+		ds.SetEventTimeout(config.EventTimeout)
+	}
 	dsConf := &dsConfigurer{ds: ds}
 	if _, err := catalog.ConfigurePlugin(ctx, coreConfig, dsConf, sqlConfig.DataSource, ""); err != nil {
 		return nil, err
@@ -284,4 +343,15 @@ func loadSQLDataStore(ctx context.Context, config Config, coreConfig catalog.Cor
 
 	config.Log.WithField(telemetry.Reconfigurable, false).Info("Configured DataStore")
 	return ds, nil
+}
+
+func newSQLDataStore(name string, log logrus.FieldLogger) (sqlDataStorePlugin, error) {
+	switch name {
+	case ds_sql.PluginName:
+		return ds_sql.New(log), nil
+	case ds_sql_v2.PluginName:
+		return ds_sql_v2.New(log), nil
+	default:
+		return nil, errDataStorePluggability
+	}
 }

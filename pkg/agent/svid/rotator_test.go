@@ -184,35 +184,17 @@ func TestRotator(t *testing.T) {
 			<-rotator.hooks.runRotatorSignal
 
 			// All tests should get through one rotation loop or error
-			select {
-			case <-clk.WaitForAfterCh():
-			case err = <-errCh:
-				t.Fatalf("unexpected error during first rotation loop: %v", err)
-			case <-time.After(testTimeout):
-				if hook.LastEntry() != nil && hook.LastEntry().Level == logrus.ErrorLevel {
-					t.Fatalf("timed out waiting for first rotation loop to finish: %s", hook.LastEntry().Message)
-				}
-				t.Fatal("timed out waiting for first rotation loop to finish")
-			}
+			interval := waitForRotationLoop(t, clk, errCh, hook)
 
-			// Wait for the rotation check to finish
 			if tt.shouldRotate {
-				// Optionally advance the clock by the specified amount
-				// before waiting for the rotation check to finish.
-				if tt.notAfter != 0 {
-					require.Greaterf(t, tt.notAfter, DefaultRotatorInterval, "notAfter must be larger than %v", DefaultRotatorInterval)
-					clk.Add(tt.notAfter)
-				}
-
-				select {
-				case <-rotationDone:
-				case err = <-errCh:
-					t.Fatalf("unexpected error during rotation: %v", err)
-				case <-time.After(testTimeout):
-					if hook.LastEntry() != nil && hook.LastEntry().Level == logrus.ErrorLevel {
-						t.Fatalf("timed out waiting for rotation check to finish: %s", hook.LastEntry().Message)
-					}
-					t.Fatal("timed out waiting for rotation check to finish")
+				// Advance the clock one rotation interval at a time until the
+				// SVID is rotated. The rotator is already waiting on the clock
+				// whenever an interval is received, so it never evaluates the
+				// SVID while the clock is still moving.
+				for !rotationFinished(rotationDone) {
+					require.False(t, clk.Now().After(svid[0].NotAfter), "SVID expired without being rotated")
+					clk.Add(interval)
+					interval = waitForRotationLoop(t, clk, errCh, hook)
 				}
 			} else if tt.forceRotation {
 				err := rotator.Reattest(context.Background())
@@ -223,7 +205,7 @@ func TestRotator(t *testing.T) {
 			cancel()
 			select {
 			case err = <-errCh:
-				require.True(t, errors.Is(err, context.Canceled), "expected %v, not %v", context.Canceled, err)
+				require.ErrorIs(t, err, context.Canceled, "expected %v, not %v", context.Canceled, err)
 			case <-time.After(testTimeout):
 				t.Fatal("timed out waiting for the rotator to shut down")
 			}
@@ -253,6 +235,36 @@ func TestRotator(t *testing.T) {
 
 			assert.Equal(t, tt.reattest, mockAgentService.attested)
 		})
+	}
+}
+
+// waitForRotationLoop waits for the rotator to finish a rotation loop and
+// returns the interval it will wait on the clock before starting the next one.
+func waitForRotationLoop(t *testing.T, clk *clock.Mock, errCh <-chan error, hook *test.Hook) time.Duration {
+	t.Helper()
+
+	select {
+	case interval := <-clk.WaitForAfterCh():
+		return interval
+	case err := <-errCh:
+		t.Fatalf("unexpected error during rotation loop: %v", err)
+	case <-time.After(testTimeout):
+		if hook.LastEntry() != nil && hook.LastEntry().Level == logrus.ErrorLevel {
+			t.Fatalf("timed out waiting for rotation loop to finish: %s", hook.LastEntry().Message)
+		}
+		t.Fatal("timed out waiting for rotation loop to finish")
+	}
+	return 0
+}
+
+// rotationFinished reports whether the rotation finished hook has been called
+// since the last time it was checked.
+func rotationFinished(rotationDone <-chan struct{}) bool {
+	select {
+	case <-rotationDone:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -289,6 +301,7 @@ func TestRotationFails(t *testing.T) {
 		expectErr         string
 		expiration        time.Duration
 		bundleTrustDomain spiffeid.TrustDomain
+		expectLogs        []spiretest.LogEntry
 	}{
 		{
 			name:              "renew svid is expired",
@@ -296,18 +309,85 @@ func TestRotationFails(t *testing.T) {
 			bundleTrustDomain: trustDomain,
 			err:               errors.New("oh no"),
 			expectErr:         "current SVID has already expired and rotate agent SVID failed: oh no",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not rotate agent SVID",
+					Data: logrus.Fields{
+						logrus.ErrorKey:          "oh no",
+						telemetry.Alert:          "true",
+						telemetry.AlertType:      telemetry.AgentIdentityAlertType,
+						telemetry.AlertCondition: telemetry.SVIDExpiredAlertCondition,
+					},
+				},
+			},
 		},
 		{
 			name:              "expired agent",
 			bundleTrustDomain: trustDomain,
 			err:               fmt.Errorf("client fails: %w", expiredStatus.Err()),
 			expectErr:         "client fails: rpc error: code = PermissionDenied desc = agent is not active",
+			// The manager handles this case and marks its own record.
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not rotate agent SVID",
+					Data: logrus.Fields{
+						logrus.ErrorKey: "client fails: rpc error: code = PermissionDenied desc = agent is not active",
+					},
+				},
+			},
 		},
 		{
 			name:              "banned agent",
 			bundleTrustDomain: trustDomain,
 			err:               fmt.Errorf("client fails: %w", bannedStatus.Err()),
 			expectErr:         "client fails: rpc error: code = PermissionDenied desc = agent is banned",
+			// The manager handles this case and marks its own record.
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not rotate agent SVID",
+					Data: logrus.Fields{
+						logrus.ErrorKey: "client fails: rpc error: code = PermissionDenied desc = agent is banned",
+					},
+				},
+			},
+		},
+		{
+			name:              "renew svid is expired and agent must re-attest",
+			expiration:        -time.Second,
+			bundleTrustDomain: trustDomain,
+			err:               fmt.Errorf("client fails: %w", expiredStatus.Err()),
+			expectErr:         "current SVID has already expired and rotate agent SVID failed: client fails: rpc error: code = PermissionDenied desc = agent is not active",
+			// The manager re-attests and alerts if that fails, so this
+			// record isn't marked.
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not rotate agent SVID",
+					Data: logrus.Fields{
+						logrus.ErrorKey: "client fails: rpc error: code = PermissionDenied desc = agent is not active",
+					},
+				},
+			},
+		},
+		{
+			name:              "renew svid is expired and agent is banned",
+			expiration:        -time.Second,
+			bundleTrustDomain: trustDomain,
+			err:               fmt.Errorf("client fails: %w", bannedStatus.Err()),
+			expectErr:         "current SVID has already expired and rotate agent SVID failed: client fails: rpc error: code = PermissionDenied desc = agent is banned",
+			// The manager marks its own agent_banned record.
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not rotate agent SVID",
+					Data: logrus.Fields{
+						logrus.ErrorKey: "client fails: rpc error: code = PermissionDenied desc = agent is banned",
+					},
+				},
+			},
 		},
 		{
 			name:              "reattest svid is expired",
@@ -317,6 +397,18 @@ func TestRotationFails(t *testing.T) {
 			err:               errors.New("reattestation failed by test"),
 			expectErr: "current SVID has already expired and reattest agent failed: failed to receive attestation response: " +
 				"rpc error: code = Unknown desc = reattestation failed by test",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not reattest agent",
+					Data: logrus.Fields{
+						logrus.ErrorKey:          "failed to receive attestation response: rpc error: code = Unknown desc = reattestation failed by test",
+						telemetry.Alert:          "true",
+						telemetry.AlertType:      telemetry.AgentIdentityAlertType,
+						telemetry.AlertCondition: telemetry.SVIDExpiredAlertCondition,
+					},
+				},
+			},
 		},
 		{
 			name:              "reattest bad bundle",
@@ -325,12 +417,24 @@ func TestRotationFails(t *testing.T) {
 			bundleTrustDomain: badTrustDomain,
 			err:               errors.New(bundleError),
 			expectErr:         "current SVID has already expired and reattest agent failed: bundle not found",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Could not reattest agent",
+					Data: logrus.Fields{
+						logrus.ErrorKey:          "bundle not found",
+						telemetry.Alert:          "true",
+						telemetry.AlertType:      telemetry.AgentIdentityAlertType,
+						telemetry.AlertCondition: telemetry.SVIDExpiredAlertCondition,
+					},
+				},
+			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svidKM := keymanager.ForSVID(fakeagentkeymanager.New(t, ""))
 			clk := clock.NewMock(t)
-			log, _ := test.NewNullLogger()
+			log, hook := test.NewNullLogger()
 			mockClient := &fakeClient{
 				clk:      clk,
 				caCert:   caCert,
@@ -383,6 +487,8 @@ func TestRotationFails(t *testing.T) {
 			defer cancel()
 			err = rotator.Run(ctx)
 			spiretest.RequireErrorPrefix(t, err, tt.expectErr)
+
+			spiretest.AssertLogsContainEntries(t, hook.AllEntries(), tt.expectLogs)
 		})
 	}
 }

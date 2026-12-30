@@ -46,6 +46,7 @@ type Config struct {
 	Log                  logrus.FieldLogger
 	ServerAddress        string
 	NodeAttestor         nodeattestor.NodeAttestor
+	SVIDKeyType          keymanager.KeyType
 	TLSPolicy            tlspolicy.Policy
 
 	// LoadBalancingConfig is an optional, opaque payload used as the
@@ -102,7 +103,7 @@ func (a *attestor) Attest(ctx context.Context) (res *AttestationResult, err erro
 
 // Load the current SVID and key. The returned SVID is nil to indicate a new SVID should be created.
 func (a *attestor) loadSVID(ctx context.Context) ([]*x509.Certificate, keymanager.Key, bool, error) {
-	svidKM := keymanager.ForSVID(a.c.Catalog.GetKeyManager())
+	svidKM := keymanager.ForSVID(a.c.Catalog.GetKeyManager(), a.c.SVIDKeyType)
 	allKeys, err := svidKM.GetKeys(ctx)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("unable to load private key: %w", err)

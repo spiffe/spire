@@ -1,0 +1,26 @@
+#!/bin/bash
+
+source ./awskms-helpers
+
+SERVER=spire-server-legacy
+TRUST_DOMAIN=legacy.test
+SERVER_ID=legacy-server
+
+docker-spire-server-up "${SERVER}"
+check-log-line "${SERVER}" "Fetching keys using legacy alias-based discovery from KMS"
+
+check-signing "${SERVER}" "${TRUST_DOMAIN}"
+
+log-info "checking that the keys are found through their aliases..."
+assert-equal "JWT-Signer-A x509-CA-A" "$(alias-key-ids "${SERVER_ID}" | xargs)" "aliases of ${SERVER}"
+
+log-info "checking that the keys do not have the tag-based discovery tags..."
+assert-equal "0" "$(count-keys-for-trust-domain "${TRUST_DOMAIN}")" "tagged keys of ${SERVER}"
+
+# The bundle is unchanged after a restart only if the server found the keys
+# again in KMS, instead of generating new ones.
+log-info "checking that the keys are recovered after a restart..."
+BUNDLE=$(fetch-bundle "${SERVER}")
+docker-spire-server-restart "${SERVER}"
+assert-equal "${BUNDLE}" "$(fetch-bundle "${SERVER}")" "bundle of ${SERVER} after restart"
+check-signing "${SERVER}" "${TRUST_DOMAIN}"

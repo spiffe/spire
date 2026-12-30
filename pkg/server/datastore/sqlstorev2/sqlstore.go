@@ -5,11 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
+	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/telemetry"
+	"github.com/spiffe/spire/pkg/server/datastore/changefeed"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -30,6 +35,19 @@ type Plugin struct {
 	mu   sync.Mutex
 	db   *sqlDB
 	roDb *sqlDB
+
+	// useServerTimestamps rounds the timestamps GORM writes to the nearest
+	// second, matching the precision some databases store, so tests get
+	// deterministic timestamp data.
+	useServerTimestamps bool
+
+	now func() time.Time
+
+	// changes tracks the consumers of the event tables.
+	changes *changefeed.Feed
+
+	pruneEventsOlderThan time.Duration
+	stopPruner           func()
 }
 
 type sqlDB struct {
@@ -39,16 +57,29 @@ type sqlDB struct {
 	connectionString string
 	supportsCTE      bool
 	dialect          dialect
+
+	// opMu serializes write transactions on SQLite, which allows a single
+	// writer at a time. It is shared by every sqlDB reusing the same pool.
+	opMu *sync.Mutex
 }
 
 // New returns an unconfigured Plugin. Configure must be called before use.
 func New(log logrus.FieldLogger) *Plugin {
-	return &Plugin{log: log, dialectFor: newDialect}
+	ds := &Plugin{
+		log:        log,
+		dialectFor: newDialect,
+		now:        time.Now,
+	}
+	// Read the clock through ds.now so tests can replace it.
+	ds.changes = changefeed.New(log, func() time.Time { return ds.now() })
+	return ds
 }
 
 // Close closes the read-write and read-only connections if open. It is safe
 // to call multiple times.
 func (ds *Plugin) Close() error {
+	ds.stopEventPruner()
+
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
@@ -77,16 +108,86 @@ func (ds *Plugin) RawScan(dest any, query string) error {
 	return ds.db.Raw(query).Scan(dest).Error
 }
 
+// RawExec runs a raw statement against the underlying *sql.DB.
+// Test-support escape hatch for the shared sqltest suite.
+func (ds *Plugin) RawExec(query string, args ...any) error {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	if ds.db == nil {
+		return sqlcommon.NewSQLError("datastore is not configured")
+	}
+	_, err := ds.db.raw.Exec(query, args...)
+	return err
+}
+
+// DatabaseType returns the configured database type (e.g. "sqlite3",
+// "postgres", "mysql"), or "" when the datastore is not configured.
+func (ds *Plugin) DatabaseType() string {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	if ds.db == nil {
+		return ""
+	}
+	return ds.db.databaseType
+}
+
+// Rebind rewrites "?" placeholders to the configured dialect's positional
+// placeholder form, for queries passed to RawExec, which runs on the bare
+// sql.DB. Queries issued through gorm are rebound by gorm itself.
+// Test-support escape hatch for the shared sqltest suite.
+func (ds *Plugin) Rebind(query string) string {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	if ds.db == nil {
+		return ""
+	}
+	return maybeRebind(ds.db.databaseType, query)
+}
+
+// SetUseServerTimestamps makes GORM's clock round timestamps to the second, so
+// stored timestamps compare equal across databases that keep less precision.
+// It is only intended for tests and must be called before Configure.
+func (ds *Plugin) SetUseServerTimestamps(useServerTimestamps bool) {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	ds.useServerTimestamps = useServerTimestamps
+}
+
 // Configure parses the HCL config, validates it, and opens the connection(s).
 func (ds *Plugin) Configure(ctx context.Context, hclConfiguration string) error {
-	config, err := sqlcommon.BuildConfig(hclConfiguration)
+	return ds.ConfigureFormat(ctx, hclConfiguration, catalog.ConfigFormatHCL)
+}
+
+// ConfigureFormat is Configure for a configuration in the given format.
+func (ds *Plugin) ConfigureFormat(ctx context.Context, configuration string, format catalog.ConfigFormat) error {
+	config, err := sqlcommon.BuildConfig(configuration, format)
 	if err != nil {
 		return err
 	}
 	if err := sqlcommon.ConfigValidate(config); err != nil {
 		return err
 	}
-	return ds.openConnections(ctx, config)
+
+	if err := ds.openConnections(ctx, config); err != nil {
+		return err
+	}
+	ds.startEventPruner()
+	return nil
+}
+
+// Validate checks the configuration without connecting.
+func (ds *Plugin) Validate(_ context.Context, _ catalog.CoreConfig, configuration string, format catalog.ConfigFormat) (*configv1.ValidateResponse, error) {
+	config, err := sqlcommon.BuildConfig(configuration, format)
+	if err == nil {
+		err = sqlcommon.ConfigValidate(config)
+	}
+	if err == nil {
+		err = validatePostgresConfig(config)
+	}
+	if err != nil {
+		return &configv1.ValidateResponse{Notes: []string{err.Error()}}, err
+	}
+	return &configv1.ValidateResponse{Valid: true}, nil
 }
 
 // openConnections prepares the read-write and, when configured, read-only
@@ -114,6 +215,7 @@ func (ds *Plugin) openConnections(ctx context.Context, config *sqlcommon.Configu
 	ds.closeUnlessReused(ds.roDb, roDb)
 	ds.db = db
 	ds.roDb = roDb
+	ds.changes.Reset()
 	return nil
 }
 
@@ -175,21 +277,27 @@ func (ds *Plugin) prepareConnection(ctx context.Context, config *sqlcommon.Confi
 		raw.SetConnMaxLifetime(connMaxLifetime)
 	}
 
-	ds.log.WithFields(logrus.Fields{
-		telemetry.Type:     config.DBTypeConfig.DatabaseType,
-		telemetry.Version:  version,
-		telemetry.ReadOnly: isReadOnly,
-	}).Info("Connected to SQL database")
+	if ds.useServerTimestamps {
+		gdb.Config.NowFunc = func() time.Time {
+			return time.Now().Round(time.Second)
+		}
+	}
 
 	gdb = withSQLLogging(gdb, config.LogSQL, ds.log)
 
 	// The read-only connection points at the same schema and must not
 	// attempt DDL, so only the read-write connection is migrated.
 	if !isReadOnly {
-		if err := migrateDB(gdb, config.DBTypeConfig.DatabaseType, config.DisableMigration, ds.log); err != nil {
+		if err := migrateDB(gdb.WithContext(ctx), config.DBTypeConfig.DatabaseType, config.DisableMigration, ds.log); err != nil {
 			return nil, errors.Join(err, raw.Close())
 		}
 	}
+
+	ds.log.WithFields(logrus.Fields{
+		telemetry.Type:     config.DBTypeConfig.DatabaseType,
+		telemetry.Version:  version,
+		telemetry.ReadOnly: isReadOnly,
+	}).Info("Connected to SQL database")
 
 	return &sqlDB{
 		DB:               gdb,
@@ -198,6 +306,7 @@ func (ds *Plugin) prepareConnection(ctx context.Context, config *sqlcommon.Confi
 		dialect:          dia,
 		connectionString: connectionString,
 		supportsCTE:      supportsCTE,
+		opMu:             new(sync.Mutex),
 	}, nil
 }
 
@@ -235,6 +344,8 @@ func gormConfig() *gorm.Config {
 	return &gorm.Config{
 		Logger:                                   gormlogger.Discard,
 		DisableForeignKeyConstraintWhenMigrating: true,
+		// gorm caches prepared statements without limit by default.
+		PrepareStmtMaxSize: 100,
 	}
 }
 
@@ -306,4 +417,30 @@ func (l logrusGormLogger) Trace(_ context.Context, _ time.Time, fc func() (strin
 		return
 	}
 	entry.Debug(sql)
+}
+
+// maybeRebind rewrites "?" placeholders to PostgreSQL's positional form when
+// dbType is a PostgreSQL variant, and returns query unchanged otherwise.
+func maybeRebind(dbType, query string) string {
+	if sqlcommon.IsPostgresDbType(dbType) {
+		return bindVarsFn(func(n int) string {
+			return "$" + strconv.Itoa(n)
+		}, query)
+	}
+	return query
+}
+
+// bindVarsFn replaces each "?" in query with the placeholder fn returns for
+// its 1-based position.
+func bindVarsFn(fn func(int) string, query string) string {
+	var buf strings.Builder
+	var n int
+	for i := strings.Index(query, "?"); i != -1; i = strings.Index(query, "?") {
+		n++
+		buf.WriteString(query[:i])
+		buf.WriteString(fn(n))
+		query = query[i+1:]
+	}
+	buf.WriteString(query)
+	return buf.String()
 }

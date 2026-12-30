@@ -1,0 +1,19 @@
+#!/bin/bash
+
+source ./key-types-helpers
+
+start-server "${BASELINE_KEY_TYPE}"
+start-agent "${BASELINE_KEY_TYPE}" "${BASELINE_KEY_TYPE}"
+check-key-types "${BASELINE_KEY_TYPE}" "${BASELINE_KEY_TYPE}" "${BASELINE_KEY_TYPE}"
+
+# An agent that has already attested keeps its SVID and the key of its SVID
+# across a restart, so a new agent SVID key type only applies once the agent
+# rotates its SVID. The workload key is not persisted, so a new workload
+# X509-SVID key type applies right away.
+#
+# The step waits for the new agent SVID key type instead of for a new agent
+# SVID, since the agent may also rotate its SVID right before it is restarted,
+# in which case it has a new SVID with a key of the old type.
+restart-agent ml-dsa-65 rsa-2048
+wait-for-agent-svid-key-type ml-dsa-65
+check-key-types "${BASELINE_KEY_TYPE}" ml-dsa-65 rsa-2048

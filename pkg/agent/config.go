@@ -10,6 +10,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/broker"
 	"github.com/spiffe/spire/pkg/agent/endpoints"
 	"github.com/spiffe/spire/pkg/agent/manager"
+	"github.com/spiffe/spire/pkg/agent/plugin/keymanager"
 	"github.com/spiffe/spire/pkg/agent/trustbundlesources"
 	"github.com/spiffe/spire/pkg/agent/workloadkey"
 	"github.com/spiffe/spire/pkg/common/catalog"
@@ -33,6 +34,9 @@ type Config struct {
 
 	// DisableWorkloadAPI disables serving the SPIFFE Workload API.
 	DisableWorkloadAPI bool
+
+	// AllowPIDFDUIDGIDMismatch skips the owner check for workload peers tracked by a Linux pidfd.
+	AllowPIDFDUIDGIDMismatch bool
 
 	// DisableSDSAPI disables serving the Envoy SDS API.
 	DisableSDSAPI bool
@@ -83,7 +87,10 @@ type Config struct {
 	// the SPIRE server. If empty, round robin load balancing is used.
 	ServerLoadBalancingConfig string
 
-	// SVID key type
+	// Agent SVID key type
+	SVIDKeyType keymanager.KeyType
+
+	// Workload SVID key type
 	WorkloadKeyType workloadkey.KeyType
 
 	// SyncInterval controls how often the agent sync synchronizer waits

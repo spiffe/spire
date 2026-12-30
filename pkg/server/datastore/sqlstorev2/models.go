@@ -173,8 +173,9 @@ func (FederatedTrustDomain) TableName() string {
 type CAJournal struct {
 	Model
 
-	// JournalID is reserved for a future externally exposed journal identifier.
-	// It is not used by the current datastore implementation. It is a pointer
+	// JournalID is the identifier of the journal exposed to callers. Records
+	// created by servers older than v1.17.0 have no journal ID, in which case
+	// the string form of the primary key is used instead. It is a pointer
 	// so unset values are stored as NULL, which the unique index allows more
 	// than once, rather than as conflicting empty strings.
 	JournalID *string `gorm:"uniqueIndex:uix_ca_journals_journal_id"`

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -613,7 +614,7 @@ func (c *client) streamAndSyncEntries(ctx context.Context, entryClient entryv1.E
 		return SyncEntriesStats{}, err
 	}
 
-	if err := stream.Send(&entryv1.SyncAuthorizedEntriesRequest{
+	if err := sendSyncAuthorizedEntriesRequest(stream, &entryv1.SyncAuthorizedEntriesRequest{
 		OutputMask: entryOutputMask,
 	}); err != nil {
 		return SyncEntriesStats{}, err
@@ -659,7 +660,7 @@ func (c *client) streamAndSyncEntries(ctx context.Context, entryClient entryv1.E
 	for len(needFull) > 0 {
 		// Request up to a page full of full entries
 		n := min(len(needFull), pageSize)
-		if err := stream.Send(&entryv1.SyncAuthorizedEntriesRequest{Ids: needFull[:n]}); err != nil {
+		if err := sendSyncAuthorizedEntriesRequest(stream, &entryv1.SyncAuthorizedEntriesRequest{Ids: needFull[:n]}); err != nil {
 			return SyncEntriesStats{}, err
 		}
 		needFull = needFull[n:]
@@ -683,6 +684,23 @@ func (c *client) streamAndSyncEntries(ctx context.Context, entryClient entryv1.E
 		}
 	}
 	return stats, nil
+}
+
+// sendSyncAuthorizedEntriesRequest sends a request on the stream. Once the
+// server has ended the stream, Send only reports io.EOF and the status the
+// server ended it with has to be read with Recv. That status is returned in
+// place of io.EOF, so that callers can tell why the server rejected the sync
+// (e.g. an agent that has to re-attest or shut down).
+func sendSyncAuthorizedEntriesRequest(stream entryv1.Entry_SyncAuthorizedEntriesClient, req *entryv1.SyncAuthorizedEntriesRequest) error {
+	if err := stream.Send(req); !errors.Is(err, io.EOF) {
+		return err
+	}
+	// Responses sent before the stream ended come ahead of the status.
+	for {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+	}
 }
 
 func (c *client) fetchBundles(ctx context.Context, federatedBundles []string) ([]*types.Bundle, error) {

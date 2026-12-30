@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/server/datastore/sqlcommon"
+	"github.com/spiffe/spire/pkg/server/datastore/sqltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,12 +26,30 @@ const (
 // TestConnString by the linker or the SQLSTORE_TEST_CONN_STRING environment
 // variable, which takes precedence.
 var (
-	TestDialect    string
-	TestConnString string
+	TestDialect      string
+	TestConnString   string
+	TestROConnString string
 )
 
 func init() {
 	TestConnString = cmp.Or(os.Getenv("SQLSTORE_TEST_CONN_STRING"), TestConnString)
+}
+
+var _ sqltest.DataStoreUnderTest = (*Plugin)(nil)
+
+// TestPlugin runs the shared datastore conformance suite against the
+// sqlstorev2 plugin.
+func TestPlugin(t *testing.T) {
+	sqltest.Run(t, sqltest.Config{
+		NewDataStore: func(log logrus.FieldLogger) sqltest.DataStoreUnderTest {
+			return New(log)
+		},
+		Dialect:               TestDialect,
+		ConnString:            TestConnString,
+		ROConnString:          cmp.Or(os.Getenv("SQLSTORE_TEST_RO_CONN_STRING"), TestROConnString),
+		ExpectedSchemaVersion: latestSchemaVersion,
+		ExpectedCodeVersion:   codeVersion.String(),
+	})
 }
 
 func TestNewAndClose(t *testing.T) {
@@ -138,4 +159,99 @@ func requireNotConfigured(t *testing.T, ds *Plugin) {
 func isolatePostgresEnv(t *testing.T) {
 	t.Setenv("PGPASSWORD", "")
 	t.Setenv("PGPASSFILE", filepath.Join(t.TempDir(), "nonexistent"))
+}
+
+func TestValidateParsesPostgresConnectionStrings(t *testing.T) {
+	isolatePostgresEnv(t)
+	t.Setenv("PGSSLMODE", "")
+	for _, tt := range []struct {
+		config string
+		valid  bool
+	}{
+		{config: `database_type = "postgres"
+connection_string = "host=h sslmode=require"`, valid: true},
+		{config: `database_type = "postgres"
+connection_string = "host=h sslmode=prefer"`},
+		{config: `database_type = "postgres"
+connection_string = "host=h"
+ro_connection_string = "host=h sslmode=''"`},
+	} {
+		resp, err := New(logrus.New()).Validate(context.Background(), catalog.CoreConfig{}, tt.config, catalog.ConfigFormatHCL)
+		require.Equal(t, tt.valid, err == nil, tt.config)
+		require.Equal(t, tt.valid, resp.Valid, tt.config)
+	}
+}
+
+func TestWithDescribeExecMode(t *testing.T) {
+	for _, tt := range []struct{ dsn, expected string }{
+		{"postgres://u@h/db?sslmode=disable", "postgres://u@h/db?default_query_exec_mode=cache_describe&sslmode=disable"},
+		{"postgresql://u@h/db", "postgresql://u@h/db?default_query_exec_mode=cache_describe"},
+		{"host=h dbname=db", "host=h dbname=db default_query_exec_mode=cache_describe"},
+		{"host=h default_query_exec_mode=exec", "host=h default_query_exec_mode=exec"},
+		{"postgres://u@h:bad/db", "postgres://u@h:bad/db"},
+	} {
+		require.Equal(t, tt.expected, withDescribeExecMode(tt.dsn), tt.dsn)
+	}
+}
+
+func TestPostgresConnectionDefaults(t *testing.T) {
+	isolatePostgresEnv(t)
+	t.Setenv("PGSSLMODE", "")
+	for _, tt := range []struct {
+		dsn       string
+		plaintext []bool // per connection attempt: true if it skips TLS
+		password  string
+		appName   string
+	}{
+		{dsn: "host=db.example.org user=u", plaintext: []bool{false}},
+		{dsn: "postgres://u@db.example.org/db", plaintext: []bool{false}},
+		{dsn: "postgres://u@db.example.org/db?", plaintext: []bool{false}},
+		{dsn: "postgres://u@db.example.org/db?connect_timeout=5", plaintext: []bool{false}},
+		{dsn: "postgres://u:pa#ss@db.example.org/db", plaintext: []bool{false}, password: "pa#ss"},
+		{dsn: "postgres://u:pa?ss@db.example.org/db", plaintext: []bool{false}, password: "pa?ss"},
+		{dsn: "postgres://u@[::1]:5432,[::2]:5433/db", plaintext: []bool{false, false}},
+		{dsn: "host=h1,h2 user=u", plaintext: []bool{false, false}},
+		{dsn: "host=h user=u password='a sslmode=disable'", plaintext: []bool{false}, password: "a sslmode=disable"},
+		{dsn: "host=/tmp user=u", plaintext: []bool{true}},
+		{dsn: "host=/tmp,h user=u sslmode=require", plaintext: []bool{true, false}},
+		{dsn: "host=h user=u sslmode=disable", plaintext: []bool{true}},
+		{dsn: "postgres://u@h/db?sslmode=disable", plaintext: []bool{true}},
+		{dsn: "postgres://u@h/db?ssl=true", plaintext: []bool{false}},
+		{dsn: "host=h user=u sslmode=disable fallback_application_name=spire", plaintext: []bool{true}, appName: "spire"},
+		{dsn: "postgres://u@h/db?sslmode=disable&fallback_application_name=spire", plaintext: []bool{true}, appName: "spire"},
+		{dsn: "host=h user=u sslmode=disable application_name=a fallback_application_name=b", plaintext: []bool{true}, appName: "a"},
+		{dsn: "host=h user=u sslmode=disable password='x fallback_application_name=y'", plaintext: []bool{true}, password: "x fallback_application_name=y"},
+	} {
+		cfg, err := parsePostgresConfig(withTLSRequiredByDefault(withDescribeExecMode(tt.dsn)))
+		require.NoError(t, err, tt.dsn)
+		plaintext := []bool{cfg.TLSConfig == nil}
+		for _, f := range cfg.Fallbacks {
+			plaintext = append(plaintext, f.TLSConfig == nil)
+		}
+		require.Equal(t, tt.plaintext, plaintext, tt.dsn)
+		if tt.password != "" {
+			require.Equal(t, tt.password, cfg.Password, tt.dsn)
+		}
+		require.Equal(t, tt.appName, cfg.RuntimeParams["application_name"], tt.dsn)
+		require.NotContains(t, cfg.RuntimeParams, "fallback_application_name", tt.dsn)
+	}
+
+	for _, dsn := range []string{
+		"host=h user=u sslmode=prefer",
+		"host=h user=u sslmode=allow",
+		"host=h user=u sslmode=''",
+		"host=h1,h2 user=u sslmode=prefer",
+		"postgres://u@h/db?sslmode=",
+		"postgres://u@h/db?ssl=",
+	} {
+		_, err := parsePostgresConfig(withTLSRequiredByDefault(withDescribeExecMode(dsn)))
+		require.ErrorContains(t, err, `sslmode (or PGSSLMODE) "prefer", "allow" and empty values are not supported`, dsn)
+	}
+
+	t.Setenv("PGSSLMODE", "prefer")
+	_, err := parsePostgresConfig(withTLSRequiredByDefault("host=h user=u"))
+	require.ErrorContains(t, err, "not supported")
+
+	t.Setenv("PGSSLMODE", "disable")
+	require.Equal(t, "host=h", withTLSRequiredByDefault("host=h"))
 }

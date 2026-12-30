@@ -347,6 +347,7 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 
 	csrsIn := make(map[string][]byte)
 
+	expectedEntries := make(map[string]csrRequest, len(csrs))
 	privateKeys := make(map[string]crypto.Signer, len(csrs))
 	for _, csr := range csrs {
 		log := m.c.Log.WithFields(logrus.Fields{
@@ -377,6 +378,7 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 		if err != nil {
 			return nil, err
 		}
+		expectedEntries[csr.EntryID] = csr
 		privateKeys[csr.EntryID] = privateKey
 		csrsIn[csr.EntryID] = csrBytes
 	}
@@ -398,11 +400,34 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 		if err != nil {
 			return nil, err
 		}
+		if len(chain) == 0 {
+			m.c.Log.WithField(telemetry.RegistrationID, entryID).Warn("Received empty X509-SVID certificate chain; skipping cache update")
+			continue
+		}
+
+		expected := expectedEntries[entryID]
+		var signedSPIFFEID string
+		if len(chain[0].URIs) == 1 {
+			signedSPIFFEID = chain[0].URIs[0].String()
+		}
+		// Another server instance may not have synced the latest entry update yet
+		// when signing the SVID; reject mismatched SVIDs so we do not cache an SVID
+		// signed for a stale entry under the updated entry record. Only the
+		// SPIFFE ID is compared: DNS names may be altered by credential
+		// composer plugins, so they cannot be validated against the entry here.
+		if len(chain[0].URIs) != 1 || signedSPIFFEID != expected.SpiffeID {
+			m.c.Log.WithFields(logrus.Fields{
+				telemetry.RegistrationID: entryID,
+				telemetry.SPIFFEID:       expected.SpiffeID,
+				"signed_spiffe_id":       signedSPIFFEID,
+			}).Warn("Signed X509-SVID does not match expected registration entry; skipping cache update")
+			continue
+		}
 
 		svidLifetime := chain[0].NotAfter.Sub(chain[0].NotBefore)
 		if m.c.RotationStrategy.ShouldFallbackX509DefaultRotation(svidLifetime) {
 			log := m.c.Log.WithFields(logrus.Fields{
-				"spiffe_id": chain[0].URIs[0].String(),
+				"spiffe_id": signedSPIFFEID,
 				"entry_id":  entryID,
 			})
 			log.Warn("X509 SVID lifetime isn't long enough to guarantee the availability_target, falling back to the default rotation strategy")

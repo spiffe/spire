@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -718,7 +719,8 @@ func TestProcessBundleUpdatesContinuesAfterTaintFailure(t *testing.T) {
 	// Advance past the max elapsed time until processing gives up.
 	for !gaveUp() {
 		select {
-		case <-test.m.triggerBackOffCh:
+		case err := <-test.m.triggerBackOffCh:
+			require.EqualError(t, err, "processing of tainted upstream authorities must not be reached when not using an upstream authority; please report this bug")
 			test.clock.WaitForAfter(time.Second, "waiting for the retry to wait for next duration")
 			test.clock.Add(taintBackoffMaxElapsedTime)
 		case <-time.After(10 * time.Millisecond):
@@ -993,7 +995,7 @@ func TestUpstreamAuthorityWithPublishJWTKeyImplemented(t *testing.T) {
 	ctx := context.Background()
 	test := setupTest(t)
 	bundle := test.createBundle(ctx)
-	require.Len(t, bundle.JwtSigningKeys, 0)
+	require.Empty(t, bundle.JwtSigningKeys)
 
 	upstreamAuthority, ua := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
 		TrustDomain: testTrustDomain,
@@ -1013,7 +1015,7 @@ func TestUpstreamAuthorityWithPublishWITKeyImplemented(t *testing.T) {
 	ctx := context.Background()
 	test := setupTest(t)
 	bundle := test.createBundle(ctx)
-	require.Len(t, bundle.WitSigningKeys, 0)
+	require.Empty(t, bundle.WitSigningKeys)
 
 	upstreamAuthority, ua := test.newFakeUpstreamAuthority(t, fakeupstreamauthority.Config{
 		TrustDomain: testTrustDomain,
@@ -1094,7 +1096,7 @@ func TestUpstreamAuthorityWithSubscribeToBundleUpdate(t *testing.T) {
 		UseIntermediate:           true,
 	})
 	bundle := test.createBundle(ctx)
-	require.Len(t, bundle.JwtSigningKeys, 0)
+	require.Empty(t, bundle.JwtSigningKeys)
 
 	test.initAndActivateUpstreamSignedManager(ctx, upstreamAuthority)
 
@@ -1806,6 +1808,15 @@ func TestAlternateKeyTypes(t *testing.T) {
 		expectEC(t, signer, 384)
 	}
 
+	expectMLDSA := func(params mldsa.Parameters) func(*testing.T, crypto.Signer) {
+		return func(t *testing.T, signer crypto.Signer) {
+			publicKey, ok := signer.Public().(*mldsa.PublicKey)
+			if assert.True(t, ok, "Signer is not ML-DSA") {
+				assert.Equal(t, params, publicKey.Parameters(), "Incorrect ML-DSA parameters")
+			}
+		}
+	}
+
 	testCases := []struct {
 		name              string
 		upstreamAuthority bool
@@ -1851,6 +1862,33 @@ func TestAlternateKeyTypes(t *testing.T) {
 			checkX509CA:   expectEC384,
 			checkJWTKey:   expectEC384,
 			checkWITKey:   expectEC384,
+		},
+		{
+			name:          "self-signed with ML-DSA-44",
+			x509CAKeyType: keymanager.MLDSA44,
+			jwtKeyType:    keymanager.MLDSA44,
+			witKeyType:    keymanager.MLDSA44,
+			checkX509CA:   expectMLDSA(mldsa.MLDSA44()),
+			checkJWTKey:   expectMLDSA(mldsa.MLDSA44()),
+			checkWITKey:   expectMLDSA(mldsa.MLDSA44()),
+		},
+		{
+			name:          "self-signed with ML-DSA-65",
+			x509CAKeyType: keymanager.MLDSA65,
+			jwtKeyType:    keymanager.MLDSA65,
+			witKeyType:    keymanager.MLDSA65,
+			checkX509CA:   expectMLDSA(mldsa.MLDSA65()),
+			checkJWTKey:   expectMLDSA(mldsa.MLDSA65()),
+			checkWITKey:   expectMLDSA(mldsa.MLDSA65()),
+		},
+		{
+			name:          "self-signed with ML-DSA-87",
+			x509CAKeyType: keymanager.MLDSA87,
+			jwtKeyType:    keymanager.MLDSA87,
+			witKeyType:    keymanager.MLDSA87,
+			checkX509CA:   expectMLDSA(mldsa.MLDSA87()),
+			checkJWTKey:   expectMLDSA(mldsa.MLDSA87()),
+			checkWITKey:   expectMLDSA(mldsa.MLDSA87()),
 		},
 		{
 			name:          "self-signed JWT with RSA 2048, X509 with EC P384, and WIT with RSA 4096",
@@ -1900,6 +1938,16 @@ func TestAlternateKeyTypes(t *testing.T) {
 			checkX509CA:       expectEC384,
 			checkJWTKey:       expectEC384,
 			checkWITKey:       expectEC384,
+		},
+		{
+			name:              "upstream-signed with ML-DSA-65",
+			upstreamAuthority: true,
+			x509CAKeyType:     keymanager.MLDSA65,
+			jwtKeyType:        keymanager.MLDSA65,
+			witKeyType:        keymanager.MLDSA65,
+			checkX509CA:       expectMLDSA(mldsa.MLDSA65()),
+			checkJWTKey:       expectMLDSA(mldsa.MLDSA65()),
+			checkWITKey:       expectMLDSA(mldsa.MLDSA65()),
 		},
 	}
 
