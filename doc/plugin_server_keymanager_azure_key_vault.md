@@ -19,6 +19,7 @@ The plugin accepts the following configuration options:
 | app_id               | string  | [Optional](#authenticating-to-azure)        | The application id.                                                                                                                                              | ""      |
 | app_secret           | string  | [Optional](#authenticating-to-azure)        | The application secret.                                                                                                                                          | ""      |
 | tenant_id            | string  | [Optional](#authenticating-to-azure)        | The tenant id.                                                                                                                                                   | ""      |
+| key_expiry           | string  | No                                          | Expiry to set on each key, as a duration from now (e.g. `720h`). It is extended each time the plugin refreshes the key. See "[Key expiry](#key-expiry)". Minimum `24h`. | ""      |
 
 ### Authenticating to Azure
 
@@ -31,6 +32,20 @@ tenant ID, otherwise the authentication to Key Vault will fail.
 
 Alternatively, the plugin can be configured to use static credentials for an application
 registered within the tenant (`subscription_id`, `app_id`, and `app_secret`).
+
+### Key expiry
+
+By default, keys are created without an expiry. Some environments require one, for example through the
+Azure Policy "Key Vault keys should have an expiration date", which denies the creation of keys without it.
+
+When `key_expiry` is set, every key the plugin creates expires that long after its creation. The plugin
+extends the expiry of the keys in use each time it refreshes them (every 6 hours), and when it starts,
+so a key in use doesn't expire while the server is running. A key stops being extended once it is no
+longer used, which also bounds how long a stale key stays usable. Extending the expiry uses the same
+`keys/update` permission the refresh already needs.
+
+`key_expiry` should be longer than the longest time the server may be down: a key that expires while the
+server is stopped can't sign until its expiry is extended, which the plugin does when it starts.
 
 ### Use of key versions
 

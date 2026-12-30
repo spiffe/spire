@@ -1278,3 +1278,74 @@ func waitForSignal(t *testing.T, ch chan error) error {
 	}
 	return nil
 }
+
+func TestKeyExpiry(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		keyExpiry string
+		err       string
+		expiry    time.Duration
+	}{
+		{name: "not set", keyExpiry: ""},
+		{name: "valid", keyExpiry: "720h", expiry: 720 * time.Hour},
+		{name: "not a duration", keyExpiry: "30d", err: "unable to parse key_expiry"},
+		{name: "below the minimum", keyExpiry: "1h", err: "key_expiry must be at least 24h0m0s"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := setupTest(t)
+			_, err := ts.plugin.Configure(ctx, configureRequestWithKeyExpiry(t, tt.keyExpiry))
+			if tt.err != "" {
+				spiretest.RequireGRPCStatusContains(t, err, codes.InvalidArgument, tt.err)
+				return
+			}
+			require.NoError(t, err)
+
+			resp, err := ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+				KeyId:   spireKeyID,
+				KeyType: keymanagerv1.KeyType_EC_P256,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+
+			entry, ok := ts.plugin.getKeyEntry(spireKeyID)
+			require.True(t, ok)
+			stored, err := ts.kmsClient.store.fetchKeyEntry(entry.KeyName)
+			require.NoError(t, err)
+			if tt.expiry == 0 {
+				require.Nil(t, stored.KeyBundle.Attributes.Expires)
+				return
+			}
+			require.Equal(t, ts.clockHook.Now().Add(tt.expiry), *stored.KeyBundle.Attributes.Expires)
+		})
+	}
+}
+
+func TestRefreshKeysExtendsExpiry(t *testing.T) {
+	ts := setupTest(t)
+	refreshKeysSignal := make(chan error)
+	ts.plugin.hooks.refreshKeysSignal = refreshKeysSignal
+
+	_, err := ts.plugin.Configure(ctx, configureRequestWithKeyExpiry(t, "720h"))
+	require.NoError(t, err)
+	require.NoError(t, waitForSignal(t, refreshKeysSignal))
+
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   spireKeyID,
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	require.NoError(t, err)
+
+	ts.clockHook.Add(refreshKeysFrequency)
+	require.NoError(t, waitForSignal(t, refreshKeysSignal))
+
+	entry, ok := ts.plugin.getKeyEntry(spireKeyID)
+	require.True(t, ok)
+	stored, err := ts.kmsClient.store.fetchKeyEntry(entry.KeyName)
+	require.NoError(t, err)
+	require.Equal(t, ts.clockHook.Now().Add(720*time.Hour), *stored.KeyBundle.Attributes.Expires)
+}
+
+func configureRequestWithKeyExpiry(t *testing.T, keyExpiry string) *configv1.ConfigureRequest {
+	return configureRequestWithString(fmt.Sprintf(`{"key_identifier_file":%q,"key_vault_uri":%q,"key_expiry":%q}`,
+		createKeyIdentifierFile(t), validKeyVaultURI, keyExpiry))
+}

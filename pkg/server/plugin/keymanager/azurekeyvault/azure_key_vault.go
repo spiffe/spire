@@ -48,6 +48,9 @@ const (
 	tagNameServerTrustDomain = "spire-server-td"
 )
 
+// minKeyExpiry leaves several refresh intervals to extend a key's expiry before it lapses.
+const minKeyExpiry = refreshKeysFrequency * 4
+
 func BuiltIn() catalog.BuiltIn {
 	return builtin(New())
 }
@@ -85,6 +88,9 @@ type Config struct {
 	SubscriptionID     string `hcl:"subscription_id" json:"subscription_id" yaml:"subscription_id"`
 	AppID              string `hcl:"app_id" json:"app_id" yaml:"app_id"`
 	AppSecret          string `hcl:"app_secret" json:"app_secret" yaml:"app_secret"`
+	KeyExpiry          string `hcl:"key_expiry" json:"key_expiry" yaml:"key_expiry"`
+
+	keyExpiry time.Duration
 }
 
 func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.ConfigFormat, status *pluginconf.Status) *Config {
@@ -113,6 +119,18 @@ func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.Conf
 		status.ReportError("configuration can't have a key identifier file and a key identifier value at the same time")
 	}
 
+	if newConfig.KeyExpiry != "" {
+		keyExpiry, err := time.ParseDuration(newConfig.KeyExpiry)
+		switch {
+		case err != nil:
+			status.ReportErrorf("unable to parse key_expiry: %v", err)
+		case keyExpiry < minKeyExpiry:
+			status.ReportErrorf("key_expiry must be at least %s", minKeyExpiry)
+		default:
+			newConfig.keyExpiry = keyExpiry
+		}
+	}
+
 	return newConfig
 }
 
@@ -131,6 +149,7 @@ type Plugin struct {
 	cancelTasks    context.CancelFunc
 	hooks          pluginHooks
 	keyTags        map[string]*string
+	keyExpiry      time.Duration
 }
 
 // New returns an instantiated plugin.
@@ -235,6 +254,14 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 	p.keyTags = make(map[string]*string)
 	p.keyTags[tagNameServerTrustDomain] = new(req.CoreConfiguration.TrustDomain)
 	p.keyTags[tagNameServerID] = new(serverID)
+	p.keyExpiry = newConfig.keyExpiry
+
+	// Extend the expiry of the keys just loaded, in case the server was down long enough for them to lapse.
+	if p.keyExpiry > 0 {
+		if err := p.refreshKeys(ctx); err != nil {
+			p.log.Warn("Failed to extend the expiry of loaded keys", reasonTag, err)
+		}
+	}
 
 	// Cancel previous tasks in case of re-configure.
 	if p.cancelTasks != nil {
@@ -300,9 +327,11 @@ func (p *Plugin) refreshKeys(ctx context.Context) error {
 			continue
 		}
 
-		// Update the key with the same key to only change the Updated timestamp
+		// Update the key with the same key to only change the Updated timestamp,
+		// and its expiry when key_expiry is set, so a key in use never lapses.
 		_, err = p.keyVaultClient.UpdateKey(ctx, keyName, keyVersion, azkeys.UpdateKeyParameters{
-			KeyOps: []*azkeys.KeyOperation{new(azkeys.KeyOperationSign), new(azkeys.KeyOperationVerify)},
+			KeyOps:        []*azkeys.KeyOperation{new(azkeys.KeyOperationSign), new(azkeys.KeyOperationVerify)},
+			KeyAttributes: p.keyAttributes(),
 		}, nil)
 		if err != nil {
 			p.log.Error("Failed to refresh key", keyIDTag, entry.KeyID, reasonTag, err)
@@ -418,6 +447,7 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 	if err != nil {
 		return nil, err
 	}
+	createKeyParameters.KeyAttributes = p.keyAttributes()
 
 	keyName, err := p.generateKeyName(spireKeyID)
 	if err != nil {
@@ -698,6 +728,15 @@ func getCreateKeyParameters(keyType keymanagerv1.KeyType, keyTags map[string]*st
 	// Set the key tags
 	result.Tags = keyTags
 	return result, nil
+}
+
+// keyAttributes returns the attributes to set when a key is created or refreshed:
+// an expiry of key_expiry from now, or nil when key_expiry is not set.
+func (p *Plugin) keyAttributes() *azkeys.KeyAttributes {
+	if p.keyExpiry == 0 {
+		return nil
+	}
+	return &azkeys.KeyAttributes{Expires: new(p.hooks.clk.Now().Add(p.keyExpiry))}
 }
 
 // generateKeyName returns a new identifier to be used as a key name.
