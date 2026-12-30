@@ -2,18 +2,28 @@ package rotator
 
 import (
 	"context"
+	"crypto/x509/pkix"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/health"
 	"github.com/spiffe/spire/pkg/common/telemetry"
+	"github.com/spiffe/spire/pkg/server/ca"
 	"github.com/spiffe/spire/pkg/server/ca/manager"
+	"github.com/spiffe/spire/pkg/server/credtemplate"
+	"github.com/spiffe/spire/pkg/server/credvalidator"
+	"github.com/spiffe/spire/pkg/server/plugin/keymanager"
 	"github.com/spiffe/spire/proto/private/server/journal"
 	"github.com/spiffe/spire/test/clock"
+	"github.com/spiffe/spire/test/fakes/fakedatastore"
 	"github.com/spiffe/spire/test/fakes/fakehealthchecker"
+	"github.com/spiffe/spire/test/fakes/fakemetrics"
+	"github.com/spiffe/spire/test/fakes/fakeservercatalog"
+	"github.com/spiffe/spire/test/fakes/fakeserverkeymanager"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -531,6 +541,125 @@ func TestRotateX509CANonExtendingDefersUntilActivationDeadline(t *testing.T) {
 	require.Equal(t, 1, test.fakeCAManager.prepareX509CACount)
 	require.Equal(t, 1, test.fakeCAManager.rotateX509CACount)
 	require.Equal(t, now.Add(10*time.Hour), current.notAfter)
+}
+
+func TestRotateWithCAActivationDelay(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewMock(t)
+	log, _ := test.NewNullLogger()
+	metrics := fakemetrics.New()
+	healthChecker := fakehealthchecker.New()
+	td := spiffeid.RequireTrustDomainFromString("example.org")
+
+	cat := fakeservercatalog.New()
+	cat.SetDataStore(fakedatastore.New(t))
+	cat.SetKeyManager(fakeserverkeymanager.New(t))
+
+	credBuilder, err := credtemplate.NewBuilder(credtemplate.Config{
+		TrustDomain:   td,
+		X509CASubject: pkix.Name{CommonName: "SPIRE"},
+		Clock:         clk,
+		X509CATTL:     6 * time.Hour,
+	})
+	require.NoError(t, err)
+
+	credValidator, err := credvalidator.New(credvalidator.Config{
+		TrustDomain: td,
+		Clock:       clk,
+	})
+	require.NoError(t, err)
+
+	serverCA := ca.NewCA(ca.Config{
+		Log:           log,
+		Clock:         clk,
+		Metrics:       metrics,
+		TrustDomain:   td,
+		CredBuilder:   credBuilder,
+		CredValidator: credValidator,
+		HealthChecker: healthChecker,
+	})
+
+	caManager, err := manager.NewManager(ctx, manager.Config{
+		CA:                serverCA,
+		Catalog:           cat,
+		TrustDomain:       td,
+		X509CAKeyType:     keymanager.ECP256,
+		JWTKeyType:        keymanager.ECP256,
+		WITKeyType:        keymanager.ECP256,
+		CredBuilder:       credBuilder,
+		CredValidator:     credValidator,
+		Log:               log,
+		Metrics:           metrics,
+		Clock:             clk,
+		CAActivationDelay: time.Hour,
+	})
+	require.NoError(t, err)
+	defer caManager.Close()
+
+	rotator := NewRotator(Config{
+		Manager:       caManager,
+		Log:           log,
+		Clock:         clk,
+		HealthChecker: healthChecker,
+	})
+
+	// Initial startup prepares and activates authorities immediately.
+	require.NoError(t, rotator.Initialize(ctx))
+	initialX509ID := caManager.GetCurrentX509CASlot().AuthorityID()
+	initialJWTID := caManager.GetCurrentJWTKeySlot().AuthorityID()
+	initialWITID := caManager.GetCurrentWITKeySlot().AuthorityID()
+	require.NotEmpty(t, initialX509ID)
+	require.NotEmpty(t, initialJWTID)
+	require.NotEmpty(t, initialWITID)
+	require.True(t, caManager.GetNextX509CASlot().IsEmpty())
+	require.True(t, caManager.GetNextJWTKeySlot().IsEmpty())
+	require.True(t, caManager.GetNextWITKeySlot().IsEmpty())
+
+	// Advance past the preparation threshold (3h of a 6h TTL); the normal
+	// lifetime-based activation deadline is at 5h.
+	clk.Add(3*time.Hour + time.Second)
+	require.NoError(t, rotator.rotate(ctx))
+
+	preparedX509ID := caManager.GetNextX509CASlot().AuthorityID()
+	preparedJWTID := caManager.GetNextJWTKeySlot().AuthorityID()
+	preparedWITID := caManager.GetNextWITKeySlot().AuthorityID()
+	require.NotEmpty(t, preparedX509ID)
+	require.NotEmpty(t, preparedJWTID)
+	require.NotEmpty(t, preparedWITID)
+	require.Equal(t, initialX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, initialJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, initialWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+
+	// Advance to just before ca_activation_delay (1h); rotation must not trigger.
+	clk.Add(time.Hour - time.Second)
+	require.NoError(t, rotator.rotate(ctx))
+	require.Equal(t, initialX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, initialJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, initialWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+	require.False(t, caManager.GetNextX509CASlot().IsEmpty())
+	require.False(t, caManager.GetNextJWTKeySlot().IsEmpty())
+	require.False(t, caManager.GetNextWITKeySlot().IsEmpty())
+
+	// At the exact delay boundary, rotation still must not trigger.
+	clk.Add(time.Second)
+	require.NoError(t, rotator.rotate(ctx))
+	require.Equal(t, initialX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, initialJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, initialWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+
+	// Advance just past ca_activation_delay (still well before the 5h expiry
+	// deadline); rotation must trigger because of the delay.
+	clk.Add(time.Second)
+	require.False(t, caManager.GetCurrentX509CASlot().ShouldActivateNext(clk.Now()))
+	require.False(t, caManager.GetCurrentJWTKeySlot().ShouldActivateNext(clk.Now()))
+	require.False(t, caManager.GetCurrentWITKeySlot().ShouldActivateNext(clk.Now()))
+	require.NoError(t, rotator.rotate(ctx))
+	require.Equal(t, preparedX509ID, caManager.GetCurrentX509CASlot().AuthorityID())
+	require.Equal(t, preparedJWTID, caManager.GetCurrentJWTKeySlot().AuthorityID())
+	require.Equal(t, preparedWITID, caManager.GetCurrentWITKeySlot().AuthorityID())
+	require.True(t, caManager.GetNextX509CASlot().IsEmpty())
+	require.True(t, caManager.GetNextJWTKeySlot().IsEmpty())
+	require.True(t, caManager.GetNextWITKeySlot().IsEmpty())
 }
 
 func TestRunWITKeyRotation(t *testing.T) {
