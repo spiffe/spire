@@ -4,6 +4,7 @@ import (
 	"net"
 
 	secret_v3 "github.com/envoyproxy/go-control-plane/envoy/service/secret/v3"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus"
 	workload_pb "github.com/spiffe/go-spiffe/v2/proto/spiffe/workload"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -55,6 +56,11 @@ type Config struct {
 	AllowUnauthenticatedVerifiers bool
 
 	AllowedForeignJWTClaims []string
+
+	// AllowedJWTSVIDSigningAlgorithms is the set of signature algorithms
+	// accepted when validating JWT-SVIDs through the Workload API. If
+	// empty, all signature algorithms supported by SPIRE are accepted.
+	AllowedJWTSVIDSigningAlgorithms []jose.SignatureAlgorithm
 
 	LogSelectors []string
 

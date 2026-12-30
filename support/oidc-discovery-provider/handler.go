@@ -25,6 +25,11 @@ const (
 	defaultSPIFFEBundleRefreshHint = 5 * time.Minute
 )
 
+// defaultIDTokenSigningAlgValuesSupported is the set of signing algorithms
+// advertised in the discovery document when no signing algorithms are
+// configured.
+var defaultIDTokenSigningAlgValuesSupported = []string{"RS256", "ES256", "ES384", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}
+
 type Handler struct {
 	source              JWKSSource
 	domainPolicy        DomainPolicy
@@ -35,13 +40,25 @@ type Handler struct {
 	jwksURI             *url.URL
 	serverPathPrefix    string
 
+	idTokenSigningAlgValuesSupported []string
+
 	http.Handler
 }
 
-func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSource, allowInsecureScheme, setKeyUse bool, jwtIssuer, jwksURI *url.URL, serverPathPrefix string, spiffeBundleEnabled bool) (*Handler, error) {
+func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSource, allowInsecureScheme, setKeyUse bool, jwtIssuer, jwksURI *url.URL, serverPathPrefix string, spiffeBundleEnabled bool, signingAlgorithms []string) (*Handler, error) {
 	if serverPathPrefix == "" {
 		serverPathPrefix = "/"
 	}
+
+	// Only advertise the configured signing algorithms, keeping the order
+	// of the default set. If none are configured, advertise them all.
+	advertisedAlgorithms := defaultIDTokenSigningAlgValuesSupported
+	if len(signingAlgorithms) > 0 {
+		advertisedAlgorithms = slices.DeleteFunc(slices.Clone(defaultIDTokenSigningAlgValuesSupported), func(alg string) bool {
+			return !slices.Contains(signingAlgorithms, alg)
+		})
+	}
+
 	h := &Handler{
 		domainPolicy:        domainPolicy,
 		source:              source,
@@ -51,6 +68,8 @@ func NewHandler(log logrus.FieldLogger, domainPolicy DomainPolicy, source JWKSSo
 		jwtIssuer:           jwtIssuer,
 		jwksURI:             jwksURI,
 		serverPathPrefix:    serverPathPrefix,
+
+		idTokenSigningAlgValuesSupported: advertisedAlgorithms,
 	}
 
 	mux := http.NewServeMux()
@@ -154,7 +173,7 @@ func (h *Handler) serveWellKnown(w http.ResponseWriter, r *http.Request) {
 		AuthorizationEndpoint:            "",
 		ResponseTypesSupported:           []string{"id_token"},
 		SubjectTypesSupported:            []string{"public"},
-		IDTokenSigningAlgValuesSupported: []string{"RS256", "ES256", "ES384", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"},
+		IDTokenSigningAlgValuesSupported: h.idTokenSigningAlgValuesSupported,
 	}
 
 	docBytes, err := json.MarshalIndent(doc, "", "  ")

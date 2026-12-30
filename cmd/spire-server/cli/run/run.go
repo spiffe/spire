@@ -36,6 +36,7 @@ import (
 	"github.com/spiffe/spire/pkg/common/errorutil"
 	"github.com/spiffe/spire/pkg/common/fflag"
 	"github.com/spiffe/spire/pkg/common/health"
+	"github.com/spiffe/spire/pkg/common/jwtsvid"
 	"github.com/spiffe/spire/pkg/common/log"
 	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
@@ -71,39 +72,40 @@ type Config struct {
 }
 
 type serverConfig struct {
-	AdminIDs                     []string             `hcl:"admin_ids" yaml:"admin_ids"`
-	AgentTTL                     string               `hcl:"agent_ttl" yaml:"agent_ttl"`
-	AuditLogEnabled              bool                 `hcl:"audit_log_enabled" yaml:"audit_log_enabled"`
-	AuditLogExcludeAgentSync     bool                 `hcl:"audit_log_exclude_agent_sync" yaml:"audit_log_exclude_agent_sync"`
-	BindAddress                  string               `hcl:"bind_address" yaml:"bind_address"`
-	BindPort                     int                  `hcl:"bind_port" yaml:"bind_port"`
-	CAKeyType                    string               `hcl:"ca_key_type" yaml:"ca_key_type"`
-	CASubject                    *caSubjectConfig     `hcl:"ca_subject" yaml:"ca_subject"`
-	CATTL                        string               `hcl:"ca_ttl" yaml:"ca_ttl"`
-	DataDir                      string               `hcl:"data_dir" yaml:"data_dir"`
-	DefaultX509SVIDTTL           string               `hcl:"default_x509_svid_ttl" yaml:"default_x509_svid_ttl"`
-	DefaultJWTSVIDTTL            string               `hcl:"default_jwt_svid_ttl" yaml:"default_jwt_svid_ttl"`
-	Experimental                 experimentalConfig   `hcl:"experimental" yaml:"experimental"`
-	Federation                   *federationConfig    `hcl:"federation" yaml:"federation"`
-	DisableJWTSVIDs              bool                 `hcl:"disable_jwt_svids" yaml:"disable_jwt_svids"`
-	JWTIssuer                    string               `hcl:"jwt_issuer" yaml:"jwt_issuer"`
-	JWTKeyType                   string               `hcl:"jwt_key_type" yaml:"jwt_key_type"`
-	LogFile                      string               `hcl:"log_file" yaml:"log_file"`
-	LogFileRotation              *log.RotationConfig  `hcl:"log_file_rotation" yaml:"log_file_rotation"`
-	LogLevel                     string               `hcl:"log_level" yaml:"log_level"`
-	LogFormat                    string               `hcl:"log_format" yaml:"log_format"`
-	LogSourceLocation            bool                 `hcl:"log_source_location" yaml:"log_source_location"`
-	PruneAttestedNodesExpiredFor string               `hcl:"prune_attested_nodes_expired_for" yaml:"prune_attested_nodes_expired_for"`
-	PruneAttestedNodesBatchSize  int                  `hcl:"prune_attested_nodes_batch_size" yaml:"prune_attested_nodes_batch_size"`
-	PruneNonReattestableNodes    bool                 `hcl:"prune_tofu_nodes" yaml:"prune_tofu_nodes"`
-	ProxyProtocolTrustedCIDRs    []string             `hcl:"proxy_protocol_trusted_cidrs" yaml:"proxy_protocol_trusted_cidrs"`
-	RateLimit                    rateLimitConfig      `hcl:"ratelimit" yaml:"ratelimit"`
-	SocketPath                   string               `hcl:"socket_path" yaml:"socket_path"`
-	TrustDomain                  string               `hcl:"trust_domain" yaml:"trust_domain"`
-	MaxAttestedNodeInfoStaleness *string              `hcl:"max_attested_node_info_staleness" yaml:"max_attested_node_info_staleness"`
-	TLSConfig                    *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
-	ConfigPath                   string               `yaml:"-"`
-	ExpandEnv                    bool                 `yaml:"-"`
+	AdminIDs                        []string             `hcl:"admin_ids" yaml:"admin_ids"`
+	AgentTTL                        string               `hcl:"agent_ttl" yaml:"agent_ttl"`
+	AllowedJWTSVIDSigningAlgorithms []string             `hcl:"allowed_jwt_svid_signing_algorithms" yaml:"allowed_jwt_svid_signing_algorithms"`
+	AuditLogEnabled                 bool                 `hcl:"audit_log_enabled" yaml:"audit_log_enabled"`
+	AuditLogExcludeAgentSync        bool                 `hcl:"audit_log_exclude_agent_sync" yaml:"audit_log_exclude_agent_sync"`
+	BindAddress                     string               `hcl:"bind_address" yaml:"bind_address"`
+	BindPort                        int                  `hcl:"bind_port" yaml:"bind_port"`
+	CAKeyType                       string               `hcl:"ca_key_type" yaml:"ca_key_type"`
+	CASubject                       *caSubjectConfig     `hcl:"ca_subject" yaml:"ca_subject"`
+	CATTL                           string               `hcl:"ca_ttl" yaml:"ca_ttl"`
+	DataDir                         string               `hcl:"data_dir" yaml:"data_dir"`
+	DefaultX509SVIDTTL              string               `hcl:"default_x509_svid_ttl" yaml:"default_x509_svid_ttl"`
+	DefaultJWTSVIDTTL               string               `hcl:"default_jwt_svid_ttl" yaml:"default_jwt_svid_ttl"`
+	Experimental                    experimentalConfig   `hcl:"experimental" yaml:"experimental"`
+	Federation                      *federationConfig    `hcl:"federation" yaml:"federation"`
+	DisableJWTSVIDs                 bool                 `hcl:"disable_jwt_svids" yaml:"disable_jwt_svids"`
+	JWTIssuer                       string               `hcl:"jwt_issuer" yaml:"jwt_issuer"`
+	JWTKeyType                      string               `hcl:"jwt_key_type" yaml:"jwt_key_type"`
+	LogFile                         string               `hcl:"log_file" yaml:"log_file"`
+	LogFileRotation                 *log.RotationConfig  `hcl:"log_file_rotation" yaml:"log_file_rotation"`
+	LogLevel                        string               `hcl:"log_level" yaml:"log_level"`
+	LogFormat                       string               `hcl:"log_format" yaml:"log_format"`
+	LogSourceLocation               bool                 `hcl:"log_source_location" yaml:"log_source_location"`
+	PruneAttestedNodesExpiredFor    string               `hcl:"prune_attested_nodes_expired_for" yaml:"prune_attested_nodes_expired_for"`
+	PruneAttestedNodesBatchSize     int                  `hcl:"prune_attested_nodes_batch_size" yaml:"prune_attested_nodes_batch_size"`
+	PruneNonReattestableNodes       bool                 `hcl:"prune_tofu_nodes" yaml:"prune_tofu_nodes"`
+	ProxyProtocolTrustedCIDRs       []string             `hcl:"proxy_protocol_trusted_cidrs" yaml:"proxy_protocol_trusted_cidrs"`
+	RateLimit                       rateLimitConfig      `hcl:"ratelimit" yaml:"ratelimit"`
+	SocketPath                      string               `hcl:"socket_path" yaml:"socket_path"`
+	TrustDomain                     string               `hcl:"trust_domain" yaml:"trust_domain"`
+	MaxAttestedNodeInfoStaleness    *string              `hcl:"max_attested_node_info_staleness" yaml:"max_attested_node_info_staleness"`
+	TLSConfig                       *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
+	ConfigPath                      string               `yaml:"-"`
+	ExpandEnv                       bool                 `yaml:"-"`
 
 	// Undocumented configurables
 	ProfilingEnabled bool     `hcl:"profiling_enabled" yaml:"profiling_enabled"`
@@ -745,6 +747,14 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("error parsing wit_key_type: %w", err)
 		}
+	}
+
+	if len(c.Server.AllowedJWTSVIDSigningAlgorithms) > 0 {
+		allowedAlgorithms, err := jwtsvid.ParseAllowedSignatureAlgorithms(c.Server.AllowedJWTSVIDSigningAlgorithms)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing allowed_jwt_svid_signing_algorithms: %w", err)
+		}
+		sc.AllowedJWTSVIDSigningAlgorithms = allowedAlgorithms
 	}
 
 	sc.JWTIssuer = c.Server.JWTIssuer

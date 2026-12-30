@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	common "github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/health"
@@ -107,6 +108,11 @@ type Config struct {
 
 	// WITKeyType is the key type used for WIT signing keys
 	WITKeyType keymanager.KeyType
+
+	// AllowedJWTSVIDSigningAlgorithms is the set of signature algorithms
+	// accepted when validating JWT-SVIDs and WIT-SVIDs. If empty, all
+	// signature algorithms supported by SPIRE are accepted.
+	AllowedJWTSVIDSigningAlgorithms []jose.SignatureAlgorithm
 
 	// Federation holds the configuration needed to federate with other
 	// trust domains.

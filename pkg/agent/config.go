@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	loggerv1 "github.com/spiffe/spire/pkg/agent/api/logger/v1"
 	"github.com/spiffe/spire/pkg/agent/broker"
@@ -106,6 +107,12 @@ type Config struct {
 
 	// JWTSVIDCacheMaxSize is a soft limit of max number of JWT-SVIDs that would be stored in cache
 	JWTSVIDCacheMaxSize int
+
+	// AllowedJWTSVIDSigningAlgorithms is the set of signature algorithms
+	// accepted when parsing JWT-SVIDs received from the server and when
+	// validating JWT-SVIDs through the Workload API. If empty, all
+	// signature algorithms supported by SPIRE are accepted.
+	AllowedJWTSVIDSigningAlgorithms []jose.SignatureAlgorithm
 
 	// WITSVIDCacheMaxSize is a soft limit of max number of WIT-SVIDs that would be stored in cache
 	WITSVIDCacheMaxSize int

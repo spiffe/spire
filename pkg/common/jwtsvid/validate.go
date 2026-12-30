@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 )
@@ -37,8 +38,17 @@ func (t *keyStore) FindPublicKey(_ context.Context, td spiffeid.TrustDomain, key
 	return publicKey, nil
 }
 
+// ValidateToken validates a JWT-SVID, accepting tokens signed with any of
+// the signature algorithms supported by SPIRE.
 func ValidateToken(ctx context.Context, token string, keyStore KeyStore, audience []string) (spiffeid.ID, map[string]any, error) {
-	tok, err := jwt.ParseSigned(token, AllowedSignatureAlgorithms)
+	return ValidateTokenWithAllowedAlgorithms(ctx, token, keyStore, audience, AllowedSignatureAlgorithms)
+}
+
+// ValidateTokenWithAllowedAlgorithms validates a JWT-SVID like ValidateToken,
+// but only accepts tokens signed with one of the given signature algorithms.
+// If allowedAlgorithms is empty, all supported algorithms are accepted.
+func ValidateTokenWithAllowedAlgorithms(ctx context.Context, token string, keyStore KeyStore, audience []string, allowedAlgorithms []jose.SignatureAlgorithm) (spiffeid.ID, map[string]any, error) {
+	tok, err := jwt.ParseSigned(token, SignatureAlgorithmsOrDefault(allowedAlgorithms))
 	if err != nil {
 		return spiffeid.ID{}, nil, fmt.Errorf("unable to parse JWT token: %w", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/hcl"
 	"github.com/hashicorp/hcl/hcl/ast"
 	"github.com/spiffe/spire/pkg/common/config"
+	"github.com/spiffe/spire/pkg/common/jwtsvid"
 	spirelog "github.com/spiffe/spire/pkg/common/log"
 	"github.com/spiffe/spire/pkg/common/tlspolicy"
 )
@@ -124,6 +125,12 @@ type Config struct {
 	// Example: if ServerPathPrefix is /foo then a request to http://127.0.0.1/foo/.well-known/openid-configuration and
 	// http://127.0.0.1/foo/keys will function with the server.
 	ServerPathPrefix string `hcl:"server_path_prefix"`
+
+	// SigningAlgorithms is the list of signing algorithms this provider
+	// supports. The discovery document only advertises the algorithms in
+	// this list. If empty, all algorithms supported by the provider are
+	// advertised.
+	SigningAlgorithms []string `hcl:"signing_algorithms"`
 }
 
 // ServingCertSourceConfig holds the configuration of the serving certificate
@@ -303,6 +310,10 @@ func ParseConfig(hclConfig string) (_ *Config, err error) {
 		return nil, errors.New("at least one domain must be configured")
 	}
 	c.Domains = dedupeList(c.Domains)
+
+	if _, err := jwtsvid.ParseAllowedSignatureAlgorithms(c.SigningAlgorithms); err != nil {
+		return nil, fmt.Errorf("invalid signing_algorithms: %w", err)
+	}
 
 	if err := validateServingCertSourceSections(hclConfig); err != nil {
 		return nil, err

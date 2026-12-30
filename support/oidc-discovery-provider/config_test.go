@@ -98,6 +98,14 @@ func TestParseConfig(t *testing.T) {
 			err: "invalid log_file_rotation configuration section: max_size_mb (-1) must not be negative",
 		},
 		{
+			name: "unsupported signing algorithm",
+			in: `
+				domains = ["domain.test"]
+				signing_algorithms = ["ES256", "HS256"]
+			`,
+			err: `invalid signing_algorithms: unsupported signature algorithm "HS256"`,
+		},
+		{
 			name: "no source section configured",
 			in: `
 				domains = ["domain.test"]

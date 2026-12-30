@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/hashicorp/go-metrics"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
@@ -28,7 +29,7 @@ func TestJWTSVIDCache(t *testing.T) {
 	fakeMetrics := fakemetrics.New()
 	log, logHook := test.NewNullLogger()
 	log.Level = logrus.DebugLevel
-	cache := NewJWTSVIDCache(log, fakeMetrics, 8)
+	cache := NewJWTSVIDCache(log, fakeMetrics, 8, nil)
 
 	spiffeID := spiffeid.RequireFromString("spiffe://example.org/blog")
 
@@ -223,7 +224,7 @@ func TestJWTSVIDCache(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cache := NewJWTSVIDCache(log, fakeMetrics, 8)
+			cache := NewJWTSVIDCache(log, fakeMetrics, 8, nil)
 			if tt.setJWTSVIDsCached != nil {
 				tt.setJWTSVIDsCached(cache)
 			}
@@ -249,7 +250,7 @@ func TestJWTSVIDCacheSize(t *testing.T) {
 	fakeMetrics := fakemetrics.New()
 	log, _ := test.NewNullLogger()
 	log.Level = logrus.DebugLevel
-	cache := NewJWTSVIDCache(log, fakeMetrics, 2)
+	cache := NewJWTSVIDCache(log, fakeMetrics, 2, nil)
 
 	now := time.Now()
 	jwtSvid1 := &client.JWTSVID{Token: "1", IssuedAt: now, ExpiresAt: now.Add(time.Minute)}
@@ -299,7 +300,7 @@ func TestCountJWTSVIDs(t *testing.T) {
 	fakeMetrics := fakemetrics.New()
 	log, _ := test.NewNullLogger()
 	log.Level = logrus.DebugLevel
-	cache := NewJWTSVIDCache(log, fakeMetrics, 2)
+	cache := NewJWTSVIDCache(log, fakeMetrics, 2, nil)
 
 	spiffeID := spiffeid.RequireFromString("spiffe://example.org/blog")
 
@@ -336,7 +337,7 @@ func TestJWTSVIDCacheKeyHashing(t *testing.T) {
 	fakeMetrics := fakemetrics.New()
 	log, _ := test.NewNullLogger()
 	log.Level = logrus.DebugLevel
-	cache := NewJWTSVIDCache(log, fakeMetrics, 8)
+	cache := NewJWTSVIDCache(log, fakeMetrics, 8, nil)
 	cache.SetJWTSVID(spiffeID, []string{"ab", "cd"}, expected)
 
 	// JWT is cached
@@ -363,7 +364,7 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 	spiffeID := spiffeid.RequireFromString("spiffe://example.org/blog")
 
 	t.Run("updating an existing entry at the limit keeps other entries", func(t *testing.T) {
-		cache := NewJWTSVIDCache(log, fakeMetrics, 2)
+		cache := NewJWTSVIDCache(log, fakeMetrics, 2, nil)
 		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1"))
 		cache.SetJWTSVID(spiffeID, []string{"audience-2"}, newSVID("2"))
 
@@ -381,7 +382,7 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 	})
 
 	t.Run("updating the least recently used entry keeps every entry", func(t *testing.T) {
-		cache := NewJWTSVIDCache(log, fakeMetrics, 2)
+		cache := NewJWTSVIDCache(log, fakeMetrics, 2, nil)
 		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1"))
 		cache.SetJWTSVID(spiffeID, []string{"audience-2"}, newSVID("2"))
 
@@ -400,7 +401,7 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 	})
 
 	t.Run("updating the only entry in a single-slot cache keeps it", func(t *testing.T) {
-		cache := NewJWTSVIDCache(log, fakeMetrics, 1)
+		cache := NewJWTSVIDCache(log, fakeMetrics, 1, nil)
 		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1"))
 		cache.SetJWTSVID(spiffeID, []string{"audience-1"}, newSVID("1-renewed"))
 
@@ -409,4 +410,21 @@ func TestJWTSVIDCacheSetAtCapacity(t *testing.T) {
 		assert.Equal(t, "1-renewed", actual.Token)
 		assert.Equal(t, 1, cache.CountJWTSVIDs())
 	})
+}
+
+func TestJWTSVIDCacheAllowedSignatureAlgorithms(t *testing.T) {
+	// ES256-signed token with key ID "dZDfYiw1uGzMwdMYHL7FEYyK8HOKKwLX".
+	tok := "eyJhbGciOiJFUzI1NiIsImtpZCI6ImRaRGZZaXcxdUd6TXdkTVlITDdGRVl5SzhIT0tLd0xYIiwidHlwIjoiSldUIn0.eyJhdWQiOlsidGVzdC1hdWRpZW5jZSJdLCJleHAiOjE3MjQzNjU3MzEsImlhdCI6MTcyNDI3OTQwNywic3ViIjoic3BpZmZlOi8vZXhhbXBsZS5vcmcvYWdlbnQvZGJ1c2VyIn0.dFr-oWhm5tK0bBuVXt-sGESM5l7hhoY-Gtt5DkuFoJL5Y9d4ZfmicCvUCjL4CqDB3BO_cPqmFfrO7H7pxQbGLg"
+
+	fakeMetrics := fakemetrics.New()
+	log, _ := test.NewNullLogger()
+
+	cache := NewJWTSVIDCache(log, fakeMetrics, 8, []jose.SignatureAlgorithm{jose.ES256})
+	keyID, err := cache.getKeyIDFromSVIDToken(tok)
+	require.NoError(t, err)
+	assert.Equal(t, "dZDfYiw1uGzMwdMYHL7FEYyK8HOKKwLX", keyID)
+
+	cache = NewJWTSVIDCache(log, fakeMetrics, 8, []jose.SignatureAlgorithm{jose.RS256})
+	_, err = cache.getKeyIDFromSVIDToken(tok)
+	require.ErrorContains(t, err, "failed to parse JWT-SVID")
 }

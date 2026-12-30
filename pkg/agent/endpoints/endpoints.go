@@ -75,13 +75,14 @@ func New(c Config) *Endpoints {
 	var workloadAPIServer workload_pb.SpiffeWorkloadAPIServer
 	if !c.DisableWorkloadAPI {
 		workloadAPIServer = c.newWorkloadAPIServer(workload.Config{
-			Manager:                       c.Manager,
-			Attestor:                      attestor,
-			RateLimiter:                   workloadRateLimiter,
-			AllowUnauthenticatedVerifiers: c.AllowUnauthenticatedVerifiers,
-			AllowedForeignJWTClaims:       allowedClaims,
-			LogSelectors:                  c.LogSelectors,
-			TrustDomain:                   c.TrustDomain,
+			Manager:                         c.Manager,
+			Attestor:                        attestor,
+			RateLimiter:                     workloadRateLimiter,
+			AllowUnauthenticatedVerifiers:   c.AllowUnauthenticatedVerifiers,
+			AllowedForeignJWTClaims:         allowedClaims,
+			AllowedJWTSVIDSigningAlgorithms: c.AllowedJWTSVIDSigningAlgorithms,
+			LogSelectors:                    c.LogSelectors,
+			TrustDomain:                     c.TrustDomain,
 		})
 	}
 

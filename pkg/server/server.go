@@ -388,7 +388,8 @@ func (s *Server) newCredBuilder(cat catalog.Catalog) (*credtemplate.Builder, err
 
 func (s *Server) newCredValidator() (*credvalidator.Validator, error) {
 	return credvalidator.New(credvalidator.Config{
-		TrustDomain: s.config.TrustDomain,
+		TrustDomain:                s.config.TrustDomain,
+		AllowedSignatureAlgorithms: s.config.AllowedJWTSVIDSigningAlgorithms,
 	})
 }
 

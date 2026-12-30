@@ -185,7 +185,7 @@ func TestHandlerHTTPS(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, false, testCase.setKeyUse, nil, nil, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, false, testCase.setKeyUse, nil, nil, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -301,7 +301,7 @@ func TestHandlerHTTPInsecure(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, true, false, nil, nil, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "localhost", "domain.test"), source, true, false, nil, nil, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -484,7 +484,7 @@ func TestHandlerHTTP(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test", "xn--n38h.test"), source, false, false, nil, nil, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test", "xn--n38h.test"), source, false, false, nil, nil, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -599,7 +599,7 @@ func TestHandlerProxied(t *testing.T) {
 			r.Header.Add("X-Forwarded-Scheme", "https")
 			r.Header.Add("X-Forwarded-Host", "domain.test")
 			w := httptest.NewRecorder()
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 			t.Logf("HEADERS: %q", w.Header())
@@ -765,7 +765,7 @@ func TestHandlerJWTIssuer(t *testing.T) {
 			w := httptest.NewRecorder()
 
 			u, _ := url.Parse(testCase.jwtIssuer)
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, nil, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, nil, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -831,7 +831,7 @@ func TestHandlerJWTIssuerAndJWKSURI(t *testing.T) {
 
 			u, _ := url.Parse(testCase.jwtIssuer)
 			j, _ := url.Parse(testCase.jwksURI)
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, j, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, u, j, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -998,7 +998,7 @@ func TestHandlerAdvertisedURL(t *testing.T) {
 			w := httptest.NewRecorder()
 
 			u, _ := url.Parse(testCase.jwksURI)
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, u, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, u, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -1138,7 +1138,7 @@ func TestHandlerPrefix(t *testing.T) {
 			r.Header.Add("X-Forwarded-Host", "domain.test")
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, testCase.serverPathPrefix, false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, testCase.serverPathPrefix, false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -1205,7 +1205,7 @@ func TestHandlerResponseHeaders(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "", false, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -1276,7 +1276,7 @@ func TestHandlerKeysDoesNotModifySourceKeySet(t *testing.T) {
 			source := new(FakeKeySetSource)
 			source.SetKeySet(jwks, time.Time{}, time.Time{})
 
-			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, testCase.setKeyUse, nil, nil, "", false)
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, testCase.setKeyUse, nil, nil, "", false, nil)
 			require.NoError(t, err)
 
 			// The source hands out the same key set on every call, so
@@ -1452,7 +1452,7 @@ func TestHandlerSPIFFEBundle(t *testing.T) {
 			require.NoError(t, err)
 			w := httptest.NewRecorder()
 
-			h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, testCase.setKeyUse, nil, nil, testCase.serverPathPrefix, !testCase.disabled)
+			h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, testCase.setKeyUse, nil, nil, testCase.serverPathPrefix, !testCase.disabled, nil)
 			require.NoError(t, err)
 			h.ServeHTTP(w, r)
 
@@ -1498,12 +1498,60 @@ func domainAllowlist(t *testing.T, domains ...string) DomainPolicy {
 	return policy
 }
 
+func TestHandlerSigningAlgorithms(t *testing.T) {
+	log, _ := test.NewNullLogger()
+	source := new(FakeKeySetSource)
+	source.SetKeySet(&jose.JSONWebKeySet{}, time.Time{}, time.Time{})
+
+	for _, tt := range []struct {
+		name              string
+		signingAlgorithms []string
+		expected          []string
+	}{
+		{
+			name:     "no signing algorithms configured advertises all supported algorithms",
+			expected: []string{"RS256", "ES256", "ES384", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"},
+		},
+		{
+			name:              "configured signing algorithms are advertised",
+			signingAlgorithms: []string{"ES256", "ES384"},
+			expected:          []string{"ES256", "ES384"},
+		},
+		{
+			name:              "advertised algorithms keep the default order",
+			signingAlgorithms: []string{"ML-DSA-65", "RS256"},
+			expected:          []string{"RS256", "ML-DSA-65"},
+		},
+		{
+			name:              "configured algorithms the provider does not advertise are dropped",
+			signingAlgorithms: []string{"ES256", "PS256"},
+			expected:          []string{"ES256"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h, err := NewHandler(log, domainAllowlist(t, "domain.test"), source, false, false, nil, nil, "", false, tt.signingAlgorithms)
+			require.NoError(t, err)
+
+			r := httptest.NewRequest(http.MethodGet, "https://domain.test/.well-known/openid-configuration", nil)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			require.Equal(t, http.StatusOK, w.Code)
+
+			var doc struct {
+				IDTokenSigningAlgValuesSupported []string `json:"id_token_signing_alg_values_supported"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
+			require.Equal(t, tt.expected, doc.IDTokenSigningAlgValuesSupported)
+		})
+	}
+}
+
 func TestHandlerMethodNotAllowedSetsAllowHeader(t *testing.T) {
 	log, _ := test.NewNullLogger()
 	source := new(FakeKeySetSource)
 	now := time.Now()
 	source.SetKeySet(&jose.JSONWebKeySet{}, now, now)
-	h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, false, nil, nil, "", false)
+	h, err := NewHandler(log, domainAllowlist(t, "localhost"), source, false, false, nil, nil, "", false, nil)
 	require.NoError(t, err)
 
 	for _, path := range []string{"/.well-known/openid-configuration", "/keys"} {
