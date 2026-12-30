@@ -713,8 +713,11 @@ func otherSlotID(id string) string {
 	return "A"
 }
 
-func preparationThreshold(issuedAt, notAfter time.Time) time.Time {
+func preparationThreshold(issuedAt, notAfter time.Time, window time.Duration) time.Time {
 	lifetime := notAfter.Sub(issuedAt)
+	if window > 0 && window < lifetime {
+		return notAfter.Add(-window)
+	}
 	threshold := min(lifetime/preparationThresholdDivisor, preparationThresholdCap)
 	return notAfter.Add(-threshold)
 }
@@ -726,6 +729,8 @@ func keyActivationThreshold(issuedAt, notAfter time.Time) time.Time {
 }
 
 type x509CASlot struct {
+	preparationWindow time.Duration
+
 	id                  string
 	issuedAt            time.Time
 	x509CA              *ca.X509CA
@@ -760,7 +765,10 @@ func (s *x509CASlot) Reset() {
 }
 
 func (s *x509CASlot) ShouldPrepareNext(now time.Time) bool {
-	return s.x509CA != nil && now.After(preparationThreshold(s.issuedAt, s.expiration()))
+	if s.x509CA == nil {
+		return false
+	}
+	return now.After(preparationThreshold(s.issuedAt, s.expiration(), s.preparationWindow))
 }
 
 func (s *x509CASlot) ShouldActivateNext(now time.Time) bool {
@@ -788,6 +796,8 @@ func (s *x509CASlot) expiration() time.Time {
 }
 
 type jwtKeySlot struct {
+	preparationWindow time.Duration
+
 	id          string
 	issuedAt    time.Time
 	jwtKey      *ca.JWTKey
@@ -835,7 +845,7 @@ func (s *jwtKeySlot) Reset() {
 }
 
 func (s *jwtKeySlot) ShouldPrepareNext(now time.Time) bool {
-	return s.jwtKey == nil || now.After(preparationThreshold(s.issuedAt, s.jwtKey.NotAfter))
+	return s.jwtKey == nil || now.After(preparationThreshold(s.issuedAt, s.jwtKey.NotAfter, s.preparationWindow))
 }
 
 func (s *jwtKeySlot) ShouldActivateNext(now time.Time) bool {
@@ -847,6 +857,8 @@ func (s *jwtKeySlot) NotAfter() time.Time {
 }
 
 type witKeySlot struct {
+	preparationWindow time.Duration
+
 	id          string
 	issuedAt    time.Time
 	witKey      *ca.WITKey
@@ -894,7 +906,7 @@ func (s *witKeySlot) Reset() {
 }
 
 func (s *witKeySlot) ShouldPrepareNext(now time.Time) bool {
-	return s.witKey == nil || now.After(preparationThreshold(s.issuedAt, s.witKey.NotAfter))
+	return s.witKey == nil || now.After(preparationThreshold(s.issuedAt, s.witKey.NotAfter, s.preparationWindow))
 }
 
 func (s *witKeySlot) ShouldActivateNext(now time.Time) bool {
