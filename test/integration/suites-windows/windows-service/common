@@ -32,6 +32,12 @@ assert-service-status() {
   fail-now "$1 service failed to reach $2 state"
 }
 
+assert-service-exit-code() {
+  log-info "checking for $1 service exit code $2..."
+  docker compose exec -T -u ContainerAdministrator "$1" sc query "$1" |
+      grep -q "WIN32_EXIT_CODE *: *$2 " || fail-now "$1 service did not exit with code $2"
+}
+
 assert-graceful-shutdown() {
   MAXCHECKS=10
   CHECKINTERVAL=1
@@ -50,7 +56,7 @@ assert-graceful-shutdown() {
 create-service() {
   log-info "creating $1 service..."
   docker compose exec -T -u ContainerAdministrator "$1" \
-      sc create "$1" binPath="$2" ||  grep "STOPPED" fail-now "failed to create $1 service"
+      sc create "$1" binPath="$2" || fail-now "failed to create $1 service"
 }
 
 stop-service() {
@@ -61,6 +67,10 @@ stop-service() {
 
 start-service(){
   log-info "starting $1 service..."
+  # The state that "sc start" prints is whatever the service reached by the
+  # time it was queried, and a service that fails right away may already be
+  # in STOP_PENDING or STOPPED. Only the exit code tells whether the start
+  # request was accepted, so callers assert the resulting state separately.
   docker compose exec -T -u ContainerAdministrator "$1" \
-      sc start "$@" | grep -wq  "START_PENDING\|RUNNING" || fail-now "failed to start $2 service"
+      sc start "$@" || fail-now "failed to start $1 service"
 }
