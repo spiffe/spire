@@ -82,6 +82,14 @@ type Config struct {
 	// self-signed CA certificates, otherwise it is up to the upstream CA.
 	CATTL time.Duration
 
+	// CAActivationDelay is the propagation delay for prepared authorities.
+	// Zero preserves the default lifetime-based activation schedule.
+	CAActivationDelay time.Duration
+
+	// CAPreparationThresholdPercent is the percentage of usable lifetime remaining
+	// at which to prepare a successor. Zero preserves the default threshold.
+	CAPreparationThresholdPercent int
+
 	// JWTIssuer is used as the issuer claim in JWT-SVIDs minted by the server.
 	// If unset, the JWT-SVID will not have an issuer claim.
 	JWTIssuer string

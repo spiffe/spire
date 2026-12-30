@@ -26,6 +26,7 @@ type CAManager interface {
 
 	GetCurrentX509CASlot() manager.Slot
 	GetNextX509CASlot() manager.Slot
+	ShouldActivateNextX509CA(now time.Time) bool
 
 	PrepareX509CA(ctx context.Context) error
 	ActivateX509CA(ctx context.Context)
@@ -33,6 +34,7 @@ type CAManager interface {
 
 	GetCurrentJWTKeySlot() manager.Slot
 	GetNextJWTKeySlot() manager.Slot
+	ShouldActivateNextJWTKey(now time.Time) bool
 
 	PrepareJWTKey(ctx context.Context) error
 	ActivateJWTKey(ctx context.Context)
@@ -40,6 +42,7 @@ type CAManager interface {
 
 	GetCurrentWITKeySlot() manager.Slot
 	GetNextWITKeySlot() manager.Slot
+	ShouldActivateNextWITKey(now time.Time) bool
 
 	PrepareWITKey(ctx context.Context) error
 	ActivateWITKey(ctx context.Context)
@@ -188,7 +191,7 @@ func (r *Rotator) rotateJWTKey(ctx context.Context) error {
 		}
 	}
 
-	if currentJWTKey.ShouldActivateNext(now) {
+	if r.c.Manager.ShouldActivateNextJWTKey(now) {
 		r.c.Manager.RotateJWTKey(ctx)
 	}
 
@@ -215,7 +218,7 @@ func (r *Rotator) rotateWITKey(ctx context.Context) error {
 		}
 	}
 
-	if currentWITKey.ShouldActivateNext(now) {
+	if r.c.Manager.ShouldActivateNextWITKey(now) {
 		r.c.Manager.RotateWITKey(ctx)
 	}
 
@@ -247,7 +250,7 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 		}
 	}
 
-	if currentX509CA.ShouldActivateNext(now) {
+	if r.c.Manager.ShouldActivateNextX509CA(now) {
 		nextX509CA := r.c.Manager.GetNextX509CASlot()
 		if nextX509CA.NotAfter().After(currentX509CA.NotAfter()) {
 			r.x509CARenewalFor = nextX509CA.NotAfter()
@@ -264,6 +267,9 @@ func (r *Rotator) rotateX509CA(ctx context.Context) error {
 			return err
 		}
 		nextX509CA = r.c.Manager.GetNextX509CASlot()
+		if !r.c.Manager.ShouldActivateNextX509CA(r.c.Clock.Now()) {
+			return nil
+		}
 		if nextX509CA.NotAfter().After(currentX509CA.NotAfter()) {
 			r.x509CARenewalFor = nextX509CA.NotAfter()
 			r.x509CARenewalRetryDelay = 0

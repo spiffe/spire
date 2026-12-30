@@ -327,6 +327,162 @@ func TestPersistence(t *testing.T) {
 	test.requireWITKeyEqual(t, secondWITKey, test.nextWITKey())
 }
 
+func TestCAActivationDelay(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Hour, 4 * time.Hour} {
+		t.Run(delay.String(), func(t *testing.T) {
+			ctx := context.Background()
+			test := setupTest(t)
+			config := test.selfSignedConfig()
+			builderConfig := config.CredBuilder.Config()
+			builderConfig.X509CATTL = 6 * time.Hour
+			var err error
+			config.CredBuilder, err = credtemplate.NewBuilder(builderConfig)
+			require.NoError(t, err)
+			config.CAActivationDelay = delay
+			test.m, err = NewManager(ctx, config)
+			require.NoError(t, err)
+
+			prepare := func() {
+				require.NoError(t, test.m.PrepareX509CA(ctx))
+				require.NoError(t, test.m.PrepareJWTKey(ctx))
+				require.NoError(t, test.m.PrepareWITKey(ctx))
+			}
+			check := func(at time.Time, want bool) {
+				require.Equal(t, want, test.m.ShouldActivateNextX509CA(at), "X509 at %s", at)
+				require.Equal(t, want, test.m.ShouldActivateNextJWTKey(at), "JWT at %s", at)
+				require.Equal(t, want, test.m.ShouldActivateNextWITKey(at), "WIT at %s", at)
+			}
+			issuedAt := test.clock.Now()
+			prepare()
+			test.m.ActivateX509CA(ctx)
+			test.m.ActivateJWTKey(ctx)
+			test.m.ActivateWITKey(ctx)
+			test.clock.Add(3 * time.Hour)
+			prepare()
+			activationTime := issuedAt.Add(5 * time.Hour)
+			if delay == time.Hour {
+				activationTime = issuedAt.Add(4 * time.Hour)
+			}
+			check(activationTime, false)
+			check(activationTime.Add(time.Second), true)
+
+			test.m, err = NewManager(ctx, config)
+			require.NoError(t, err)
+			check(activationTime, false)
+			check(activationTime.Add(time.Second), true)
+
+			test.clock.Add(30 * time.Minute)
+			prepare()
+			if delay == time.Hour {
+				check(activationTime.Add(time.Second), false)
+				check(activationTime.Add(30*time.Minute+time.Second), true)
+			}
+
+			test.clock.Add(time.Hour + time.Second)
+			test.ca.SetX509CA(nil)
+			test.ca.SetJWTKey(nil)
+			test.ca.SetWITKey(nil)
+			test.m, err = NewManager(ctx, config)
+			require.NoError(t, err)
+			require.NotNil(t, test.ca.X509CA())
+			require.NotNil(t, test.ca.JWTKey())
+			require.NotNil(t, test.ca.WITKey())
+			check(test.clock.Now(), delay == time.Hour)
+
+			test.m.nextX509CA.Reset()
+			test.m.nextJWTKey.Reset()
+			test.m.nextWITKey.Reset()
+			check(issuedAt.Add(4*time.Hour+time.Second), false)
+			check(issuedAt.Add(5*time.Hour+time.Second), true)
+
+			prepare()
+			require.NoError(t, test.m.RotateX509CA(ctx))
+			test.m.RotateJWTKey(ctx)
+			test.m.RotateWITKey(ctx)
+			check(issuedAt.Add(5*time.Hour+time.Second), false)
+		})
+	}
+}
+
+func TestCAActivationDelayMinimum(t *testing.T) {
+	for _, delay := range []time.Duration{-time.Hour, time.Nanosecond, time.Hour - time.Nanosecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			test := setupTest(t)
+			config := test.selfSignedConfig()
+			config.CAActivationDelay = delay
+			_, err := NewManager(context.Background(), config)
+			require.EqualError(t, err, "CA activation delay must be at least 1h")
+		})
+	}
+}
+
+func TestCAPreparationThresholdRestoredAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	config := test.selfSignedConfig()
+	builderConfig := config.CredBuilder.Config()
+	builderConfig.X509CATTL = 24 * time.Hour
+	var err error
+	config.CredBuilder, err = credtemplate.NewBuilder(builderConfig)
+	require.NoError(t, err)
+	config.CAPreparationThresholdPercent = 75
+	config.CAActivationDelay = time.Hour
+	test.m, err = NewManager(ctx, config)
+	require.NoError(t, err)
+
+	issuedAt := test.clock.Now()
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+	require.NoError(t, test.m.PrepareJWTKey(ctx))
+	require.NoError(t, test.m.PrepareWITKey(ctx))
+	test.m.ActivateX509CA(ctx)
+	test.m.ActivateJWTKey(ctx)
+	test.m.ActivateWITKey(ctx)
+
+	check := func() {
+		for _, slot := range []Slot{test.m.GetCurrentX509CASlot(), test.m.GetCurrentJWTKeySlot(), test.m.GetCurrentWITKeySlot()} {
+			require.False(t, slot.ShouldPrepareNext(issuedAt.Add(6 * time.Hour)))
+			require.True(t, slot.ShouldPrepareNext(issuedAt.Add(6 * time.Hour + time.Second)))
+		}
+	}
+	check()
+	test.m, err = NewManager(ctx, config)
+	require.NoError(t, err)
+	check()
+}
+
+func TestCAPreparationThresholdShortenedLifetime(t *testing.T) {
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(context.Background())
+	test.m.c.CAPreparationThresholdPercent = 75
+	test.m.c.CAActivationDelay = 2 * time.Hour
+	now := test.clock.Now()
+
+	// A 24-hour CA can accommodate the delay.
+	require.Equal(t, 75, test.m.effectivePreparationThreshold("X509 CA", now, now.Add(24 * time.Hour)))
+
+	// An upstream CA that lives for only 8 hours cannot.
+	slot := test.m.currentX509CA
+	slot.issuedAt = now
+	slot.notAfter = now.Add(8 * time.Hour)
+	slot.preparationThresholdPercent = test.m.effectivePreparationThreshold("X509 CA", slot.issuedAt, slot.notAfter)
+	require.Zero(t, slot.preparationThresholdPercent)
+	require.False(t, slot.ShouldPrepareNext(now.Add(4 * time.Hour)))
+	require.True(t, slot.ShouldPrepareNext(now.Add(4 * time.Hour + time.Second)))
+	require.Equal(t, "Authority lifetime is too short for configured preparation threshold; using default preparation threshold", test.logHook.LastEntry().Message)
+}
+
+func TestCAActivationDelayUsesEffectiveExpiry(t *testing.T) {
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(context.Background())
+	test.m.c.CAActivationDelay = time.Hour
+	issuedAt := test.clock.Now()
+	test.m.currentX509CA.notAfter = issuedAt.Add(40 * time.Minute)
+	test.clock.Add(21 * time.Minute)
+	require.NoError(t, test.m.PrepareX509CA(context.Background()))
+	require.False(t, test.m.ShouldActivateNextX509CA(issuedAt.Add(33*time.Minute+20*time.Second)))
+	require.True(t, test.m.ShouldActivateNextX509CA(issuedAt.Add(33*time.Minute+21*time.Second)))
+}
+
 func TestSlotLoadedWhenJournalIsLost(t *testing.T) {
 	ctx := context.Background()
 

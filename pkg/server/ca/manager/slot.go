@@ -713,10 +713,44 @@ func otherSlotID(id string) string {
 	return "A"
 }
 
-func preparationThreshold(issuedAt, notAfter time.Time) time.Time {
-	lifetime := notAfter.Sub(issuedAt)
-	threshold := min(lifetime/preparationThresholdDivisor, preparationThresholdCap)
-	return notAfter.Add(-threshold)
+func preparationWindow(lifetime time.Duration, percent int) time.Duration {
+	defaultWindow := min(lifetime/preparationThresholdDivisor, preparationThresholdCap)
+	if percent == 0 {
+		return defaultWindow
+	}
+	// Divide before multiplying to avoid overflowing a time.Duration.
+	customWindow := lifetime/100*time.Duration(percent) + lifetime%100*time.Duration(percent)/100
+	return max(defaultWindow, customWindow)
+}
+
+// ValidateCAPreparationThreshold checks the relationship between the preparation
+// threshold, activation delay and the requested or actual authority lifetime.
+func ValidateCAPreparationThreshold(lifetime time.Duration, percent int, delay time.Duration) error {
+	if percent < 0 || percent > 75 {
+		return errors.New("ca_preparation_threshold_percent must be between 0 and 75")
+	}
+	if percent == 0 {
+		return nil
+	}
+	if percent > 50 && delay <= 0 {
+		return errors.New("ca_preparation_threshold_percent above 50 requires ca_activation_delay")
+	}
+	if lifetime <= 0 {
+		return errors.New("ca_ttl must be positive when ca_preparation_threshold_percent is configured")
+	}
+	if delay > 0 {
+		window := preparationWindow(lifetime, percent)
+		// The successor must have time to activate before its own preparation
+		// threshold, and before the current authority's activation deadline.
+		if delay >= min(lifetime-window, window-ca.MaxSVIDTTLForCATTL(lifetime)) {
+			return errors.New("ca_activation_delay is too long for ca_preparation_threshold_percent and ca_ttl")
+		}
+	}
+	return nil
+}
+
+func preparationThreshold(issuedAt, notAfter time.Time, percent int) time.Time {
+	return notAfter.Add(-preparationWindow(notAfter.Sub(issuedAt), percent))
 }
 
 func keyActivationThreshold(issuedAt, notAfter time.Time) time.Time {
@@ -726,6 +760,8 @@ func keyActivationThreshold(issuedAt, notAfter time.Time) time.Time {
 }
 
 type x509CASlot struct {
+	preparationThresholdPercent int
+
 	id                  string
 	issuedAt            time.Time
 	x509CA              *ca.X509CA
@@ -760,7 +796,7 @@ func (s *x509CASlot) Reset() {
 }
 
 func (s *x509CASlot) ShouldPrepareNext(now time.Time) bool {
-	return s.x509CA != nil && now.After(preparationThreshold(s.issuedAt, s.expiration()))
+	return s.x509CA != nil && now.After(preparationThreshold(s.issuedAt, s.expiration(), s.preparationThresholdPercent))
 }
 
 func (s *x509CASlot) ShouldActivateNext(now time.Time) bool {
@@ -788,6 +824,8 @@ func (s *x509CASlot) expiration() time.Time {
 }
 
 type jwtKeySlot struct {
+	preparationThresholdPercent int
+
 	id          string
 	issuedAt    time.Time
 	jwtKey      *ca.JWTKey
@@ -835,7 +873,7 @@ func (s *jwtKeySlot) Reset() {
 }
 
 func (s *jwtKeySlot) ShouldPrepareNext(now time.Time) bool {
-	return s.jwtKey == nil || now.After(preparationThreshold(s.issuedAt, s.jwtKey.NotAfter))
+	return s.jwtKey == nil || now.After(preparationThreshold(s.issuedAt, s.jwtKey.NotAfter, s.preparationThresholdPercent))
 }
 
 func (s *jwtKeySlot) ShouldActivateNext(now time.Time) bool {
@@ -847,6 +885,8 @@ func (s *jwtKeySlot) NotAfter() time.Time {
 }
 
 type witKeySlot struct {
+	preparationThresholdPercent int
+
 	id          string
 	issuedAt    time.Time
 	witKey      *ca.WITKey
@@ -894,7 +934,7 @@ func (s *witKeySlot) Reset() {
 }
 
 func (s *witKeySlot) ShouldPrepareNext(now time.Time) bool {
-	return s.witKey == nil || now.After(preparationThreshold(s.issuedAt, s.witKey.NotAfter))
+	return s.witKey == nil || now.After(preparationThreshold(s.issuedAt, s.witKey.NotAfter, s.preparationThresholdPercent))
 }
 
 func (s *witKeySlot) ShouldActivateNext(now time.Time) bool {
