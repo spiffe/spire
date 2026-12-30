@@ -170,22 +170,26 @@ func (k *kmsClientFake) CreateKey(_ context.Context, keyName string, parameters 
 	var privateKey crypto.Signer
 	keyOperations := getKeyOperations()
 	kmsKeyID := path.Join(k.vaultURI, keyName)
+	isEC := *parameters.Kty == azkeys.KeyTypeEC || *parameters.Kty == azkeys.KeyTypeECHSM
+	isRSA := *parameters.Kty == azkeys.KeyTypeRSA || *parameters.Kty == azkeys.KeyTypeRSAHSM
 	switch {
-	case *parameters.Kty == azkeys.KeyTypeEC && *parameters.Curve == azkeys.CurveNameP256:
+	case isEC && *parameters.Curve == azkeys.CurveNameP256:
 		privateKey = k.store.ec256Key
 		publicKey = toECKey(privateKey.Public(), kmsKeyID, *parameters.Curve, keyOperations)
-	case *parameters.Kty == azkeys.KeyTypeEC && *parameters.Curve == azkeys.CurveNameP384:
+	case isEC && *parameters.Curve == azkeys.CurveNameP384:
 		privateKey = k.store.ec384Key
 		publicKey = toECKey(privateKey.Public(), kmsKeyID, *parameters.Curve, keyOperations)
-	case *parameters.Kty == azkeys.KeyTypeRSA && *parameters.KeySize == 2048:
+	case isRSA && *parameters.KeySize == 2048:
 		privateKey = k.store.rsa2048Key
 		publicKey = toRSAKey(privateKey.Public(), kmsKeyID, keyOperations)
-	case *parameters.Kty == azkeys.KeyTypeRSA && *parameters.KeySize == 4096:
+	case isRSA && *parameters.KeySize == 4096:
 		privateKey = k.store.rsa4096Key
 		publicKey = toRSAKey(privateKey.Public(), kmsKeyID, keyOperations)
 	default:
 		return azkeys.CreateKeyResponse{}, fmt.Errorf("unknown key type %q", *parameters.Kty)
 	}
+	// Key Vault returns the requested kty, including the -HSM suffix.
+	publicKey.Kty = parameters.Kty
 
 	keyAttr := &azkeys.KeyAttributes{
 		Enabled: new(true),

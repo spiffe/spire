@@ -46,6 +46,8 @@ const (
 	keyNamePrefix            = "spire-key"
 	tagNameServerID          = "spire-server-id"
 	tagNameServerTrustDomain = "spire-server-td"
+	protectionLevelSoftware  = "software"
+	protectionLevelHSM       = "hsm"
 )
 
 func BuiltIn() catalog.BuiltIn {
@@ -85,6 +87,7 @@ type Config struct {
 	SubscriptionID     string `hcl:"subscription_id" json:"subscription_id" yaml:"subscription_id"`
 	AppID              string `hcl:"app_id" json:"app_id" yaml:"app_id"`
 	AppSecret          string `hcl:"app_secret" json:"app_secret" yaml:"app_secret"`
+	ProtectionLevel    string `hcl:"protection_level" json:"protection_level" yaml:"protection_level"`
 }
 
 func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.ConfigFormat, status *pluginconf.Status) *Config {
@@ -113,6 +116,12 @@ func buildConfig(coreConfig catalog.CoreConfig, text string, format catalog.Conf
 		status.ReportError("configuration can't have a key identifier file and a key identifier value at the same time")
 	}
 
+	switch newConfig.ProtectionLevel {
+	case "", protectionLevelSoftware, protectionLevelHSM:
+	default:
+		status.ReportErrorf("unsupported protection level %q", newConfig.ProtectionLevel)
+	}
+
 	return newConfig
 }
 
@@ -131,6 +140,7 @@ type Plugin struct {
 	cancelTasks    context.CancelFunc
 	hooks          pluginHooks
 	keyTags        map[string]*string
+	useHSM         bool
 }
 
 // New returns an instantiated plugin.
@@ -232,6 +242,7 @@ func (p *Plugin) Configure(ctx context.Context, req *configv1.ConfigureRequest) 
 	p.keyVaultClient = client
 	p.trustDomain = req.CoreConfiguration.TrustDomain
 	p.serverID = serverID
+	p.useHSM = newConfig.ProtectionLevel == protectionLevelHSM
 	p.keyTags = make(map[string]*string)
 	p.keyTags[tagNameServerTrustDomain] = new(req.CoreConfiguration.TrustDomain)
 	p.keyTags[tagNameServerID] = new(serverID)
@@ -414,7 +425,7 @@ func (p *Plugin) GenerateKey(ctx context.Context, req *keymanagerv1.GenerateKeyR
 }
 
 func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keymanagerv1.KeyType) (*keyEntry, error) {
-	createKeyParameters, err := getCreateKeyParameters(keyType, p.keyTags)
+	createKeyParameters, err := getCreateKeyParameters(keyType, p.useHSM, p.keyTags)
 	if err != nil {
 		return nil, err
 	}
@@ -675,20 +686,25 @@ func (p *Plugin) notifyDelete(err error) {
 	}
 }
 
-func getCreateKeyParameters(keyType keymanagerv1.KeyType, keyTags map[string]*string) (*azkeys.CreateKeyParameters, error) {
+func getCreateKeyParameters(keyType keymanagerv1.KeyType, useHSM bool, keyTags map[string]*string) (*azkeys.CreateKeyParameters, error) {
+	rsaKty, ecKty := azkeys.KeyTypeRSA, azkeys.KeyTypeEC
+	if useHSM {
+		rsaKty, ecKty = azkeys.KeyTypeRSAHSM, azkeys.KeyTypeECHSM
+	}
+
 	result := &azkeys.CreateKeyParameters{}
 	switch keyType {
 	case keymanagerv1.KeyType_RSA_2048:
-		result.Kty = new(azkeys.KeyTypeRSA)
+		result.Kty = new(rsaKty)
 		result.KeySize = new(int32(2048))
 	case keymanagerv1.KeyType_RSA_4096:
-		result.Kty = new(azkeys.KeyTypeRSA)
+		result.Kty = new(rsaKty)
 		result.KeySize = new(int32(4096))
 	case keymanagerv1.KeyType_EC_P256:
-		result.Kty = new(azkeys.KeyTypeEC)
+		result.Kty = new(ecKty)
 		result.Curve = new(azkeys.CurveNameP256)
 	case keymanagerv1.KeyType_EC_P384:
-		result.Kty = new(azkeys.KeyTypeEC)
+		result.Kty = new(ecKty)
 		result.Curve = new(azkeys.CurveNameP384)
 	default:
 		return nil, status.Errorf(codes.Internal, "unsupported key type: %v", keyType)

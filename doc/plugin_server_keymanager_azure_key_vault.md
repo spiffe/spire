@@ -10,15 +10,16 @@ SPIRE.
 
 The plugin accepts the following configuration options:
 
-| Key                  | Type    | Required                                    | Description                                                                                                                                                      | Default |
-|----------------------|---------|---------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|
-| key_identifier_file  | string  | Required if key_identifier_value is not set | A file path location where information about generated keys will be persisted. See "[Management of keys](#management-of-keys)" for more information.             | ""      |
-| key_identifier_value | string  | Required if key_identifier_file is not set  | A static identifier for the SPIRE server instance (used instead of `key_identifier_file`).                                                                       | ""      |
-| key_vault_uri        | string  | Yes                                         | The Key Vault URI where the keys managed by this plugin reside.                                                                                                  | ""      |
-| subscription_id      | string  | [Optional](#authenticating-to-azure)        | The subscription id.                                                                                                                                             | ""      |
-| app_id               | string  | [Optional](#authenticating-to-azure)        | The application id.                                                                                                                                              | ""      |
-| app_secret           | string  | [Optional](#authenticating-to-azure)        | The application secret.                                                                                                                                          | ""      |
-| tenant_id            | string  | [Optional](#authenticating-to-azure)        | The tenant id.                                                                                                                                                   | ""      |
+| Key                  | Type   | Required                                    | Description                                                                                                                                          | Default    |
+|----------------------|--------|---------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|------------|
+| key_identifier_file  | string | Required if key_identifier_value is not set | A file path location where information about generated keys will be persisted. See "[Management of keys](#management-of-keys)" for more information. | ""         |
+| key_identifier_value | string | Required if key_identifier_file is not set  | A static identifier for the SPIRE server instance (used instead of `key_identifier_file`).                                                           | ""         |
+| key_vault_uri        | string | Yes                                         | The Key Vault URI where the keys managed by this plugin reside.                                                                                      | ""         |
+| subscription_id      | string | [Optional](#authenticating-to-azure)        | The subscription id.                                                                                                                                 | ""         |
+| app_id               | string | [Optional](#authenticating-to-azure)        | The application id.                                                                                                                                  | ""         |
+| app_secret           | string | [Optional](#authenticating-to-azure)        | The application secret.                                                                                                                              | ""         |
+| tenant_id            | string | [Optional](#authenticating-to-azure)        | The tenant id.                                                                                                                                       | ""         |
+| protection_level     | string | No                                          | The protection level of new keys, `software` or `hsm`. See "[Protection level](#protection-level)".                                                  | "software" |
 
 ### Authenticating to Azure
 
@@ -31,6 +32,15 @@ tenant ID, otherwise the authentication to Key Vault will fail.
 
 Alternatively, the plugin can be configured to use static credentials for an application
 registered within the tenant (`subscription_id`, `app_id`, and `app_secret`).
+
+### Protection level
+
+When `protection_level` is `hsm`, keys are created as `EC-HSM` or `RSA-HSM`.
+This requires a Key Vault Premium vault. Managed HSM always creates HSM-protected
+keys, regardless of this setting.
+
+Changing the protection level does not modify existing keys. They are replaced
+by keys with the new protection level on their next rotation.
 
 ### Use of key versions
 
