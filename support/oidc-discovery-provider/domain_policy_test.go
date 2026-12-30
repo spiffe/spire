@@ -47,8 +47,8 @@ func TestDomainAllowlist(t *testing.T) {
 	t.Run("non-ascii case folding rejected", func(t *testing.T) {
 		policy, err := DomainAllowlist("kubernetes.test", "i.test")
 		require.NoError(t, err)
-		assert.EqualError(t, policy("\u212aubernetes.test"), `domain "Kubernetes.test" must already be punycode encoded`)
-		assert.EqualError(t, policy("\u0130.test"), `domain "İ.test" must already be punycode encoded`)
+		require.EqualError(t, policy("\u212aubernetes.test"), `domain "Kubernetes.test" must already be punycode encoded`)
+		require.EqualError(t, policy("\u0130.test"), `domain "İ.test" must already be punycode encoded`)
 		_, err = DomainAllowlist("\u212aubernetes.test")
 		assert.EqualError(t, err, `domain "Kubernetes.test" must already be punycode encoded`)
 	})
