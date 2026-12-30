@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -508,6 +509,51 @@ func TestGetSPIREKeyIDFromCryptoKeyName(t *testing.T) {
 			require.Equal(t, tt.expectKeyID, spireKeyID)
 		})
 	}
+}
+
+func TestGenerateCryptoKeyID(t *testing.T) {
+	plugin := &Plugin{pd: &pluginData{serverID: validServerID}}
+
+	keyID, derived, err := plugin.generateCryptoKeyID("x509-CA-A")
+	require.NoError(t, err)
+	require.False(t, derived)
+	require.Equal(t, fmt.Sprintf("spire-key-%s-x509-CA-A", validServerID), keyID)
+
+	spireKeyID := "bundle-acme-foo.bar+rsa"
+	keyID, derived, err = plugin.generateCryptoKeyID(spireKeyID)
+	require.NoError(t, err)
+	require.True(t, derived)
+	require.True(t, isValidCryptoKeyID(keyID))
+	require.NotContains(t, keyID, spireKeyID)
+
+	labels := encodeSPIREKeyIDLabels(spireKeyID)
+	require.Equal(t, spireKeyID, mustDecodeSPIREKeyIDLabels(t, labels))
+
+	cryptoKey := &kmspb.CryptoKey{
+		Name:   path.Join(validKeyRing, "cryptoKeys", keyID),
+		Labels: labels,
+	}
+	recovered, ok := getSPIREKeyIDFromCryptoKey(cryptoKey, validServerID)
+	require.True(t, ok)
+	require.Equal(t, spireKeyID, recovered)
+}
+
+func TestEncodeSPIREKeyIDLabels(t *testing.T) {
+	spireKeyID := strings.Repeat("a", 100)
+	labels := encodeSPIREKeyIDLabels(spireKeyID)
+	require.Greater(t, len(labels), 1)
+	for _, value := range labels {
+		require.LessOrEqual(t, len(value), spireKeyIDLabelChunkLength)
+	}
+	require.Equal(t, spireKeyID, mustDecodeSPIREKeyIDLabels(t, labels))
+	require.Equal(t, map[string]string{}, encodeSPIREKeyIDLabels(""))
+}
+
+func mustDecodeSPIREKeyIDLabels(t *testing.T, labels map[string]string) string {
+	t.Helper()
+	spireKeyID, ok := decodeSPIREKeyIDLabels(labels)
+	require.True(t, ok)
+	return spireKeyID
 }
 
 func TestDisposeStaleCryptoKeys(t *testing.T) {

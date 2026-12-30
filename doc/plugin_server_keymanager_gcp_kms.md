@@ -54,6 +54,7 @@ following table is provided for informational purposes only:
 |-------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
 | spire-server-td   | SHA-1 checksum of the trust domain name of the server.                                                                                  |
 | spire-server-id   | An identifier that is unique to the server. This is handled by either the `key_identifier_file` or `key_identifier_value` configurable. |
+| spire-key-id-*    | The original SPIRE key ID when it cannot be used in the CryptoKey ID. Stored in chunks of up to 63 characters.                          |
 | spire-last-update | Unix time of the last time that the plugin updated the CryptoKey to keep it active.                                                     |
 | spire-active      | Indicates if the CryptoKey is still in use by the plugin.                                                                               |
 
@@ -76,6 +77,13 @@ longer than 40 characters. The limit leaves room for the `spire-key-` prefix and
 the SPIRE key ID suffix so that the generated Cloud KMS
 [CryptoKey ID](https://cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys/create)
 stays within its 63-character limit.
+
+Some SPIRE key IDs, such as the bundle endpoint's ACME key ID
+(`bundle-acme-<domain>`), contain characters that Cloud KMS does not allow in a
+CryptoKey ID, or do not fit within the 63-character limit. For those keys, the
+plugin derives a hashed CryptoKey ID and stores the original SPIRE key ID in
+`spire-key-id-*` labels, so the key is still found after a restart. CryptoKey
+IDs for keys that already fit are unchanged.
 
 The plugin attempts to detect and prune stale CryptoKeys. To facilitate stale
 CryptoKey detection, the plugin actively updates the `spire-last-update` label
