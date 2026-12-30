@@ -593,7 +593,7 @@ func (s *IMDSAttestorSuite) TestConfigure() {
 				}
 			`),
 		)
-		spiretest.RequireGRPCStatusContains(t, err, codes.InvalidArgument, `missing app id`)
+		spiretest.RequireGRPCStatusContains(t, err, codes.InvalidArgument, `missing app secret`)
 	})
 
 	s.T().Run("success with default credential", func(t *testing.T) {
