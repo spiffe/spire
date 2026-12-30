@@ -171,4 +171,11 @@ KeyManager "gcp_kms" {
 ## Supported Key Types
 
 The plugin supports all the key types supported by SPIRE: `rsa-2048`,
-`rsa-4096`, `ec-p256`, and `ec-p384`.
+`rsa-4096`, `ec-p256`, `ec-p384`, `ml-dsa-44`, `ml-dsa-65`, and `ml-dsa-87`.
+
+ML-DSA keys are created with the `PQ_SIGN_ML_DSA_44_EXTERNAL_MU`,
+`PQ_SIGN_ML_DSA_65_EXTERNAL_MU` and `PQ_SIGN_ML_DSA_87_EXTERNAL_MU` algorithms.
+The plugin computes the ML-DSA external message representative (μ) locally and
+asks Cloud KMS to sign it, so messages of any size can be signed. Keys created
+outside the plugin with the `PQ_SIGN_ML_DSA_*` algorithms are usable too. The resulting signatures are regular (pure) ML-DSA
+signatures over the full message.
