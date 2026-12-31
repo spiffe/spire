@@ -13,6 +13,7 @@ var (
 	ErrTooManyWildcards         = errors.New("too many wildcards")
 	ErrWildcardMustBeFirstLabel = errors.New("wildcard must be first label")
 	ErrEmptyDomain              = errors.New("empty or only whitespace")
+	ErrSurroundingWhitespace    = errors.New("leading or trailing whitespace")
 	ErrIDNAError                = errors.New("idna error")
 	ErrDomainEndsWithDot        = errors.New("domain ends with dot")
 	ErrWildcardOverlap          = errors.New("wildcard overlap")
@@ -24,6 +25,18 @@ var (
 func ValidateLabel(domain string) error {
 	if !utf8string.NewString(domain).IsASCII() {
 		return ErrNameMustBeASCII
+	}
+
+	trimmed := strings.TrimSpace(domain)
+	if trimmed == "" {
+		return ErrEmptyDomain
+	}
+
+	// Surrounding whitespace is not part of a DNS name, and callers use the
+	// name as given rather than a trimmed copy, so reject it here instead of
+	// validating a name that differs from the one that gets used.
+	if trimmed != domain {
+		return ErrSurroundingWhitespace
 	}
 
 	starCount := strings.Count(domain, "*")
@@ -45,7 +58,6 @@ func ValidateLabel(domain string) error {
 }
 
 func validNonwildcardLabel(domain string) error {
-	domain = strings.TrimSpace(domain)
 	if domain == "" {
 		return ErrEmptyDomain
 	}
