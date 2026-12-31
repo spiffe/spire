@@ -1408,13 +1408,22 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
-			msg:         "zero default_jwt_svid_ttl returns an error",
+			msg:         "negative default_wit_svid_ttl returns an error",
 			expectError: true,
 			input: func(c *Config) {
-				c.Server.DefaultJWTSVIDTTL = "0s"
+				c.Server.Experimental.DefaultWITSVIDTTL = "-1h"
 			},
 			test: func(t *testing.T, c *server.Config) {
 				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "zero default_x509_svid_ttl is kept as disabled",
+			input: func(c *Config) {
+				c.Server.DefaultX509SVIDTTL = "0s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, time.Duration(0), c.X509SVIDTTL)
 			},
 		},
 		{
