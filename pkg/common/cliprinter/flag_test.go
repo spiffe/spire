@@ -41,6 +41,17 @@ func TestAppendFlag(t *testing.T) {
 			expectError:    false,
 		},
 		{
+			name:           "equivalent case on repeated output",
+			input:          []string{"-output", "json", "-output", "JSON"},
+			expectedFormat: json,
+		},
+		{
+			name:           "equivalent pretty alias on legacy flag",
+			input:          []string{"-output", "pretty", "-format", "prettyprint"},
+			extraFlags:     []string{"format"},
+			expectedFormat: pretty,
+		},
+		{
 			name:        "requires a valid format",
 			input:       []string{"-output", "nonexistent"},
 			expectError: true,
