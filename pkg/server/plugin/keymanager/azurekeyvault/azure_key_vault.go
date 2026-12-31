@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/http"
 	"os"
@@ -46,6 +47,12 @@ const (
 	keyNamePrefix            = "spire-key"
 	tagNameServerID          = "spire-server-id"
 	tagNameServerTrustDomain = "spire-server-td"
+	tagNameSPIREKeyID        = "spire-key-id"
+
+	// maxKeyNameLength is the maximum length of a Key Vault object name.
+	maxKeyNameLength = 127
+	// maxTagValueLength is the maximum length of a Key Vault tag value.
+	maxTagValueLength = 256
 )
 
 func BuiltIn() catalog.BuiltIn {
@@ -419,9 +426,20 @@ func (p *Plugin) createKey(ctx context.Context, spireKeyID string, keyType keyma
 		return nil, err
 	}
 
-	keyName, err := p.generateKeyName(spireKeyID)
+	keyName, spireKeyIDInName, err := p.generateKeyName(spireKeyID)
 	if err != nil {
 		return nil, fmt.Errorf("could not generate key name: %w", err)
+	}
+	if !spireKeyIDInName {
+		// The key name can't carry the SPIRE key ID, so keep it in a tag
+		// to be able to find the key again after a restart.
+		if len(spireKeyID) > maxTagValueLength {
+			return nil, status.Errorf(codes.InvalidArgument, "key id %q is longer than %d characters", spireKeyID, maxTagValueLength)
+		}
+		tags := make(map[string]*string, len(createKeyParameters.Tags)+1)
+		maps.Copy(tags, createKeyParameters.Tags)
+		tags[tagNameSPIREKeyID] = new(spireKeyID)
+		createKeyParameters.Tags = tags
 	}
 
 	createResp, err := p.keyVaultClient.CreateKey(ctx, keyName, *createKeyParameters, nil)
@@ -704,13 +722,52 @@ func getCreateKeyParameters(keyType keymanagerv1.KeyType, keyTags map[string]*st
 // The returned name has the form: spire-key-<UUID>-<SPIRE-KEY-ID>,
 // where UUID is a new randomly generated UUID and SPIRE-KEY-ID is provided
 // through the spireKeyID parameter.
-func (p *Plugin) generateKeyName(spireKeyID string) (keyName string, err error) {
+//
+// Key Vault only allows 0-9, a-z, A-Z and - in key names, up to 127
+// characters. Some SPIRE key IDs don't fit, like the bundle endpoint ACME
+// key (bundle-acme-<domain>[+rsa]). For those, any character that is not
+// allowed is replaced by '-' and the name is truncated, and
+// spireKeyIDInName is false so the caller can store the SPIRE key ID in a
+// tag instead.
+func (p *Plugin) generateKeyName(spireKeyID string) (keyName string, spireKeyIDInName bool, err error) {
 	uniqueID, err := generateUniqueID()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
-	return fmt.Sprintf("%s-%s-%s", keyNamePrefix, uniqueID, spireKeyID), nil
+	keyName = fmt.Sprintf("%s-%s-%s", keyNamePrefix, uniqueID, spireKeyID)
+	if isValidKeyName(keyName) {
+		return keyName, true, nil
+	}
+
+	keyName = sanitizeKeyName(keyName)
+	if len(keyName) > maxKeyNameLength {
+		keyName = keyName[:maxKeyNameLength]
+	}
+	return keyName, false, nil
+}
+
+// isValidKeyName reports whether name is a valid Key Vault object name.
+func isValidKeyName(name string) bool {
+	if name == "" || len(name) > maxKeyNameLength {
+		return false
+	}
+	return strings.IndexFunc(name, func(r rune) bool { return !isValidKeyNameRune(r) }) == -1
+}
+
+// sanitizeKeyName replaces every character that is not allowed in a Key
+// Vault object name with '-'.
+func sanitizeKeyName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if isValidKeyNameRune(r) {
+			return r
+		}
+		return '-'
+	}, name)
+}
+
+func isValidKeyNameRune(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '-'
 }
 
 func getOrCreateServerID(idPath string) (string, error) {

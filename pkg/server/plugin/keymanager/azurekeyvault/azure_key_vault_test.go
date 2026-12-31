@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -711,6 +712,177 @@ func TestGetPublicKey(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestGenerateKeyName(t *testing.T) {
+	p := New()
+	for _, tt := range []struct {
+		name             string
+		spireKeyID       string
+		wantSuffix       string
+		spireKeyIDInName bool
+	}{
+		{
+			name:             "CA key id is kept as is",
+			spireKeyID:       "x509-CA-A",
+			wantSuffix:       "-x509-CA-A",
+			spireKeyIDInName: true,
+		},
+		{
+			name:             "JWT key id is kept as is",
+			spireKeyID:       "JWT-Signer-B",
+			wantSuffix:       "-JWT-Signer-B",
+			spireKeyIDInName: true,
+		},
+		{
+			name:       "ACME RSA key id has invalid characters replaced",
+			spireKeyID: "bundle-acme-foo.bar+rsa",
+			wantSuffix: "-bundle-acme-foo-bar-rsa",
+		},
+		{
+			name:       "ACME EC key id has invalid characters replaced",
+			spireKeyID: "bundle-acme-spire.example.org",
+			wantSuffix: "-bundle-acme-spire-example-org",
+		},
+		{
+			name:       "ACME account key id has invalid characters replaced",
+			spireKeyID: "bundle-acme-acme_account+key",
+			wantSuffix: "-bundle-acme-acme-account-key",
+		},
+		{
+			name:       "ACME challenge token key id has invalid characters replaced",
+			spireKeyID: "bundle-acme-spire.example.org+token",
+			wantSuffix: "-bundle-acme-spire-example-org-token",
+		},
+		{
+			name:       "long key id is truncated",
+			spireKeyID: "bundle-acme-" + strings.Repeat("a", 120) + ".example.org",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keyName, spireKeyIDInName, err := p.generateKeyName(tt.spireKeyID)
+			require.NoError(t, err)
+			require.Equal(t, tt.spireKeyIDInName, spireKeyIDInName)
+			require.True(t, isValidKeyName(keyName), "invalid key name %q", keyName)
+			require.True(t, strings.HasPrefix(keyName, keyNamePrefix+"-"))
+			if tt.wantSuffix != "" {
+				require.True(t, strings.HasSuffix(keyName, tt.wantSuffix), "key name %q does not end with %q", keyName, tt.wantSuffix)
+			}
+			if spireKeyIDInName {
+				gotID, ok := spireKeyIDFromKeyName(keyName)
+				require.True(t, ok)
+				require.Equal(t, tt.spireKeyID, gotID)
+			}
+		})
+	}
+}
+
+func TestGenerateKeyTooLongForTag(t *testing.T) {
+	ts := setupTest(t)
+	_, err := ts.plugin.Configure(ctx, configureRequestWithDefaults(t))
+	require.NoError(t, err)
+
+	_, err = ts.plugin.GenerateKey(ctx, &keymanagerv1.GenerateKeyRequest{
+		KeyId:   "bundle-acme-" + strings.Repeat("a", maxTagValueLength),
+		KeyType: keymanagerv1.KeyType_EC_P256,
+	})
+	spiretest.RequireGRPCStatusContains(t, err, codes.InvalidArgument, "is longer than 256 characters")
+}
+
+func TestSpireKeyIDFromKey(t *testing.T) {
+	kid := func(name string) *azkeys.ID {
+		return new(azkeys.ID(validKeyVaultURI + path.Join("keys", name, "version")))
+	}
+	uuidPart := getUUID(t)
+
+	for _, tt := range []struct {
+		name   string
+		key    *azkeys.KeyProperties
+		wantID string
+		wantOK bool
+	}{
+		{
+			name:   "from key name",
+			key:    &azkeys.KeyProperties{KID: kid(keyNamePrefix + "-" + uuidPart + "-x509-CA-A")},
+			wantID: "x509-CA-A",
+			wantOK: true,
+		},
+		{
+			name: "tag takes precedence over key name",
+			key: &azkeys.KeyProperties{
+				KID:  kid(keyNamePrefix + "-" + uuidPart + "-bundle-acme-foo-bar-rsa"),
+				Tags: map[string]*string{tagNameSPIREKeyID: new("bundle-acme-foo.bar+rsa")},
+			},
+			wantID: "bundle-acme-foo.bar+rsa",
+			wantOK: true,
+		},
+		{
+			name: "empty tag falls back to key name",
+			key: &azkeys.KeyProperties{
+				KID:  kid(keyNamePrefix + "-" + uuidPart + "-x509-CA-A"),
+				Tags: map[string]*string{tagNameSPIREKeyID: new("")},
+			},
+			wantID: "x509-CA-A",
+			wantOK: true,
+		},
+		{
+			name: "no tag and no key id",
+			key:  &azkeys.KeyProperties{},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gotID, ok := spireKeyIDFromKey(tt.key)
+			require.Equal(t, tt.wantOK, ok)
+			require.Equal(t, tt.wantID, gotID)
+		})
+	}
+}
+
+// TestACMEKeySurvivesRestart checks that a key whose SPIRE key ID can't be
+// used in a Key Vault key name is found again by a new plugin instance, as
+// happens when the server restarts.
+func TestACMEKeySurvivesRestart(t *testing.T) {
+	const acmeKeyID = "bundle-acme-spire.example.org+rsa"
+
+	c := clock.NewMock()
+	kmsClient := newKMSClientFake(t, validKeyVaultURI, trustDomain, validServerID, c)
+	configureReq := configureRequestWithDefaults(t)
+
+	loadPlugin := func() *keymanager.V1 {
+		p := newPlugin(
+			func(azcore.TokenCredential, string) (cloudKeyManagementService, error) { return kmsClient, nil },
+		)
+		// Set the clock before loading, since Configure starts the
+		// background tasks that use it.
+		p.hooks.clk = c
+		km := new(keymanager.V1)
+		plugintest.Load(t, builtin(p), km, plugintest.CoreConfig(catalog.CoreConfig{
+			TrustDomain: spiffeid.RequireTrustDomainFromString(trustDomain),
+		}), plugintest.Configure(configureReq.Configuration))
+		return km
+	}
+
+	km := loadPlugin()
+	generated, err := km.GenerateKey(ctx, acmeKeyID, keymanager.RSA2048)
+	require.NoError(t, err)
+
+	entries := kmsClient.store.fetchKeyEntries()
+	require.Len(t, entries, 1)
+	keyName := entries[0].KeyBundle.Key.KID.Name()
+	require.True(t, isValidKeyName(keyName), "invalid key name %q", keyName)
+	require.Equal(t, acmeKeyID, *entries[0].KeyBundle.Tags[tagNameSPIREKeyID])
+
+	// A new plugin instance only knows about the key through Key Vault.
+	restarted := loadPlugin()
+	key, err := restarted.GetKey(ctx, acmeKeyID)
+	require.NoError(t, err)
+	require.Equal(t, acmeKeyID, key.ID())
+	require.Equal(t, generated.Public(), key.Public())
+
+	digest := sha256.Sum256([]byte("hello"))
+	signature, err := key.Sign(nil, digest[:], crypto.SHA256)
+	require.NoError(t, err)
+	require.NoError(t, rsa.VerifyPKCS1v15(key.Public().(*rsa.PublicKey), crypto.SHA256, digest[:], signature))
 }
 
 func TestGetPublicKeys(t *testing.T) {

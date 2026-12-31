@@ -43,7 +43,7 @@ func (kf *keyFetcher) fetchKeyEntries(ctx context.Context) ([]*keyEntry, error) 
 				continue
 			}
 
-			spireKeyID, ok := spireKeyIDFromKeyName(key.KID.Name())
+			spireKeyID, ok := spireKeyIDFromKey(key)
 			if !ok {
 				kf.log.Warn("Could not get SPIRE Key ID from key", keyNameTag, key.KID.Name())
 				continue
@@ -142,6 +142,20 @@ func keyTypeFromKeySpec(keyBundle azkeys.KeyBundle) (keymanagerv1.KeyType, bool)
 	default:
 		return keymanagerv1.KeyType_UNSPECIFIED_KEY_TYPE, false
 	}
+}
+
+// spireKeyIDFromKey gets the SPIRE Key ID of a key. It comes from the
+// spire-key-id tag when the key has one, which is the case when the SPIRE
+// Key ID could not be used in the key name. Otherwise it is parsed from
+// the key name.
+func spireKeyIDFromKey(key *azkeys.KeyProperties) (string, bool) {
+	if spireKeyID, ok := key.Tags[tagNameSPIREKeyID]; ok && spireKeyID != nil && *spireKeyID != "" {
+		return *spireKeyID, true
+	}
+	if key.KID == nil {
+		return "", false
+	}
+	return spireKeyIDFromKeyName(key.KID.Name())
 }
 
 // spireKeyIDFromKeyName parses a Key Vault key name to get the
