@@ -81,4 +81,5 @@ Records with `alert_type=federation` carry one of these `alert_condition` values
 
 | Alert condition | Meaning |
 | --- | --- |
+| `bundle_publish_failed` | The server has failed to publish its trust bundle (either fetching it from the datastore or publishing it through a `BundlePublisher` plugin) for at least five minutes since the first failure of the current streak. When a previous publish succeeded, the record includes `last_publish`, the time of the last successful publish. Earlier failures within that window are logged without the alert fields. |
 | `bundle_refresh_overdue` | The server failed to refresh a federated trust bundle from its bundle endpoint, and no refresh has succeeded for at least the bundle's refresh hint (four polling attempts, or five minutes when the bundle has none). The record includes `trust_domain` and `last_refresh`, the time of the last successful refresh or of when polling started. Failures within that window are logged without the alert fields. |

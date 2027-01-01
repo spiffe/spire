@@ -308,6 +308,9 @@ const (
 	// LastRefresh tags the time of the last successful bundle refresh.
 	LastRefresh = "last_refresh"
 
+	// LastPublish tags the time of the last successful bundle publish.
+	LastPublish = "last_publish"
+
 	// FederationAlertType tags alerts about federation with other trust
 	// domains. The specific condition is named by the AlertCondition field.
 	FederationAlertType = "federation"
@@ -334,6 +337,10 @@ const (
 	// RebootstrapAlertCondition marks an agent that is rebootstrapping its
 	// trust bundle because it no longer agrees with the server.
 	RebootstrapAlertCondition = "rebootstrap"
+
+	// BundlePublishFailedAlertCondition marks a trust bundle that the server
+	// has persistently failed to publish.
+	BundlePublishFailedAlertCondition = "bundle_publish_failed"
 
 	// BundleRefreshOverdueAlertCondition marks a federated trust bundle that
 	// the server has failed to refresh for longer than its refresh hint.

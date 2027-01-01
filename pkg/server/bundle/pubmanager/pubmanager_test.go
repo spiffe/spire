@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire/pkg/common/telemetry"
 	"github.com/spiffe/spire/pkg/server/plugin/bundlepublisher"
 	"github.com/spiffe/spire/proto/spire/common"
 	"github.com/spiffe/spire/test/clock"
@@ -234,6 +235,13 @@ func (p *fakeBundlePublisher) PublishBundle(context.Context, *common.Bundle) err
 	return nil
 }
 
+// SetError updates the error returned by PublishBundle.
+func (p *fakeBundlePublisher) SetError(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.err = err
+}
+
 // Name returns the plugin name of the fake bundle publisher plugin.
 func (p *fakeBundlePublisher) Name() string {
 	p.mu.RLock()
@@ -290,4 +298,145 @@ func runManager(t *testing.T, test *managerTest) (done func()) {
 	return func() {
 		cancel()
 	}
+}
+
+func TestAlertsWhenBundlePublishFails(t *testing.T) {
+	bpFailing := &fakeBundlePublisher{
+		pluginName: "plugin-fail",
+		pluginType: "BundlePublisher",
+		err:        errors.New("publish error"),
+	}
+	bpHealthy := &fakeBundlePublisher{
+		pluginName: "plugin-ok",
+		pluginType: "BundlePublisher",
+	}
+
+	bundle := &common.Bundle{
+		TrustDomainId: td.IDString(),
+		RootCas:       []*common.Certificate{{DerBytes: testca.New(t, td).X509Authorities()[0].Raw}},
+	}
+
+	mt := setupTest(t, []bundlepublisher.BundlePublisher{bpFailing, bpHealthy})
+	mt.m.hooks.publishedCh = nil
+	mt.m.hooks.publishResultCh = nil
+	ctx := t.Context()
+
+	_, err := mt.datastore.AppendBundle(ctx, bundle)
+	require.NoError(t, err)
+
+	publishOnce := func() {
+		mt.logHook.Reset()
+		mt.m.callPublishBundle(ctx)
+	}
+
+	// Initial failure and failures within the threshold are not alerts.
+	publishOnce()
+	mt.requireLastPublishError(t, false)
+
+	mt.clockHook.Add(publishAlertThreshold - time.Second)
+	publishOnce()
+	mt.requireLastPublishError(t, false)
+
+	// Once failures have persisted for the threshold, the error is marked as an
+	// alert without last_publish because no publish has succeeded yet.
+	mt.clockHook.Add(time.Second)
+	publishOnce()
+	data := mt.requireLastPublishError(t, true)
+	require.NotContains(t, data, telemetry.LastPublish)
+
+	// A successful publish resets the failure streak and records last_publish.
+	bpFailing.SetError(nil)
+	mt.clockHook.Add(refreshInterval)
+	publishOnce()
+	publishedAt := mt.clockHook.Now()
+
+	// New failures within the threshold are plain errors again.
+	bpFailing.SetError(errors.New("publish error again"))
+	mt.clockHook.Add(refreshInterval)
+	publishOnce()
+	mt.requireLastPublishError(t, false)
+
+	mt.clockHook.Add(publishAlertThreshold - time.Second)
+	publishOnce()
+	mt.requireLastPublishError(t, false)
+
+	// Once the new streak reaches the threshold, the alert includes last_publish.
+	mt.clockHook.Add(time.Second)
+	publishOnce()
+	data = mt.requireLastPublishError(t, true)
+	require.Equal(t, publishedAt.UTC().Format(time.RFC3339), data[telemetry.LastPublish])
+}
+
+func TestAlertsWhenDatastoreFetchFails(t *testing.T) {
+	bp := &fakeBundlePublisher{
+		pluginName: "plugin-1",
+		pluginType: "BundlePublisher",
+	}
+
+	bundle := &common.Bundle{
+		TrustDomainId: td.IDString(),
+		RootCas:       []*common.Certificate{{DerBytes: testca.New(t, td).X509Authorities()[0].Raw}},
+	}
+
+	mt := setupTest(t, []bundlepublisher.BundlePublisher{bp})
+	mt.m.hooks.publishedCh = nil
+	mt.m.hooks.publishResultCh = nil
+	ctx := t.Context()
+
+	_, err := mt.datastore.AppendBundle(ctx, bundle)
+	require.NoError(t, err)
+
+	publishWithDatastoreErr := func(dsErr error) {
+		mt.logHook.Reset()
+		if dsErr != nil {
+			mt.datastore.SetNextError(dsErr)
+		}
+		mt.m.callPublishBundle(ctx)
+	}
+
+	// Succeed once so last_publish is recorded.
+	publishWithDatastoreErr(nil)
+	publishedAt := mt.clockHook.Now()
+
+	// Failures within the threshold are not alerts.
+	mt.clockHook.Add(refreshInterval)
+	publishWithDatastoreErr(errors.New("datastore down"))
+	mt.requireLastPublishError(t, false)
+
+	mt.clockHook.Add(publishAlertThreshold - time.Second)
+	publishWithDatastoreErr(errors.New("datastore down"))
+	mt.requireLastPublishError(t, false)
+
+	// Once the threshold passes, the datastore error is marked as an alert.
+	mt.clockHook.Add(time.Second)
+	publishWithDatastoreErr(errors.New("datastore down"))
+	data := mt.requireLastPublishError(t, true)
+	require.Equal(t, publishedAt.UTC().Format(time.RFC3339), data[telemetry.LastPublish])
+
+	// Recovery resets the failure streak.
+	mt.clockHook.Add(refreshInterval)
+	publishWithDatastoreErr(nil)
+
+	mt.clockHook.Add(refreshInterval)
+	publishWithDatastoreErr(errors.New("datastore blip"))
+	mt.requireLastPublishError(t, false)
+}
+
+func (test *managerTest) requireLastPublishError(t *testing.T, alert bool) logrus.Fields {
+	t.Helper()
+	var last *logrus.Entry
+	for _, entry := range test.logHook.AllEntries() {
+		if entry.Message == "Failed to publish bundle" {
+			last = entry
+		}
+	}
+	require.NotNil(t, last, "no publish error was logged")
+	if !alert {
+		require.NotContains(t, last.Data, telemetry.Alert)
+		return last.Data
+	}
+	require.Equal(t, true, last.Data[telemetry.Alert])
+	require.Equal(t, telemetry.FederationAlertType, last.Data[telemetry.AlertType])
+	require.Equal(t, telemetry.BundlePublishFailedAlertCondition, last.Data[telemetry.AlertCondition])
+	return last.Data
 }
