@@ -811,6 +811,67 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
+			msg:         "negative agent_ttl should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.AgentTTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative ca_ttl should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.CATTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative default_x509_svid_ttl should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.DefaultX509SVIDTTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative default_jwt_svid_ttl should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.DefaultJWTSVIDTTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative default_wit_svid_ttl should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.DefaultWITSVIDTTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative max_attested_node_info_staleness should return an error",
+			expectError: true,
+			input: func(c *Config) {
+				staleness := "-1h"
+				c.Server.MaxAttestedNodeInfoStaleness = &staleness
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg: "prune_attested_nodes_batch_size should be correctly parsed",
 			input: func(c *Config) {
 				c.Server.PruneAttestedNodesExpiredFor = "1h"
