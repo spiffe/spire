@@ -493,6 +493,67 @@ func TestRotationFails(t *testing.T) {
 	}
 }
 
+func TestRotationFailsBeforeExpiration(t *testing.T) {
+	caCert, caKey := testca.CreateCACertificate(t, nil, nil)
+	svidKM := keymanager.ForSVID(fakeagentkeymanager.New(t, ""))
+	clk := clock.NewMock(t)
+	log, hook := test.NewNullLogger()
+
+	bundle := map[spiffeid.TrustDomain]*spiffebundle.Bundle{
+		trustDomain: spiffebundle.FromX509Authorities(trustDomain, []*x509.Certificate{caCert}),
+	}
+
+	// The SVID is past its rotation point but has not expired yet.
+	svidKey, err := svidKM.GenerateKey(context.Background(), nil)
+	require.NoError(t, err)
+	notAfter := clk.Now().Add(time.Minute)
+	svid, err := createTestSVID(svidKey.Public(), caCert, caKey, clk.Now().Add(-time.Hour), notAfter)
+	require.NoError(t, err)
+
+	rotator, _ := newRotator(&RotatorConfig{
+		SVIDKeyManager:   svidKM,
+		Log:              log,
+		Metrics:          telemetry.Blackhole{},
+		TrustDomain:      trustDomain,
+		BundleStream:     cache.NewBundleStream(observer.NewProperty(bundle).Observe()),
+		Clk:              clk,
+		SVID:             svid,
+		SVIDKey:          svidKey,
+		RotationStrategy: rotationutil.NewRotationStrategy(0),
+	})
+	rotator.client = &fakeClient{
+		clk:      clk,
+		caCert:   caCert,
+		caKey:    caKey,
+		renewErr: errors.New("oh no"),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- rotator.Run(ctx)
+	}()
+
+	// The rotator keeps running and waits for the next attempt.
+	clk.WaitForAfter(time.Minute, "waiting for the rotation backoff")
+	cancel()
+	require.ErrorIs(t, <-errCh, context.Canceled)
+
+	spiretest.AssertLogsContainEntries(t, hook.AllEntries(), []spiretest.LogEntry{
+		{
+			Level:   logrus.ErrorLevel,
+			Message: "Could not rotate agent SVID",
+			Data: logrus.Fields{
+				logrus.ErrorKey:          "oh no",
+				telemetry.Alert:          "true",
+				telemetry.AlertType:      telemetry.AgentIdentityAlertType,
+				telemetry.AlertCondition: telemetry.SVIDExpiringAlertCondition,
+				telemetry.Expiration:     notAfter.UTC().Format(time.RFC3339),
+			},
+		},
+	})
+}
+
 func TestNotifyTaintedAuthority(t *testing.T) {
 	caCert, caKey := testca.CreateCACertificate(t, nil, nil)
 	anotherCert, _ := testca.CreateCACertificate(t, nil, nil)
