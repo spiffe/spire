@@ -555,3 +555,30 @@ func TestMintRunDoesNotWarnWhenTTLIsNotCapped(t *testing.T) {
 	assert.Equal(t, 0, code, "exit code does not match")
 	assert.Empty(t, stderr.String(), "stderr does not match")
 }
+
+func TestTTLToSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		ttl     time.Duration
+		want    int32
+		wantErr string
+	}{
+		{ttl: 0, want: 0},
+		{ttl: time.Nanosecond, want: 1},
+		{ttl: time.Second, want: 1},
+		{ttl: 1500 * time.Millisecond, want: 2},
+		{ttl: -time.Nanosecond, wantErr: "TTL must be non-negative"},
+		{ttl: -500 * time.Millisecond, wantErr: "TTL must be non-negative"},
+		{ttl: -time.Second, wantErr: "TTL must be non-negative"},
+		{ttl: -5 * time.Second, wantErr: "TTL must be non-negative"},
+	} {
+		t.Run(tc.ttl.String(), func(t *testing.T) {
+			got, err := ttlToSeconds(tc.ttl)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
