@@ -1,6 +1,10 @@
 package hashicorpvault
 
 import (
+	"crypto/mldsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"testing"
 	"time"
 
@@ -177,12 +181,28 @@ func TestGetKeyEntry(t *testing.T) {
 		pubKeyP256  = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEV57LFbIQZzyZ2YcKZfB9mGWkUhJv\niRzIZOqV4wRHoUOZjMuhBMR2WviEsy65TYpcBjreAc6pbneiyhlTwPvgmw==\n-----END PUBLIC KEY-----\n"
 	)
 
+	makeMLDSAPublicKeys := func(t *testing.T, params mldsa.Parameters) (pemStr, rawB64 string, wantPub *mldsa.PublicKey) {
+		t.Helper()
+		sk, err := mldsa.GenerateKey(params)
+		require.NoError(t, err)
+		pk := sk.PublicKey()
+		der, err := x509.MarshalPKIXPublicKey(pk)
+		require.NoError(t, err)
+		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+		return string(pemBytes), base64.StdEncoding.EncodeToString(pk.Bytes()), pk
+	}
+
+	mldsa44PEM, mldsa44Raw, mldsa44Pub := makeMLDSAPublicKeys(t, mldsa.MLDSA44())
+	mldsa65PEM, mldsa65Raw, mldsa65Pub := makeMLDSAPublicKeys(t, mldsa.MLDSA65())
+	mldsa87PEM, mldsa87Raw, mldsa87Pub := makeMLDSAPublicKeys(t, mldsa.MLDSA87())
+
 	for _, tt := range []struct {
 		name       string
 		entry      *vault.KeyEntry
 		serverID   string
 		expectID   string
 		expectType keymanagerv1.KeyType
+		expectPub  *mldsa.PublicKey
 		expectCode codes.Code
 		expectMsg  string
 		expectSkip bool
@@ -239,6 +259,113 @@ func TestGetKeyEntry(t *testing.T) {
 			serverID:   testServerID,
 			expectID:   "x509-CA-A",
 			expectType: keymanagerv1.KeyType_RSA_4096,
+		},
+		{
+			name: "mldsa-44 key (PEM PKIX)",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-44",
+				KeyData: map[string]any{"public_key": mldsa44PEM},
+			},
+			serverID:   testServerID,
+			expectID:   "x509-CA-A",
+			expectType: keymanagerv1.KeyType_ML_DSA_44,
+			expectPub:  mldsa44Pub,
+		},
+		{
+			name: "mldsa-44 key (raw base64)",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-44",
+				KeyData: map[string]any{"public_key": mldsa44Raw},
+			},
+			serverID:   testServerID,
+			expectID:   "x509-CA-A",
+			expectType: keymanagerv1.KeyType_ML_DSA_44,
+			expectPub:  mldsa44Pub,
+		},
+		{
+			name: "mldsa-65 key (PEM PKIX)",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-65",
+				KeyData: map[string]any{"public_key": mldsa65PEM},
+			},
+			serverID:   testServerID,
+			expectID:   "x509-CA-A",
+			expectType: keymanagerv1.KeyType_ML_DSA_65,
+			expectPub:  mldsa65Pub,
+		},
+		{
+			name: "mldsa-65 key (raw base64)",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-65",
+				KeyData: map[string]any{"public_key": mldsa65Raw},
+			},
+			serverID:   testServerID,
+			expectID:   "x509-CA-A",
+			expectType: keymanagerv1.KeyType_ML_DSA_65,
+			expectPub:  mldsa65Pub,
+		},
+		{
+			name: "mldsa-87 key (PEM PKIX)",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-87",
+				KeyData: map[string]any{"public_key": mldsa87PEM},
+			},
+			serverID:   testServerID,
+			expectID:   "x509-CA-A",
+			expectType: keymanagerv1.KeyType_ML_DSA_87,
+			expectPub:  mldsa87Pub,
+		},
+		{
+			name: "mldsa-87 key (raw base64)",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-87",
+				KeyData: map[string]any{"public_key": mldsa87Raw},
+			},
+			serverID:   testServerID,
+			expectID:   "x509-CA-A",
+			expectType: keymanagerv1.KeyType_ML_DSA_87,
+			expectPub:  mldsa87Pub,
+		},
+		{
+			name: "mldsa-65 key with invalid base64",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-65",
+				KeyData: map[string]any{"public_key": "not-valid-base64!!!"},
+			},
+			serverID:   testServerID,
+			expectCode: codes.Internal,
+			expectMsg:  "unable to decode ML-DSA public key",
+		},
+		{
+			name: "mldsa-65 key with wrong raw key length",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-65",
+				KeyData: map[string]any{"public_key": base64.StdEncoding.EncodeToString([]byte("too-short"))},
+			},
+			serverID:   testServerID,
+			expectCode: codes.Internal,
+			expectMsg:  "unable to parse raw ML-DSA public key",
+		},
+		{
+			name: "mldsa-65 key with wrong PEM block type",
+			entry: &vault.KeyEntry{
+				KeyName: testKeyName,
+				KeyType: "mldsa-65",
+				KeyData: map[string]any{
+					"public_key": "-----BEGIN MALFORMED KEY-----\nMIICIjAN\n-----END MALFORMED KEY-----\n",
+				},
+			},
+			serverID:   testServerID,
+			expectCode: codes.Internal,
+			expectMsg:  "unable to decode PEM key",
 		},
 		{
 			name: "key name does not match server ID prefix",
@@ -318,6 +445,11 @@ func TestGetKeyEntry(t *testing.T) {
 			require.Equal(t, tt.expectType, ke.PublicKey.Type)
 			require.NotEmpty(t, ke.PublicKey.PkixData)
 			require.NotEmpty(t, ke.PublicKey.Fingerprint)
+			if tt.expectPub != nil {
+				parsedPub, err := x509.ParsePKIXPublicKey(ke.PublicKey.PkixData)
+				require.NoError(t, err)
+				require.True(t, tt.expectPub.Equal(parsedPub))
+			}
 		})
 	}
 }
