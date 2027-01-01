@@ -1,8 +1,15 @@
 #!/bin/bash
 source ./common
 
+# ERROR_FATAL_APP_EXIT, which the service reports when the run command fails.
+# The services exited with code 0 in the previous step, so this exit code
+# shows that they were started again and failed.
+FAILED_RUN_EXIT_CODE=713
+
 start-service spire-server run -config invalid-config-path
 assert-service-status spire-server STOPPED
+assert-service-exit-code spire-server "${FAILED_RUN_EXIT_CODE}"
 
 start-service spire-agent run -config invalid-config-path
 assert-service-status spire-agent STOPPED
+assert-service-exit-code spire-agent "${FAILED_RUN_EXIT_CODE}"
