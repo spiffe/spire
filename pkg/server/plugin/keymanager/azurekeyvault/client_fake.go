@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"path"
+	"regexp"
 	"slices"
 	"sync"
 	"testing"
@@ -22,6 +23,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// keyNameRegexp mirrors the Key Vault object name rule: 1-127 characters,
+// containing only 0-9, a-z, A-Z, and -.
+var keyNameRegexp = regexp.MustCompile(`^[0-9a-zA-Z-]{1,127}$`)
 
 type kmsClientFake struct {
 	t               *testing.T
@@ -165,6 +170,9 @@ func (k *kmsClientFake) CreateKey(_ context.Context, keyName string, parameters 
 	if k.createKeyErr != nil {
 		return azkeys.CreateKeyResponse{}, k.createKeyErr
 	}
+	if !keyNameRegexp.MatchString(keyName) {
+		return azkeys.CreateKeyResponse{}, fmt.Errorf("BadParameter: the key name %q is invalid", keyName)
+	}
 
 	var publicKey *azkeys.JSONWebKey
 	var privateKey crypto.Signer
@@ -196,6 +204,9 @@ func (k *kmsClientFake) CreateKey(_ context.Context, keyName string, parameters 
 	tags := make(map[string]*string)
 	tags[tagNameServerTrustDomain] = new(k.trustDomain)
 	tags[tagNameServerID] = new(k.serverID)
+	for name, value := range parameters.Tags {
+		tags[name] = new(*value)
+	}
 
 	keyBundle := &azkeys.KeyBundle{
 		Attributes: keyAttr,

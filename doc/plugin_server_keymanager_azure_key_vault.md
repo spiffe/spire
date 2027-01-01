@@ -54,6 +54,14 @@ following table is provided for informational purposes only:
 |-----------------|-----------------------------------------------------------------------------------------------------------------------------------------|
 | spire-server-td | A string representing the trust domain name of the server.                                                                              |
 | spire-server-id | An identifier that is unique to the server. This is handled by either the `key_identifier_file` or `key_identifier_value` configurable. |
+| spire-key-id    | The SPIRE Key ID, set only when it can't be part of the key name (see below).                                                           |
+
+Keys are named `spire-key-<UUID>-<SPIRE Key ID>`. Key Vault only allows
+letters, digits and dashes in key names, up to 127 characters, so some SPIRE
+Key IDs don't fit. The bundle endpoint's ACME key (`bundle-acme-<domain>`) is
+one of them. For those keys, the plugin replaces the characters that aren't
+allowed with `-`, truncates the name if needed, and stores the SPIRE Key ID in
+the `spire-key-id` tag so it can find the key again after a restart.
 
 The plugin needs a way to identify the specific server instance where it's
 running. For that, either the `key_identifier_file` or `key_identifier_value`
