@@ -1398,6 +1398,55 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
+			msg:         "negative default_x509_svid_ttl returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.DefaultX509SVIDTTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative default_wit_svid_ttl returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.DefaultWITSVIDTTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "zero default_x509_svid_ttl is kept as disabled",
+			input: func(c *Config) {
+				c.Server.DefaultX509SVIDTTL = "0s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, time.Duration(0), c.X509SVIDTTL)
+			},
+		},
+		{
+			msg:         "negative ca_ttl returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.CATTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative agent_ttl returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.AgentTTL = "-1h"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
 			msg:         "invalid default_x509_svid_ttl returns an error",
 			expectError: true,
 			input: func(c *Config) {
