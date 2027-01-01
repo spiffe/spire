@@ -581,6 +581,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 			return nil, fmt.Errorf("could not parse max attested node staleness %q: %w", *c.Server.MaxAttestedNodeInfoStaleness, err)
 		}
 
+		if maxAttestedNodeInfoStaleness < 0 {
+			return nil, fmt.Errorf("max_attested_node_info_staleness (%s) must not be negative", maxAttestedNodeInfoStaleness)
+		}
 		sc.MaxAttestedNodeInfoStaleness = maxAttestedNodeInfoStaleness
 	}
 
@@ -597,6 +600,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("could not parse agent ttl %q: %w", c.Server.AgentTTL, err)
 		}
+		if ttl < 0 {
+			return nil, fmt.Errorf("agent_ttl (%s) must not be negative", ttl)
+		}
 		sc.AgentTTL = ttl
 	}
 
@@ -605,6 +611,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		ttl, err := time.ParseDuration(c.Server.DefaultX509SVIDTTL)
 		if err != nil {
 			return nil, fmt.Errorf("could not parse default X509 SVID ttl %q: %w", c.Server.DefaultX509SVIDTTL, err)
+		}
+		if ttl < 0 {
+			return nil, fmt.Errorf("default_x509_svid_ttl (%s) must not be negative", ttl)
 		}
 		sc.X509SVIDTTL = ttl
 	default:
@@ -618,6 +627,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("could not parse default JWT SVID ttl %q: %w", c.Server.DefaultJWTSVIDTTL, err)
 		}
+		if ttl < 0 {
+			return nil, fmt.Errorf("default_jwt_svid_ttl (%s) must not be negative", ttl)
+		}
 		sc.JWTSVIDTTL = ttl
 	} else {
 		// If not set using new field then use hard-coded default TTL
@@ -630,6 +642,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("could not parse default WIT SVID ttl %q: %w", c.Server.Experimental.DefaultWITSVIDTTL, err)
 		}
+		if ttl < 0 {
+			return nil, fmt.Errorf("default_wit_svid_ttl (%s) must not be negative", ttl)
+		}
 		sc.WITSVIDTTL = ttl
 	} else {
 		sc.WITSVIDTTL = credtemplate.DefaultWITSVIDTTL
@@ -639,6 +654,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		ttl, err := time.ParseDuration(c.Server.CATTL)
 		if err != nil {
 			return nil, fmt.Errorf("could not parse default CA ttl %q: %w", c.Server.CATTL, err)
+		}
+		if ttl < 0 {
+			return nil, fmt.Errorf("ca_ttl (%s) must not be negative", ttl)
 		}
 		sc.CATTL = ttl
 	}
