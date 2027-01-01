@@ -138,8 +138,12 @@ func TestProtoToBundle(t *testing.T) {
 	pkixBytes, err := base64.StdEncoding.DecodeString("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYSlUVLqTD8DEnA4F1EWMTf5RXc5lnCxw+5WKJwngEL3rPc9i4Tgzz9riR3I/NiSlkgRO1WsxBusqpC284j9dXA==")
 	require.NoError(t, err)
 
-	_, expectedX509Err := x509.ParseCertificates([]byte("malformed"))
+	_, expectedX509Err := x509.ParseCertificate([]byte("malformed"))
 	require.Error(t, expectedX509Err)
+	_, expectedEmptyX509Err := x509.ParseCertificate([]byte{})
+	require.Error(t, expectedEmptyX509Err)
+	_, expectedMultiX509Err := x509.ParseCertificate(append(append([]byte{}, rootCA.Raw...), rootCA.Raw...))
+	require.Error(t, expectedMultiX509Err)
 	_, expectedJWTErr := x509.ParsePKIXPublicKey([]byte("malformed"))
 	require.Error(t, expectedJWTErr)
 
@@ -251,6 +255,38 @@ func TestProtoToBundle(t *testing.T) {
 				},
 			},
 			expectError: fmt.Sprintf("unable to parse X.509 authority: %v", expectedX509Err),
+		},
+		{
+			name: "Nil X.509 authority entry",
+			bundle: &types.Bundle{
+				TrustDomain:     td.Name(),
+				X509Authorities: []*types.X509Certificate{nil},
+			},
+			expectError: "unable to parse X.509 authority: X.509 certificate is missing",
+		},
+		{
+			name: "Empty X.509 certificate bytes",
+			bundle: &types.Bundle{
+				TrustDomain: td.Name(),
+				X509Authorities: []*types.X509Certificate{
+					{
+						Asn1: []byte{},
+					},
+				},
+			},
+			expectError: fmt.Sprintf("unable to parse X.509 authority: %v", expectedEmptyX509Err),
+		},
+		{
+			name: "Multiple concatenated X.509 certificates in single authority",
+			bundle: &types.Bundle{
+				TrustDomain: td.Name(),
+				X509Authorities: []*types.X509Certificate{
+					{
+						Asn1: append(append([]byte{}, rootCA.Raw...), rootCA.Raw...),
+					},
+				},
+			},
+			expectError: fmt.Sprintf("unable to parse X.509 authority: %v", expectedMultiX509Err),
 		},
 		{
 			name: "Invalid JWT key bytes",
