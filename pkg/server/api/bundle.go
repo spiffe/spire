@@ -126,7 +126,10 @@ func ProtoToBundleMask(mask *types.BundleMask) *common.BundleMask {
 func ParseX509Authorities(certs []*types.X509Certificate) ([]*common.Certificate, error) {
 	var rootCAs []*common.Certificate
 	for _, rootCA := range certs {
-		if _, err := x509.ParseCertificates(rootCA.Asn1); err != nil {
+		if rootCA == nil {
+			return nil, errors.New("X.509 certificate is missing")
+		}
+		if _, err := x509.ParseCertificate(rootCA.Asn1); err != nil {
 			return nil, err
 		}
 
