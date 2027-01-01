@@ -140,11 +140,114 @@ func TestReconstructEffectiveX509CAExpiry(t *testing.T) {
 		Catalog:     cat,
 	}
 
-	effectiveNotAfter, err := loader.reconstructEffectiveX509CAExpiry(ctx, &journal.X509CAEntry{
+	verifiedChains, err := loader.verifyStoredX509CA(ctx, &journal.X509CAEntry{
 		IssuedAt: now.Unix(),
 	}, intermediate, []*x509.Certificate{intermediate})
 	require.NoError(t, err)
-	require.Equal(t, root.NotAfter, effectiveNotAfter)
+	require.Equal(t, root.NotAfter, ca.EffectiveX509ChainExpiry(verifiedChains))
+	require.Equal(t, x509util.SubjectKeyIDToString(root.SubjectKeyId), upstreamRootID(verifiedChains))
+}
+
+func TestLoadX509CASlotReplacesIntermediateUpstreamAuthorityID(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	log, _ := test.NewNullLogger()
+	ds := fakedatastore.New(t)
+	km := fakeserverkeymanager.New(t)
+	cat := fakeservercatalog.New()
+	cat.SetDataStore(ds)
+	cat.SetKeyManager(km)
+
+	caOptions := []testca.CertificateOption{
+		testca.WithLifetime(now.Add(-time.Hour), now.Add(time.Hour)),
+		testca.WithKeyUsage(x509.KeyUsageCertSign | x509.KeyUsageCRLSign),
+	}
+	root, rootKey := testca.CreateCACertificate(t, nil, nil, caOptions...)
+	intermediate, intermediateKey := testca.CreateCACertificate(t, root, rootKey, caOptions...)
+	localTemplate, _ := testca.CreateCACertificate(t, intermediate, intermediateKey, caOptions...)
+	localKey, err := km.GenerateKey(ctx, x509CAKmKeyID("A"), keymanager.ECP256)
+	require.NoError(t, err)
+	local := testca.CreateCertificate(t, localTemplate, intermediate, localKey.Public(), intermediateKey)
+
+	intermediateID := x509util.SubjectKeyIDToString(intermediate.SubjectKeyId)
+	entry := &journal.X509CAEntry{
+		SlotId:              "A",
+		IssuedAt:            now.Unix(),
+		NotAfter:            local.NotAfter.Unix(),
+		NotAfterIsEffective: true,
+		Certificate:         local.Raw,
+		UpstreamChain:       [][]byte{local.Raw, intermediate.Raw},
+		Status:              journal.Status_ACTIVE,
+		UpstreamAuthorityId: intermediateID,
+	}
+	loader := &SlotLoader{TrustDomain: testTrustDomain, Log: log, Catalog: cat}
+
+	for _, tt := range []struct {
+		name     string
+		rootCAs  []*common.Certificate
+		expectID string
+	}{
+		{name: "root in bundle", rootCAs: []*common.Certificate{{DerBytes: root.Raw}}, expectID: x509util.SubjectKeyIDToString(root.SubjectKeyId)},
+		{name: "root not in bundle", expectID: intermediateID},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ds.SetBundle(ctx, &common.Bundle{TrustDomainId: testTrustDomain.IDString(), RootCas: tt.rootCAs})
+			require.NoError(t, err)
+			slot, badReason, err := loader.loadX509CASlotFromEntry(ctx, entry)
+			require.NoError(t, err)
+			require.Empty(t, badReason)
+			require.Equal(t, tt.expectID, slot.UpstreamAuthorityID())
+		})
+	}
+}
+
+func TestLoadX509CASlotKeepsStoredRootWithCrossSignedChain(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	log, _ := test.NewNullLogger()
+	ds := fakedatastore.New(t)
+	km := fakeserverkeymanager.New(t)
+	cat := fakeservercatalog.New()
+	cat.SetDataStore(ds)
+	cat.SetKeyManager(km)
+
+	caOptions := []testca.CertificateOption{
+		testca.WithLifetime(now.Add(-time.Hour), now.Add(time.Hour)),
+		testca.WithKeyUsage(x509.KeyUsageCertSign | x509.KeyUsageCRLSign),
+	}
+	oldRoot, oldRootKey := testca.CreateCACertificate(t, nil, nil, caOptions...)
+	newRoot, newRootKey := testca.CreateCACertificate(t, nil, nil, caOptions...)
+	crossTemplate := *newRoot
+	crossTemplate.AuthorityKeyId = oldRoot.SubjectKeyId
+	crossSigned := testca.CreateCertificate(t, &crossTemplate, oldRoot, newRoot.PublicKey, oldRootKey)
+	localTemplate, _ := testca.CreateCACertificate(t, newRoot, newRootKey, caOptions...)
+	localKey, err := km.GenerateKey(ctx, x509CAKmKeyID("A"), keymanager.ECP256)
+	require.NoError(t, err)
+	local := testca.CreateCertificate(t, localTemplate, newRoot, localKey.Public(), newRootKey)
+
+	_, err = ds.SetBundle(ctx, &common.Bundle{
+		TrustDomainId: testTrustDomain.IDString(),
+		RootCas:       []*common.Certificate{{DerBytes: oldRoot.Raw}, {DerBytes: newRoot.Raw}},
+	})
+	require.NoError(t, err)
+
+	loader := &SlotLoader{TrustDomain: testTrustDomain, Log: log, Catalog: cat}
+	for _, root := range []*x509.Certificate{oldRoot, newRoot} {
+		rootID := x509util.SubjectKeyIDToString(root.SubjectKeyId)
+		slot, badReason, err := loader.loadX509CASlotFromEntry(ctx, &journal.X509CAEntry{
+			SlotId:              "A",
+			IssuedAt:            now.Unix(),
+			NotAfter:            local.NotAfter.Unix(),
+			NotAfterIsEffective: true,
+			Certificate:         local.Raw,
+			UpstreamChain:       [][]byte{local.Raw, crossSigned.Raw},
+			Status:              journal.Status_ACTIVE,
+			UpstreamAuthorityId: rootID,
+		})
+		require.NoError(t, err)
+		require.Empty(t, badReason)
+		require.Equal(t, rootID, slot.UpstreamAuthorityID())
+	}
 }
 
 func TestLegacyX509CAExpiryMigration(t *testing.T) {

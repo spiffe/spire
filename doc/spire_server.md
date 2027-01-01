@@ -910,6 +910,8 @@ Marks the previously active X.509 authority as being tainted.
 
 Revokes the previously active X.509 upstream authority by removing it from the bundle and propagating this update throughout the cluster.
 
+If the upstream authority signs from an intermediate CA, use the Subject Key Identifier of the root CA. `spire-server localauthority x509 show` prints it.
+
 | Command         | Action                                                                                                                 | Default                            |
 |:----------------|:-----------------------------------------------------------------------------------------------------------------------|:-----------------------------------|
 | `-output`       | Desired output format (`pretty`, `json`)                                                                               | `pretty`                           |
@@ -919,6 +921,8 @@ Revokes the previously active X.509 upstream authority by removing it from the b
 ### `spire-server upstreamauthority taint`
 
 Marks the provided X.509 upstream authority as being tainted.
+
+If the upstream authority signs from an intermediate CA, use the Subject Key Identifier of the root CA. `spire-server localauthority x509 show` prints it.
 
 | Command         | Action                                                                                                                 | Default                            |
 |:----------------|:-----------------------------------------------------------------------------------------------------------------------|:-----------------------------------|

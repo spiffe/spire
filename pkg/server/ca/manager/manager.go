@@ -360,7 +360,7 @@ func (m *Manager) PrepareX509CA(ctx context.Context) (err error) {
 	// Set key from new CA, to be able to get it after
 	// slot moved to old state
 	slot.authorityID = x509util.SubjectKeyIDToString(x509CA.Certificate.SubjectKeyId)
-	slot.upstreamAuthorityID = x509util.SubjectKeyIDToString(x509CA.Certificate.AuthorityKeyId)
+	slot.upstreamAuthorityID = x509CA.UpstreamAuthorityID
 	slot.publicKey = slot.x509CA.Certificate.PublicKey
 	slot.notAfter = slot.x509CA.NotAfter
 
@@ -1151,8 +1151,10 @@ func (m *Manager) upstreamSignX509CA(ctx context.Context, signer crypto.Signer) 
 	}
 
 	var notAfter time.Time
+	var roots []*x509.Certificate
 	caChain, err := m.upstreamClient.MintX509CA(ctx, csr, m.caTTL, func(x509CA, upstreamRoots []*x509.Certificate) error {
 		var err error
+		roots = upstreamRoots
 		notAfter, err = validator.ValidateUpstreamX509CA(x509CA, upstreamRoots)
 		return err
 	})
@@ -1160,11 +1162,17 @@ func (m *Manager) upstreamSignX509CA(ctx context.Context, signer crypto.Signer) 
 		return nil, err
 	}
 
+	verifiedChains, err := verifyUpstreamChain(caChain[0], caChain, roots, m.c.Clock.Now())
+	if err != nil {
+		return nil, err
+	}
+
 	return &ca.X509CA{
-		Signer:        signer,
-		Certificate:   caChain[0],
-		UpstreamChain: caChain,
-		NotAfter:      notAfter,
+		Signer:              signer,
+		Certificate:         caChain[0],
+		UpstreamChain:       caChain,
+		UpstreamAuthorityID: upstreamRootID(verifiedChains),
+		NotAfter:            notAfter,
 	}, nil
 }
 

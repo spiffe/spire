@@ -129,6 +129,11 @@ type X509CA struct {
 	// signed by an UpstreamCA.
 	UpstreamChain []*x509.Certificate
 
+	// UpstreamAuthorityID is the subject key ID of the upstream root that
+	// UpstreamChain chains to. It is only set if the CA is signed by an
+	// UpstreamCA.
+	UpstreamAuthorityID string
+
 	// NotAfter is the effective expiration of the CA chain.
 	NotAfter time.Time
 }
