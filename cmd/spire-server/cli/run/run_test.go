@@ -1862,7 +1862,57 @@ func TestNewServerConfig(t *testing.T) {
 			},
 		},
 		{
-			msg: "agent sync audit filtering is enabled",
+			msg:         "negative cache_reload_interval returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.CacheReloadInterval = "-5s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative full_cache_reload_interval returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.FullCacheReloadInterval = "-5s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative prune_events_older_than returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.PruneEventsOlderThan = "-5s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative sql_transaction_timeout returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.SQLTransactionTimeout = "-5s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "negative event_timeout returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.EventTimeout = "-5s"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "agent sync audit filtering is enabled",
 			input: func(c *Config) {
 				c.Server.AuditLogExcludeAgentSync = true
 			},

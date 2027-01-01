@@ -839,6 +839,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("could not parse cache reload interval: %w", err)
 		}
+		if interval <= 0 {
+			return nil, fmt.Errorf("cache_reload_interval (%s) must be positive", interval)
+		}
 		sc.CacheReloadInterval = interval
 	}
 
@@ -847,6 +850,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("could not parse full cache reload interval: %w", err)
 		}
+		if interval <= 0 {
+			return nil, fmt.Errorf("full_cache_reload_interval (%s) must be positive", interval)
+		}
 		sc.FullCacheReloadInterval = interval
 	}
 
@@ -854,6 +860,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		interval, err := time.ParseDuration(c.Server.Experimental.PruneEventsOlderThan)
 		if err != nil {
 			return nil, fmt.Errorf("could not parse prune events interval: %w", err)
+		}
+		if interval <= 0 {
+			return nil, fmt.Errorf("prune_events_older_than (%s) must be positive", interval)
 		}
 		sc.PruneEventsOlderThan = interval
 	}
@@ -867,6 +876,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		if err != nil {
 			return nil, fmt.Errorf("could not parse SQL transaction timeout interval: %w", err)
 		}
+		if interval <= 0 {
+			return nil, fmt.Errorf("sql_transaction_timeout (%s) must be positive", interval)
+		}
 		sc.EventTimeout = interval
 	}
 
@@ -874,6 +886,9 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		interval, err := time.ParseDuration(c.Server.Experimental.EventTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("could not parse event timeout interval: %w", err)
+		}
+		if interval <= 0 {
+			return nil, fmt.Errorf("event_timeout (%s) must be positive", interval)
 		}
 		sc.EventTimeout = interval
 	}
