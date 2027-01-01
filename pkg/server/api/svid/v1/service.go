@@ -8,6 +8,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -783,6 +784,13 @@ func ValidatePublicKeyAndSigningAlgorithm(publicKey crypto.PublicKey, signingAlg
 			if signingAlgorithm != "ES512" {
 				return fmt.Errorf("unsupported signing algorithm for ec-p521 key: %s", signingAlgorithm)
 			}
+		default:
+			if publicKey.Curve != nil {
+				if params := publicKey.Curve.Params(); params != nil && params.Name != "" {
+					return fmt.Errorf("unsupported elliptic curve: %s", params.Name)
+				}
+			}
+			return errors.New("unsupported elliptic curve")
 		}
 	case *mldsa.PublicKey:
 		if signingAlgorithm != publicKey.Parameters().String() {

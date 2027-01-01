@@ -872,6 +872,7 @@ func TestServiceMintWITSVID(t *testing.T) {
 		err              string
 		expiresAt        time.Time
 		id               spiffeid.ID
+		curve            elliptic.Curve
 		signingAlgorithm string
 		ttl              time.Duration
 		disableWITSVIDs  bool
@@ -967,6 +968,35 @@ func TestServiceMintWITSVID(t *testing.T) {
 						telemetry.SPIFFEID:      "spiffe://example.org/workload1",
 						telemetry.StatusCode:    "InvalidArgument",
 						telemetry.StatusMessage: "invalid signing algorithm or key type: unsupported signing algorithm for ec-p256 key: ES123",
+						telemetry.TTL:           "0",
+					},
+				},
+			},
+		},
+		{
+			name:  "unsupported elliptic curve",
+			code:  codes.InvalidArgument,
+			id:    workloadID,
+			curve: elliptic.P224(),
+			err:   "unsupported elliptic curve: P-224",
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid argument: invalid signing algorithm or key type",
+					Data: logrus.Fields{
+						logrus.ErrorKey:    "unsupported elliptic curve: P-224",
+						telemetry.SPIFFEID: "spiffe://example.org/workload1",
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:        "error",
+						telemetry.Type:          "audit",
+						telemetry.SPIFFEID:      "spiffe://example.org/workload1",
+						telemetry.StatusCode:    "InvalidArgument",
+						telemetry.StatusMessage: "invalid signing algorithm or key type: unsupported elliptic curve: P-224",
 						telemetry.TTL:           "0",
 					},
 				},
@@ -1091,7 +1121,11 @@ func TestServiceMintWITSVID(t *testing.T) {
 				tt.signingAlgorithm = "ES256"
 			}
 
-			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			curve := tt.curve
+			if curve == nil {
+				curve = elliptic.P256()
+			}
+			key, err := ecdsa.GenerateKey(curve, rand.Reader)
 			require.NoError(t, err)
 
 			keyDer, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
@@ -2457,6 +2491,46 @@ func TestServiceBatchNewWITSVID(t *testing.T) {
 				},
 			},
 		}, {
+			name: "unsupported elliptic curve",
+			reqs: []string{workloadEntry1.Id},
+			setPublicKey: func() []byte {
+				key, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+				require.NoError(t, err)
+				keyDer, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+				require.NoError(t, err)
+				return keyDer
+			},
+			expectResults: []*expectResult{
+				{
+					status: &types.Status{
+						Code:    int32(codes.InvalidArgument),
+						Message: "invalid signing algorithm or key type: unsupported elliptic curve: P-224",
+					},
+				},
+			},
+			expectLogs: []spiretest.LogEntry{
+				{
+					Level:   logrus.ErrorLevel,
+					Message: "Invalid argument: invalid signing algorithm or key type",
+					Data: logrus.Fields{
+						telemetry.RegistrationID: "workload1",
+						logrus.ErrorKey:          "unsupported elliptic curve: P-224",
+					},
+				},
+				{
+					Level:   logrus.InfoLevel,
+					Message: "API accessed",
+					Data: logrus.Fields{
+						telemetry.Status:         "error",
+						telemetry.Type:           "audit",
+						telemetry.RegistrationID: "workload1",
+						telemetry.StatusCode:     "InvalidArgument",
+						telemetry.StatusMessage:  "invalid signing algorithm or key type: unsupported elliptic curve: P-224",
+						telemetry.SPIFFEID:       "",
+					},
+				},
+			},
+		}, {
 			name:         "no caller id",
 			reqs:         []string{workloadEntry1.Id},
 			code:         codes.Internal,
@@ -3128,6 +3202,11 @@ func TestNewDownstreamX509CA(t *testing.T) {
 }
 
 func TestValidatePublicKeyAndSigningAlgorithm(t *testing.T) {
+	p224Key, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+	require.NoError(t, err)
+	p521Key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	require.NoError(t, err)
+
 	testCases := []struct {
 		name              string
 		key               crypto.PublicKey
@@ -3157,6 +3236,24 @@ func TestValidatePublicKeyAndSigningAlgorithm(t *testing.T) {
 			key:               &testkey.MustEC384().PublicKey,
 			signingAlgorithms: []string{"ES384", "ES256", "BLABLA"},
 			expectedErrors:    []error{nil, errors.New("unsupported signing algorithm for ec-p384 key: ES256"), errors.New("unsupported signing algorithm for ec-p384 key: BLABLA")},
+		},
+		{
+			name:              "ec-p521",
+			key:               &p521Key.PublicKey,
+			signingAlgorithms: []string{"ES512", "ES256", "BLABLA"},
+			expectedErrors:    []error{nil, errors.New("unsupported signing algorithm for ec-p521 key: ES256"), errors.New("unsupported signing algorithm for ec-p521 key: BLABLA")},
+		},
+		{
+			name:              "ec-p224",
+			key:               &p224Key.PublicKey,
+			signingAlgorithms: []string{"", "ES256", "RS256", "BLABLA"},
+			expectedErrors:    []error{errors.New("unsupported elliptic curve: P-224"), errors.New("unsupported elliptic curve: P-224"), errors.New("unsupported elliptic curve: P-224"), errors.New("unsupported elliptic curve: P-224")},
+		},
+		{
+			name:              "ec-nil-curve",
+			key:               &ecdsa.PublicKey{},
+			signingAlgorithms: []string{"ES256"},
+			expectedErrors:    []error{errors.New("unsupported elliptic curve")},
 		},
 		{
 			name:              "ml-dsa-44",
