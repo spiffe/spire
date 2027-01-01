@@ -28,6 +28,8 @@ func newShowCommand(env *commoncli.Env) cli.Command {
 }
 
 type showCommand struct {
+	flags *flag.FlagSet
+
 	// Type and value are delimited by a colon (:)
 	// ex. "unix:uid:1000" or "spiffe_id:spiffe://example.org/foo"
 	selectors StringsFlag
@@ -70,6 +72,7 @@ func (*showCommand) Synopsis() string {
 }
 
 func (c *showCommand) AppendFlags(f *flag.FlagSet) {
+	c.flags = f
 	f.StringVar(&c.entryID, "entryID", "", "The Entry ID of the records to show")
 	f.StringVar(&c.parentID, "parentID", "", "The Parent ID of the records to show")
 	f.StringVar(&c.spiffeID, "spiffeID", "", "The SPIFFE ID of the records to show")
@@ -100,14 +103,21 @@ func (c *showCommand) Run(ctx context.Context, _ *commoncli.Env, serverClient ut
 
 // validate ensures that the values in showCommand are valid
 func (c *showCommand) validate() error {
-	// If entryID is given, it should be the only constraint
-	if c.entryID != "" {
-		if c.parentID != "" || c.spiffeID != "" || len(c.selectors) > 0 {
-			return errors.New("the -entryID flag can't be combined with others")
-		}
+	if c.entryID == "" {
+		return nil
 	}
 
-	return nil
+	// GetEntry cannot apply list filters. Check which flags were supplied so
+	// that an explicit -downstream=false is distinct from the default.
+	var err error
+	c.flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "parentID", "spiffeID", "selector", "federatesWith", "hint", "downstream",
+			"matchSelectorsOn", "matchFederatesWithOn":
+			err = errors.New("the -entryID flag can't be combined with others")
+		}
+	})
+	return err
 }
 
 func (c *showCommand) fetchEntries(ctx context.Context, client entryv1.EntryClient) (*entryv1.ListEntriesResponse, error) {
