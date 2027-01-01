@@ -192,6 +192,9 @@ func (k *kmsClientFake) CreateKey(_ context.Context, keyName string, parameters 
 		Created: new(time.Now()),
 		Updated: new(time.Now()),
 	}
+	if parameters.KeyAttributes != nil {
+		keyAttr.Expires = parameters.KeyAttributes.Expires
+	}
 
 	tags := make(map[string]*string)
 	tags[tagNameServerTrustDomain] = new(k.trustDomain)
@@ -233,7 +236,7 @@ func (k *kmsClientFake) DeleteKey(_ context.Context, name string, _ *azkeys.Dele
 	return azkeys.DeleteKeyResponse{DeletedKey: deletedKey}, nil
 }
 
-func (k *kmsClientFake) UpdateKey(_ context.Context, name, _ string, _ azkeys.UpdateKeyParameters, _ *azkeys.UpdateKeyOptions) (azkeys.UpdateKeyResponse, error) {
+func (k *kmsClientFake) UpdateKey(_ context.Context, name, _ string, parameters azkeys.UpdateKeyParameters, _ *azkeys.UpdateKeyOptions) (azkeys.UpdateKeyResponse, error) {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
 	if k.updateKeyErr != nil {
@@ -245,6 +248,9 @@ func (k *kmsClientFake) UpdateKey(_ context.Context, name, _ string, _ azkeys.Up
 	}
 
 	keyEntry.KeyBundle.Attributes.Updated = new(k.store.clk.Now())
+	if parameters.KeyAttributes != nil && parameters.KeyAttributes.Expires != nil {
+		keyEntry.KeyBundle.Attributes.Expires = parameters.KeyAttributes.Expires
+	}
 	k.store.SaveKeyEntry(keyEntry)
 
 	keyBundle := &azkeys.KeyBundle{
