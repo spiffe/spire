@@ -10,8 +10,9 @@ import (
 )
 
 var (
-	templateWithTags = agentpathtemplate.MustParse("/{{ .Tags.a }}/{{ .Tags.b }}")
-	trustDomain      = spiffeid.RequireTrustDomainFromString("example.org")
+	templateWithTags        = agentpathtemplate.MustParse("/{{ .Tags.a }}/{{ .Tags.b }}")
+	templateWithTrustDomain = agentpathtemplate.MustParse("/{{ .PluginName }}/{{ .TrustDomain }}/{{ .InstanceID }}")
+	trustDomain             = spiffeid.RequireTrustDomainFromString("example.org")
 )
 
 func TestMakeSpiffeID(t *testing.T) {
@@ -40,6 +41,14 @@ func TestMakeSpiffeID(t *testing.T) {
 				"b": "d",
 			},
 			want: "spiffe://example.org/spire/agent/c/d",
+		},
+		{
+			name:              "trust domain",
+			agentPathTemplate: templateWithTrustDomain,
+			doc: imds.InstanceIdentityDocument{
+				InstanceID: "instanceID",
+			},
+			want: "spiffe://example.org/spire/agent/aws_iid/example.org/instanceID",
 		},
 	}
 	for _, tt := range tests {

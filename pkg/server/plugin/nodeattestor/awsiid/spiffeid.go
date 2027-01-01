@@ -24,11 +24,12 @@ type instanceTags map[string]string
 // makeAgentID creates an agent ID from IID data
 func makeAgentID(td spiffeid.TrustDomain, agentPathTemplate *agentpathtemplate.Template, doc imds.InstanceIdentityDocument, tags instanceTags) (spiffeid.ID, error) {
 	agentPath, err := agentPathTemplate.Execute(agentPathTemplateData{
-		InstanceID: doc.InstanceID,
-		AccountID:  doc.AccountID,
-		Region:     doc.Region,
-		PluginName: aws.PluginName,
-		Tags:       tags,
+		InstanceID:  doc.InstanceID,
+		AccountID:   doc.AccountID,
+		Region:      doc.Region,
+		PluginName:  aws.PluginName,
+		TrustDomain: td.Name(),
+		Tags:        tags,
 	})
 	if err != nil {
 		return spiffeid.ID{}, err
