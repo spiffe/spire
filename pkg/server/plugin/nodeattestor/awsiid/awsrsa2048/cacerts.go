@@ -841,6 +841,29 @@ xZDHynC3KUprQGx1+Z9QqPrDf180MaoqAlTl4+W6Pr2NJYrVUFGS/ivYshMg574l
 CPU6r4wWZSKwEUXq4BInYX6z6iclp/p/J5QnJp2mAwyi6M+I13Y=
 -----END CERTIFICATE-----`
 
+	// South America (Chile) — sa-west-1
+	// Expires: Jun 21, 2205
+	saWest1Cert = `-----BEGIN CERTIFICATE-----
+MIIDOzCCAiOgAwIBAgIJAKkru2r20XYmMA0GCSqGSIb3DQEBCwUAMFwxCzAJBgNV
+BAYTAlVTMRkwFwYDVQQIExBXYXNoaW5ndG9uIFN0YXRlMRAwDgYDVQQHEwdTZWF0
+dGxlMSAwHgYDVQQKExdBbWF6b24gV2ViIFNlcnZpY2VzIExMQzAgFw0yNjAxMTUx
+MTA3MjJaGA8yMjA1MDYyMTExMDcyMlowXDELMAkGA1UEBhMCVVMxGTAXBgNVBAgT
+EFdhc2hpbmd0b24gU3RhdGUxEDAOBgNVBAcTB1NlYXR0bGUxIDAeBgNVBAoTF0Ft
+YXpvbiBXZWIgU2VydmljZXMgTExDMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIB
+CgKCAQEA7SOmNthRFwS6kKl7PT9DGbAzoRVFd/TCxu20FrYiwfU4C1nUK5g4kjoN
+4Bw9qKdiazaIIQWrhciMijWSK+seHUB4a5pxeNsZ6PlNdw7JJAte75Hyge1scYmT
+y3ETApZoPB+9lHr6rPvEQA6Abp5dJQhdt0emE4h5pQuhLgNnRFwZlHd4JHzN/71a
+pGNc7LKhaghFFS3QlXtBr5CTI4yGzGBtP5DMXK5LBWwtNDsEJviS307q6IMzynE9
+HmbDPd3J0F6HcMxUnf7gOFC36c+9DbjCv9zkKXyjJNKLeO6N9G0H3q34FmhQovFZ
+tmmCYO/f+yJGnJ5P+XQnmthefdBvaQIDAQABMA0GCSqGSIb3DQEBCwUAA4IBAQDA
+mUzAlZCdLu4phJ5Lish8KN6vK49KcDnVAMeXYl7yN3OA7LuKEMiUqVA+3GUbu12o
+48MZeR3uLAMVeoB1Tl0tpKQK/yP8Ofba0lPeHGYACUaIi08JtimJv9CzD1NR/vLJ
+nnfeqSXKGCIGygt3DzEggXryTEe8Td1CWXxkleby+yz701VUU20mbaDebysASHlJ
+Wb30fGQTXs/XF6HhGG3MhfDteGHlYSGVNGVWDmtrhERmgBSgCWoXjjo7cvOS5RRF
+zF2R9jWiQSzsOY8IN0blBWs5XjMi1HWYwVrhbr34ozgX/rquqrh2+uhhKUgz7OE1
+xUjPnBZmHAdZWaKV9rc9
+-----END CERTIFICATE-----`
+
 	// South America (Sao Paulo) — sa-east-1
 	// Expires: Jan 17, 2195
 	saEast1Cert = `-----BEGIN CERTIFICATE-----
@@ -1012,6 +1035,7 @@ var CACerts = map[string]string{
 	"mx-central-1":   mxCentral1Cert,
 	"me-south-1":     meSouth1Cert,
 	"me-central-1":   meCentral1Cert,
+	"sa-west-1":      saWest1Cert,
 	"sa-east-1":      saEast1Cert,
 	"us-east-1":      usEast1Cert,
 	"us-east-2":      usEast2Cert,
