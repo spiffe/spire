@@ -320,6 +320,14 @@ func TestProtoToBundle(t *testing.T) {
 			expectError: "unable to parse JWT authority: missing key ID",
 		},
 		{
+			name: "Nil JWT authority entry",
+			bundle: &types.Bundle{
+				TrustDomain:    td.Name(),
+				JwtAuthorities: []*types.JWTKey{nil},
+			},
+			expectError: "unable to parse JWT authority: JWT authority is missing",
+		},
+		{
 			name: "Invalid WIT key bytes",
 			bundle: &types.Bundle{
 				TrustDomain:    td.Name(),
@@ -349,6 +357,14 @@ func TestProtoToBundle(t *testing.T) {
 				},
 			},
 			expectError: "unable to parse WIT authority: missing key ID",
+		},
+		{
+			name: "Nil WIT authority entry",
+			bundle: &types.Bundle{
+				TrustDomain:    td.Name(),
+				WitAuthorities: []*types.WITKey{nil},
+			},
+			expectError: "unable to parse WIT authority: WIT authority is missing",
 		},
 		{
 			name:        "no bundle",
