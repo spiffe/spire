@@ -425,6 +425,12 @@ func (m *Manager) ActivateX509CA(ctx context.Context) {
 func (m *Manager) RotateX509CA(ctx context.Context) error {
 	m.x509CAMutex.Lock()
 	defer m.x509CAMutex.Unlock()
+
+	// Callers check the next slot before taking the lock, so the prepared CA
+	// may have been activated or discarded in the meantime.
+	if m.nextX509CA.IsEmpty() {
+		return errors.New("no prepared X509 CA to activate")
+	}
 	if !m.nextX509CA.NotAfter().After(m.c.Clock.Now()) {
 		m.nextX509CA.Reset()
 		return errors.New("prepared X509 CA has expired")
@@ -535,6 +541,13 @@ func (m *Manager) RotateJWTKey(ctx context.Context) {
 
 	m.jwtKeyMutex.Lock()
 	defer m.jwtKeyMutex.Unlock()
+
+	// Callers check the next slot before taking the lock, so the prepared key
+	// may have been activated in the meantime.
+	if m.nextJWTKey.IsEmpty() {
+		m.c.Log.Warn("No prepared JWT key to activate; skipping rotation")
+		return
+	}
 
 	m.currentJWTKey, m.nextJWTKey = m.nextJWTKey, m.currentJWTKey
 	m.nextJWTKey.Reset()
@@ -686,6 +699,13 @@ func (m *Manager) RotateWITKey(ctx context.Context) {
 
 	m.witKeyMutex.Lock()
 	defer m.witKeyMutex.Unlock()
+
+	// Callers check the next slot before taking the lock, so the prepared key
+	// may have been activated in the meantime.
+	if m.nextWITKey.IsEmpty() {
+		m.c.Log.Warn("No prepared WIT key to activate; skipping rotation")
+		return
+	}
 
 	m.currentWITKey, m.nextWITKey = m.nextWITKey, m.currentWITKey
 	m.nextWITKey.Reset()

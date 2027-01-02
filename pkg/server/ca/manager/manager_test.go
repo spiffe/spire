@@ -1297,6 +1297,30 @@ func TestX509CARotationRejectsExpiredPreparedCA(t *testing.T) {
 	require.NotEqual(t, expired.Certificate.SubjectKeyId, replacement.Certificate.SubjectKeyId)
 }
 
+func TestX509CARotationRejectsEmptyNextSlot(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(ctx)
+
+	// Nothing has been prepared yet
+	current := test.currentX509CA()
+	require.EqualError(t, test.m.RotateX509CA(ctx), "no prepared X509 CA to activate")
+	test.requireX509CAEqual(t, current, test.currentX509CA())
+	require.Equal(t, journal.Status_ACTIVE, test.currentX509CAStatus())
+
+	// The prepared CA has already been activated by another caller. The next
+	// slot is empty but still has the expiration of the CA it used to hold.
+	require.NoError(t, test.m.PrepareX509CA(ctx))
+	prepared := test.nextX509CA()
+	require.NoError(t, test.m.RotateX509CA(ctx))
+	require.True(t, test.m.GetNextX509CASlot().NotAfter().After(test.clock.Now()))
+
+	require.EqualError(t, test.m.RotateX509CA(ctx), "no prepared X509 CA to activate")
+	test.requireX509CAEqual(t, prepared, test.currentX509CA())
+	require.Equal(t, journal.Status_ACTIVE, test.currentX509CAStatus())
+	require.Nil(t, test.nextX509CA())
+}
+
 func TestX509CARotationMetric(t *testing.T) {
 	ctx := context.Background()
 	test := setupTest(t)
@@ -1404,6 +1428,28 @@ func TestJWTKeyRotation(t *testing.T) {
 	require.Equal(t, journal.Status_OLD, test.nextJWTKeyStatus())
 }
 
+func TestJWTKeyRotationIgnoresEmptyNextSlot(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(ctx)
+
+	// Nothing has been prepared yet
+	current := test.currentJWTKey()
+	test.m.RotateJWTKey(ctx)
+	test.requireJWTKeyEqual(t, current, test.currentJWTKey())
+	require.Equal(t, journal.Status_ACTIVE, test.currentJWTKeyStatus())
+
+	// The prepared key has already been activated by another caller
+	require.NoError(t, test.m.PrepareJWTKey(ctx))
+	prepared := test.nextJWTKey()
+	test.m.RotateJWTKey(ctx)
+
+	test.m.RotateJWTKey(ctx)
+	test.requireJWTKeyEqual(t, prepared, test.currentJWTKey())
+	require.Equal(t, journal.Status_ACTIVE, test.currentJWTKeyStatus())
+	require.Nil(t, test.nextJWTKey())
+}
+
 func TestWITKeyRotation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -1469,6 +1515,28 @@ func TestWITKeyRotation(t *testing.T) {
 	require.Equal(t, journal.Status_ACTIVE, test.currentWITKeyStatus())
 	assert.Nil(t, test.nextWITKey())
 	require.Equal(t, journal.Status_OLD, test.nextWITKeyStatus())
+}
+
+func TestWITKeyRotationIgnoresEmptyNextSlot(t *testing.T) {
+	ctx := context.Background()
+	test := setupTest(t)
+	test.initAndActivateSelfSignedManager(ctx)
+
+	// Nothing has been prepared yet
+	current := test.currentWITKey()
+	test.m.RotateWITKey(ctx)
+	test.requireWITKeyEqual(t, current, test.currentWITKey())
+	require.Equal(t, journal.Status_ACTIVE, test.currentWITKeyStatus())
+
+	// The prepared key has already been activated by another caller
+	require.NoError(t, test.m.PrepareWITKey(ctx))
+	prepared := test.nextWITKey()
+	test.m.RotateWITKey(ctx)
+
+	test.m.RotateWITKey(ctx)
+	test.requireWITKeyEqual(t, prepared, test.currentWITKey())
+	require.Equal(t, journal.Status_ACTIVE, test.currentWITKeyStatus())
+	require.Nil(t, test.nextWITKey())
 }
 
 func TestPruneBundle(t *testing.T) {
