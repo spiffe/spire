@@ -2,10 +2,15 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
+	"log"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +20,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/bundleutil"
 	"github.com/spiffe/spire/pkg/common/pemutil"
+	"github.com/spiffe/spire/pkg/common/tlspolicy"
 	"github.com/spiffe/spire/pkg/server/datastore"
 	"github.com/spiffe/spire/proto/spire/common"
 	"github.com/spiffe/spire/test/fakes/fakedatastore"
@@ -24,6 +30,73 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestBundleUpdaterRequirePQKEM(t *testing.T) {
+	required := tlspolicy.Policy{RequirePQKEM: true}
+	listenerOnly := tlspolicy.Policy{TLSCfg: &tlspolicy.ParsedTLSConfig{CurvePreferences: []tls.CurveID{tls.CurveP256}}}
+	for _, profile := range []EndpointProfileInfo{HTTPSWebProfile{}, HTTPSSPIFFEProfile{EndpointSPIFFEID: serverID}} {
+		for _, tt := range []struct {
+			name        string
+			policy      tlspolicy.Policy
+			curve       tls.CurveID
+			wantFailure bool
+		}{
+			{"default", tlspolicy.Policy{}, tls.X25519, false},
+			{"opportunistic", tlspolicy.Policy{}, tls.X25519MLKEM768, false},
+			{"listener curves ignored", listenerOnly, tls.X25519, false},
+			{"compatible", required, tls.X25519MLKEM768, false},
+			{"classical only", required, tls.X25519, true},
+		} {
+			t.Run(profile.Name()+"/"+tt.name, func(t *testing.T) {
+				ds := fakedatastore.New(t)
+				endpoint := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = io.WriteString(w, `{"spiffe_sequence": 42}`)
+				}))
+				endpoint.Config.ErrorLog = log.New(io.Discard, "", 0)
+				endpoint.TLS = &tls.Config{
+					MinVersion:       tls.VersionTLS13,
+					CurvePreferences: []tls.CurveID{tt.curve},
+				}
+				if _, ok := profile.(HTTPSSPIFFEProfile); ok {
+					cert, key := createServerCertificate(t, serverID)
+					endpoint.TLS.Certificates = []tls.Certificate{{Certificate: [][]byte{cert.Raw}, PrivateKey: key}}
+					_, err := ds.CreateBundle(t.Context(), bundleutil.BundleProtoFromRootCA(trustDomain.IDString(), cert))
+					require.NoError(t, err)
+				}
+				endpoint.StartTLS()
+				defer endpoint.Close()
+
+				config := BundleUpdaterConfig{
+					TrustDomain:       trustDomain,
+					DataStore:         ds,
+					TLSPolicy:         tt.policy,
+					TrustDomainConfig: TrustDomainConfig{EndpointURL: endpoint.URL, EndpointProfile: profile},
+				}
+				if _, ok := profile.(HTTPSWebProfile); ok {
+					// Trust the test endpoint without changing the client's TLS policy or hostname verification.
+					config.newClientHook = func(c ClientConfig) (Client, error) {
+						c.mutateTransportHook = func(tr *http.Transport) {
+							tr.TLSClientConfig.RootCAs = x509.NewCertPool()
+							tr.TLSClientConfig.RootCAs.AddCert(endpoint.Certificate())
+						}
+						return NewClient(c)
+					}
+				}
+				_, fetched, err := NewBundleUpdater(config).UpdateBundle(t.Context())
+				if tt.wantFailure {
+					require.ErrorContains(t, err, "handshake failure")
+					require.Nil(t, fetched)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, fetched)
+				sequence, ok := fetched.SequenceNumber()
+				require.True(t, ok)
+				require.Equal(t, uint64(42), sequence)
+			})
+		}
+	}
+}
 
 func TestBundleUpdaterUpdateBundle(t *testing.T) {
 	bundle1 := spiffebundle.FromX509Authorities(trustDomain, []*x509.Certificate{createCACertificate(t, "bundle1")})

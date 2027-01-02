@@ -3,14 +3,23 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
+	"io"
+	"log"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire/pkg/common/telemetry"
+	"github.com/spiffe/spire/pkg/common/tlspolicy"
+	bundle_client "github.com/spiffe/spire/pkg/server/bundle/client"
 	"github.com/spiffe/spire/proto/spire/common"
 	"github.com/spiffe/spire/test/fakes/fakedatastore"
+	"github.com/spiffe/spire/test/fakes/fakeservercatalog"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -40,6 +49,34 @@ func (suite *ServerTestSuite) SetupTest() {
 
 func TestServerTestSuite(t *testing.T) {
 	suite.Run(t, new(ServerTestSuite))
+}
+
+func TestBundleManagerRequiresPQKEM(t *testing.T) {
+	// A classical-only endpoint must fail during key exchange, before Web PKI verification.
+	endpoint := httptest.NewUnstartedServer(nil)
+	endpoint.Config.ErrorLog = log.New(io.Discard, "", 0)
+	endpoint.TLS = &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519}}
+	endpoint.StartTLS()
+	defer endpoint.Close()
+
+	td := spiffeid.RequireTrustDomainFromString("federated.test")
+	cat := fakeservercatalog.New()
+	cat.SetDataStore(fakedatastore.New(t))
+	logger := logrus.New()
+	logger.Out = io.Discard
+	s := New(Config{
+		Log:       logger,
+		TLSPolicy: tlspolicy.Policy{RequirePQKEM: true},
+		Federation: FederationConfig{FederatesWith: bundle_client.TrustDomainConfigMap{
+			td: {EndpointURL: endpoint.URL, EndpointProfile: bundle_client.HTTPSWebProfile{}},
+		}},
+	})
+	manager := s.newBundleManager(cat, telemetry.Blackhole{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	managed, err := manager.RefreshBundleFor(ctx, td)
+	require.True(t, managed)
+	require.ErrorContains(t, err, "handshake failure")
 }
 
 func (suite *ServerTestSuite) TestValidateTrustDomain() {

@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -79,11 +80,11 @@ func NewClient(config ClientConfig) (Client, error) {
 		authorizer := tlsconfig.AuthorizeID(endpointID)
 
 		transport.TLSClientConfig = tlsconfig.TLSClientConfig(bundle, authorizer)
-
-		err := tlspolicy.ApplyPolicy(transport.TLSClientConfig, config.TLSPolicy)
-		if err != nil {
-			return nil, err
-		}
+	} else if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = new(tls.Config)
+	}
+	if err := tlspolicy.ApplyPolicy(transport.TLSClientConfig, config.TLSPolicy); err != nil {
+		return nil, err
 	}
 	if config.mutateTransportHook != nil {
 		config.mutateTransportHook(transport)

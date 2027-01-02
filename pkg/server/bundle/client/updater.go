@@ -10,6 +10,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/bundleutil"
+	"github.com/spiffe/spire/pkg/common/tlspolicy"
 	"github.com/spiffe/spire/pkg/server/datastore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,6 +19,7 @@ import (
 type BundleUpdaterConfig struct {
 	TrustDomain spiffeid.TrustDomain
 	DataStore   datastore.DataStore
+	TLSPolicy   tlspolicy.Policy
 
 	TrustDomainConfig TrustDomainConfig
 
@@ -46,6 +48,7 @@ type BundleUpdater interface {
 type bundleUpdater struct {
 	td            spiffeid.TrustDomain
 	ds            datastore.DataStore
+	tlsPolicy     tlspolicy.Policy
 	newClientHook func(ClientConfig) (Client, error)
 
 	trustDomainConfigMtx sync.Mutex
@@ -59,6 +62,7 @@ func NewBundleUpdater(config BundleUpdaterConfig) BundleUpdater {
 	return &bundleUpdater{
 		td:                config.TrustDomain,
 		ds:                config.DataStore,
+		tlsPolicy:         config.TLSPolicy,
 		newClientHook:     config.newClientHook,
 		trustDomainConfig: config.TrustDomainConfig,
 	}
@@ -136,6 +140,7 @@ func (u *bundleUpdater) newClient(ctx context.Context, trustDomainConfig TrustDo
 	clientConfig := ClientConfig{
 		TrustDomain: u.td,
 		EndpointURL: trustDomainConfig.EndpointURL,
+		TLSPolicy:   u.tlsPolicy,
 	}
 
 	usedBootstrap := false
