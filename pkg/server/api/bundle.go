@@ -144,6 +144,9 @@ func ParseX509Authorities(certs []*types.X509Certificate) ([]*common.Certificate
 func ParseJWTAuthorities(keys []*types.JWTKey) ([]*common.PublicKey, error) {
 	var jwtKeys []*common.PublicKey
 	for _, key := range keys {
+		if key == nil {
+			return nil, errors.New("JWT authority is missing")
+		}
 		if _, err := x509.ParsePKIXPublicKey(key.PublicKey); err != nil {
 			return nil, err
 		}
@@ -165,6 +168,9 @@ func ParseJWTAuthorities(keys []*types.JWTKey) ([]*common.PublicKey, error) {
 func ParseWITAuthorities(keys []*types.WITKey) ([]*common.PublicKey, error) {
 	var witKeys []*common.PublicKey
 	for _, key := range keys {
+		if key == nil {
+			return nil, errors.New("WIT authority is missing")
+		}
 		if _, err := x509.ParsePKIXPublicKey(key.PublicKey); err != nil {
 			return nil, err
 		}
