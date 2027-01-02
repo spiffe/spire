@@ -65,9 +65,6 @@ func (f *FormatterFlag) String() string {
 }
 
 func (f *FormatterFlag) Set(formatStr string) error {
-	if f.isSet && formatTypeToStr(f.f) != formatStr {
-		return fmt.Errorf("the output format has already been set to %q", formatTypeToStr(f.f))
-	}
 	if f.p == nil {
 		return errors.New("internal error: formatter flag not correctly invoked; please report this bug")
 	}
@@ -75,6 +72,9 @@ func (f *FormatterFlag) Set(formatStr string) error {
 	format, err := strToFormatType(formatStr)
 	if err != nil {
 		return fmt.Errorf("bad formatter flag: %w", err)
+	}
+	if f.isSet && f.f != format {
+		return fmt.Errorf("the output format has already been set to %q", formatTypeToStr(f.f))
 	}
 
 	np := newPrinter(format, f.env)
