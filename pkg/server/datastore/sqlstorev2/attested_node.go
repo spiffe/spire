@@ -247,7 +247,7 @@ type nodeFilter struct {
 
 func filterNodes(query *gorm.DB, dbType string, f nodeFilter) *gorm.DB {
 	if !f.byExpiresBefore.IsZero() {
-		query = query.Where("attested_node_entries.expires_at < ?", f.byExpiresBefore)
+		query = query.Where(sqlcommon.TimeBeforeCondition(dbType, "attested_node_entries.expires_at"), f.byExpiresBefore.UTC())
 	}
 	if !f.validAt.IsZero() {
 		query = query.Where("attested_node_entries.expires_at >= ?", f.validAt)

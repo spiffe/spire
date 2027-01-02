@@ -50,6 +50,18 @@ func IsSQLiteDbType(dbType string) bool {
 	return dbType == SQLite
 }
 
+// TimeBeforeCondition returns a SQL condition, with one placeholder, that
+// selects rows whose timestamp column is before the bound time. SQLite stores
+// timestamps as text with the offset they were written in, and those offsets
+// can differ between rows (e.g. across a DST change), so both sides are
+// converted to a Julian day to compare instants rather than wall clocks.
+func TimeBeforeCondition(dbType, column string) string {
+	if IsSQLiteDbType(dbType) {
+		return "julianday(" + column + ") < julianday(?)"
+	}
+	return column + " < ?"
+}
+
 // BuildConfig decodes the datastore configuration and resolves its database
 // type into a DBTypeConfig.
 func BuildConfig(configuration string, format catalog.ConfigFormat) (*Configuration, error) {

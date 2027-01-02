@@ -1923,8 +1923,8 @@ func buildListAttestedNodesQueryCTE(req *datastore.ListAttestedNodesRequest, dbT
 
 	// Filter by expiration
 	if !req.ByExpiresBefore.IsZero() {
-		builder.WriteString("\t\tAND expires_at < ?\n")
-		args = append(args, req.ByExpiresBefore)
+		builder.WriteString("\t\tAND " + sqlcommon.TimeBeforeCondition(dbType, "expires_at") + "\n")
+		args = append(args, req.ByExpiresBefore.UTC())
 	}
 
 	if !req.ValidAt.IsZero() {
