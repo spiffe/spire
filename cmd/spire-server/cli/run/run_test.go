@@ -2794,7 +2794,7 @@ func TestBundleEndpointServingCertFileSyncInterval(t *testing.T) {
 		{
 			name:      "file_sync_interval is invalid",
 			config:    bundleEndpointProfileHTTPSWebServingCertFileSyncIntervalTest(t, "five minutes"),
-			expectErr: `time: invalid duration "five minutes"`,
+			expectErr: `could not parse file_sync_interval "five minutes": time: invalid duration "five minutes"`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

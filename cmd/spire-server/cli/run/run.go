@@ -948,7 +948,7 @@ func configToDiskCertManager(serviceCertFile *bundleEndpointServingCertFile, log
 	if serviceCertFile.RawFileSyncInterval != "" {
 		fileSyncInterval, err := time.ParseDuration(serviceCertFile.RawFileSyncInterval)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("could not parse file_sync_interval %q: %w", serviceCertFile.RawFileSyncInterval, err)
 		}
 		// A negative interval would make the file watcher panic when it
 		// starts its ticker, so reject it here instead.
