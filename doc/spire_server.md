@@ -547,7 +547,8 @@ Deletes a specified registration entry.
 
 ### `spire-server entry show`
 
-Displays configured registration entries.
+Displays configured registration entries. Use `-entryID` to look up one entry
+by ID. It cannot be combined with list filters or match options.
 
 | Command          | Action                                                                                           | Default                            |
 |:-----------------|:-------------------------------------------------------------------------------------------------|:-----------------------------------|

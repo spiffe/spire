@@ -25,6 +25,29 @@ func TestShowSynopsis(t *testing.T) {
 	require.Equal(t, "Displays configured registration entries", test.client.Synopsis())
 }
 
+func TestShowEntryIDWithListFilters(t *testing.T) {
+	for _, filter := range []string{
+		"-parentID=spiffe://example.org/parent",
+		"-selector=unix:uid:1000",
+		"-hint=internal",
+		"-federatesWith=spiffe://domain.test",
+		"-downstream",
+		"-downstream=false",
+		"-matchSelectorsOn=exact",
+		"-matchFederatesWithOn=any",
+	} {
+		t.Run(filter, func(t *testing.T) {
+			test := setupTest(t, newShowCommand)
+			test.server.err = status.Error(codes.Internal, "unexpected entry lookup")
+
+			rc := test.client.Run(test.args("-entryID", "entry-id", filter))
+
+			require.Equal(t, 1, rc)
+			require.Equal(t, "Error: the -entryID flag can't be combined with others\n", test.stderr.String())
+		})
+	}
+}
+
 func TestShow(t *testing.T) {
 	fakeRespAll := &entryv1.ListEntriesResponse{
 		Entries: getEntries(4),
