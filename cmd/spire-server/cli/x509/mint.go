@@ -183,6 +183,9 @@ func (c *mintCommand) Run(ctx context.Context, env *commoncli.Env, serverClient 
 // ttlToSeconds returns the number of seconds in a duration, rounded up to
 // the nearest second
 func ttlToSeconds(ttl time.Duration) (int32, error) {
+	if ttl < 0 {
+		return 0, errors.New("TTL must be non-negative")
+	}
 	return util.CheckedCast[int32]((ttl + time.Second - 1) / time.Second)
 }
 
