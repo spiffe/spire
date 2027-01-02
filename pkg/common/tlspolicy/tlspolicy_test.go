@@ -1,9 +1,17 @@
 package tlspolicy
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
@@ -571,4 +579,179 @@ func TestNewPolicyReturnsZeroPolicyOnError(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, policy.RequirePQKEM)
 	require.Nil(t, policy.TLSCfg)
+}
+
+func TestLogPolicyWarnsWhenRequirePQKEMOverridesTLSConfig(t *testing.T) {
+	tests := []struct {
+		name          string
+		requirePQKEM  bool
+		cfg           *TLSConfig
+		expectWarning bool
+	}{
+		{
+			name:          "warns when tls_config has classical curves",
+			requirePQKEM:  true,
+			cfg:           &TLSConfig{MinTLSVersion: "VersionTLS13", CurvePreferences: []string{"X25519"}},
+			expectWarning: true,
+		},
+		{
+			name:          "warns when tls_config sets TLS 1.2",
+			requirePQKEM:  true,
+			cfg:           &TLSConfig{MinTLSVersion: "VersionTLS12"},
+			expectWarning: true,
+		},
+		{
+			name:          "no warning when tls_config already uses TLS 1.3 and PQ curves only",
+			requirePQKEM:  true,
+			cfg:           &TLSConfig{MinTLSVersion: "VersionTLS13", CurvePreferences: []string{"X25519MLKEM768"}},
+			expectWarning: false,
+		},
+		{
+			name:          "no warning when require_pq_kem is disabled",
+			requirePQKEM:  false,
+			cfg:           &TLSConfig{MinTLSVersion: "VersionTLS12", CurvePreferences: []string{"X25519"}},
+			expectWarning: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := hclog.New(&hclog.LoggerOptions{
+				Output: &buf,
+				Level:  hclog.Debug,
+			})
+			policy, err := NewPolicy(tt.requirePQKEM, tt.cfg, logger)
+			require.NoError(t, err)
+
+			LogPolicy(policy, logger)
+			if tt.expectWarning {
+				require.Contains(t, buf.String(), "overrides tls_config min_tls_version and curve_preferences")
+			} else {
+				require.NotContains(t, buf.String(), "overrides tls_config min_tls_version and curve_preferences")
+			}
+		})
+	}
+}
+
+func TestRequirePQKEMLiveHandshake(t *testing.T) {
+	cert := generateSelfSignedTestCert(t)
+
+	tests := []struct {
+		name               string
+		serverPolicy       Policy
+		clientPolicy       Policy
+		clientExtraCurves  []tls.CurveID
+		expectHandshakeErr bool
+		expectPQCurve      bool
+	}{
+		{
+			name:          "both sides require PQ KEM negotiates ML-KEM over TLS 1.3",
+			serverPolicy:  Policy{RequirePQKEM: true},
+			clientPolicy:  Policy{RequirePQKEM: true},
+			expectPQCurve: true,
+		},
+		{
+			name:               "PQ server rejects classical-only client",
+			serverPolicy:       Policy{RequirePQKEM: true},
+			clientPolicy:       Policy{RequirePQKEM: false},
+			clientExtraCurves:  []tls.CurveID{tls.X25519, tls.CurveP256},
+			expectHandshakeErr: true,
+		},
+		{
+			name: "PQ client rejects classical-only server",
+			serverPolicy: mustNewPolicy(t, false, &TLSConfig{
+				MinTLSVersion:    "VersionTLS13",
+				CurvePreferences: []string{"X25519", "secp256r1"},
+			}),
+			clientPolicy:       Policy{RequirePQKEM: true},
+			expectHandshakeErr: true,
+		},
+		{
+			name: "server require_pq_kem overrides classical tls_config curves in live handshake",
+			serverPolicy: mustNewPolicy(t, true, &TLSConfig{
+				MinTLSVersion:    "VersionTLS12",
+				CurvePreferences: []string{"X25519"},
+			}),
+			clientPolicy:       Policy{RequirePQKEM: false},
+			clientExtraCurves:  []tls.CurveID{tls.X25519, tls.CurveP256},
+			expectHandshakeErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			serverTLS := &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			}
+			require.NoError(t, ApplyPolicy(serverTLS, tt.serverPolicy, WithServerTLSConfig()))
+
+			clientTLS := &tls.Config{
+				InsecureSkipVerify: true, //nolint:gosec // self-signed ephemeral test cert over local loopback
+				MinVersion:         tls.VersionTLS12,
+				CurvePreferences:   tt.clientExtraCurves,
+			}
+			require.NoError(t, ApplyPolicy(clientTLS, tt.clientPolicy))
+
+			ln, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
+			require.NoError(t, err)
+			defer ln.Close()
+
+			serverErrCh := make(chan error, 1)
+			go func() {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					serverErrCh <- acceptErr
+					return
+				}
+				defer conn.Close()
+				tlsConn := conn.(*tls.Conn)
+				serverErrCh <- tlsConn.Handshake()
+			}()
+
+			cli, clientErr := tls.Dial("tcp", ln.Addr().String(), clientTLS)
+			var state tls.ConnectionState
+			if cli != nil {
+				state = cli.ConnectionState()
+				_ = cli.Close()
+			}
+			serverErr := <-serverErrCh
+
+			if tt.expectHandshakeErr {
+				require.True(t, clientErr != nil || serverErr != nil, "expected handshake to fail")
+				return
+			}
+
+			require.NoError(t, clientErr)
+			require.NoError(t, serverErr)
+			require.Equal(t, uint16(tls.VersionTLS13), state.Version)
+			if tt.expectPQCurve {
+				require.True(t, isTLS13OnlyCurve(state.CurveID), "expected PQ KEM curve, got %v", state.CurveID)
+			}
+		})
+	}
+}
+
+func generateSelfSignedTestCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	require.NoError(t, err)
+
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}
 }

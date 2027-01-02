@@ -12,6 +12,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	svidv1 "github.com/spiffe/spire-api-sdk/proto/spire/api/server/svid/v1"
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
+	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"github.com/spiffe/spire/pkg/common/catalog"
 	"github.com/spiffe/spire/pkg/common/coretypes/x509certificate"
 	"github.com/spiffe/spire/pkg/common/cryptoutil"
@@ -134,6 +135,73 @@ func TestConfigure(t *testing.T) {
 			assert.Equal(t, tt.expectServerID, p.serverClient.serverID.String())
 			assert.Equal(t, tt.expectWorkloadAPIAddr, p.serverClient.workloadAPIAddr)
 			assert.Equal(t, tt.expectServerAddr, p.serverClient.serverAddr)
+		})
+	}
+}
+
+func TestConfigureRequirePQKEM(t *testing.T) {
+	tests := []struct {
+		name              string
+		cfg               Configuration
+		expectRequirePQ   bool
+		expectValidateMsg string
+	}{
+		{
+			name: "disabled by default",
+			cfg: Configuration{
+				ServerAddr:        "localhost",
+				ServerPort:        "8081",
+				WorkloadAPISocket: "/tmp/agent.sock",
+			},
+			expectRequirePQ: false,
+		},
+		{
+			name: "top-level require_pq_kem enabled",
+			cfg: Configuration{
+				ServerAddr:        "localhost",
+				ServerPort:        "8081",
+				WorkloadAPISocket: "/tmp/agent.sock",
+				RequirePQKEM:      true,
+			},
+			expectRequirePQ: true,
+		},
+		{
+			name: "deprecated experimental.require_pq_kem enabled",
+			cfg: Configuration{
+				ServerAddr:        "localhost",
+				ServerPort:        "8081",
+				WorkloadAPISocket: "/tmp/agent.sock",
+				Experimental: experimentalConfig{
+					RequirePQKEM: true,
+				},
+			},
+			expectRequirePQ:   true,
+			expectValidateMsg: "experimental.require_pq_kem is deprecated; use top-level require_pq_kem instead",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+			p := New()
+			plugintest.Load(t, builtin(p), nil,
+				plugintest.CaptureConfigureError(&err),
+				plugintest.CoreConfig(catalog.CoreConfig{TrustDomain: trustDomain}),
+				plugintest.ConfigureJSON(tt.cfg),
+			)
+			require.NoError(t, err)
+			require.NotNil(t, p.serverClient)
+			require.Equal(t, tt.expectRequirePQ, p.serverClient.tlsPolicy.RequirePQKEM)
+
+			if tt.expectValidateMsg != "" {
+				resp, valErr := p.Validate(context.Background(), &configv1.ValidateRequest{
+					CoreConfiguration: &configv1.CoreConfiguration{TrustDomain: trustDomain.String()},
+					HclConfiguration:  `server_address = "localhost" server_port = "8081" workload_api_socket = "/tmp/agent.sock" experimental { require_pq_kem = true }`,
+				})
+				require.NoError(t, valErr)
+				require.True(t, resp.Valid)
+				require.Contains(t, resp.Notes, tt.expectValidateMsg)
+			}
 		})
 	}
 }
