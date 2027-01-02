@@ -600,10 +600,10 @@ func (p *IIDAttestorPlugin) resolveSelectors(parent context.Context, instancesDe
 					return nil, err
 				}
 				ctx, cancel := context.WithTimeout(parent, awsTimeout)
-				defer cancel()
 				output, err := client.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{
 					InstanceProfileName: aws.String(instanceProfileName),
 				})
+				cancel()
 				if err != nil {
 					return nil, status.Errorf(codes.Internal, "failed to get instance profile: %v", err)
 				}
