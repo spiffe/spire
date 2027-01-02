@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"time"
@@ -387,9 +388,42 @@ func (b *Builder) BuildWorkloadJWTSVIDClaims(ctx context.Context, params Workloa
 		if exp, ok := attributes.Claims["exp"].(float64); ok {
 			attributes.Claims["exp"] = int64(exp)
 		}
+
+		for name, value := range attributes.Claims {
+			if name == "iat" || name == "exp" {
+				continue
+			}
+			attributes.Claims[name] = integralFloatsToInt64(value)
+		}
 	}
 
 	return attributes.Claims, nil
+}
+
+const maxSafeInteger = 1<<53 - 1
+
+// integralFloatsToInt64 converts integral float64 values in the safe integer
+// range to int64, updating nested objects and arrays in place.
+func integralFloatsToInt64(value any) any {
+	switch v := value.(type) {
+	case float64:
+		if v != math.Trunc(v) || math.Abs(v) > maxSafeInteger {
+			return v
+		}
+		return int64(v)
+	case map[string]any:
+		for name, elem := range v {
+			v[name] = integralFloatsToInt64(elem)
+		}
+		return v
+	case []any:
+		for i, elem := range v {
+			v[i] = integralFloatsToInt64(elem)
+		}
+		return v
+	default:
+		return value
+	}
 }
 
 func (b *Builder) BuildWorkloadWITSVIDClaims(ctx context.Context, params WorkloadWITSVIDParams) (map[string]any, error) {
